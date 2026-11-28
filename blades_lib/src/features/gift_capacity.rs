@@ -45,9 +45,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use std::collections::HashMap;
+
 use crate::economy::{RewardGrant, RewardItem};
 use crate::features::gifts;
 use crate::features::repair::RepairData;
+use crate::game_data::GameDataItem;
 use crate::static_data::{GiftDef, GiftItem};
 use crate::user_data::{CompleteCharacter, CompleteInventory, ItemSingleProperty};
 
@@ -226,6 +229,91 @@ pub fn cap_gift_gear(
     order_set_by_set(&mut reward.items);
     let room = gear_room(character, inventory, rule.fill_percent);
     withhold_gear(reward, room, gift_id, rule.payable_from_secs, deferred)
+}
+
+/// The gift as a claim under `rule` would hand it over right now: the same
+/// lines, with each gear line cut to the pieces that fit.
+///
+/// THE BUG (tracker #526/#651). The client's reward screen does not read the
+/// claim's response: it lists the items of the GET view (`globalGiftOverride`)
+/// it fetched for that gift. The claim held gear back honestly, the view listed
+/// every piece, and players were shown a "you received" screen for gear that
+/// never reached their backpack.
+///
+/// So the view is computed BY THE CLAIM'S OWN CODE: the reward is built with
+/// [`gifts::build_gift_reward`] and cut with [`cap_gift_gear`] — the same
+/// set-by-set order and the same room — into a scratch file that is thrown
+/// away. A change to either rule moves the claim and the view together.
+///
+/// Currencies, stackables (decorations, materials) and chests always arrive
+/// and are listed in full. When the result lists nothing at all (a gift of
+/// gear only, and no room), see [`lists_anything`]: the client refuses a gift
+/// with no item and no chest, so the caller decides what to do instead.
+pub fn claimable_view(
+    def: &GiftDef,
+    rule: GearCapRule,
+    character: &CompleteCharacter,
+    inventory: &CompleteInventory,
+    items: &HashMap<Uuid, GameDataItem>,
+    repair_data: &RepairData,
+) -> GiftDef {
+    let mut reward = gifts::build_gift_reward(def, items, repair_data);
+    let mut scratch = Vec::new();
+    cap_gift_gear(
+        &mut reward,
+        rule,
+        def.global_gift_id,
+        character,
+        inventory,
+        &mut scratch,
+    );
+    // What the claim keeps, as a multiset of identical pieces.
+    let mut kept: Vec<(GiftItem, u64)> = Vec::new();
+    for piece in &reward.items {
+        let line = GiftItem {
+            item_template_id: piece.item.item_template_id,
+            quantity: 1,
+            arcane_tier: piece.item.arcane_tier,
+            enchanting: piece.item.properties.enchanting.clone(),
+        };
+        match kept.iter_mut().find(|(k, _)| same_piece(k, &line)) {
+            Some((_, n)) => *n += 1,
+            None => kept.push((line, 1)),
+        }
+    }
+    let mut view = def.clone();
+    view.items = def
+        .items
+        .iter()
+        .filter_map(|line| {
+            if !gifts::is_gear_line(line.item_template_id, items) {
+                return Some(line.clone());
+            }
+            let left = kept
+                .iter_mut()
+                .find(|(k, _)| same_piece(k, line))
+                .map(|(_, n)| n)?;
+            let quantity = line.quantity.min(*left);
+            *left -= quantity;
+            (quantity > 0).then(|| GiftItem {
+                quantity,
+                ..line.clone()
+            })
+        })
+        .collect();
+    view
+}
+
+fn same_piece(a: &GiftItem, b: &GiftItem) -> bool {
+    a.item_template_id == b.item_template_id
+        && a.arcane_tier == b.arcane_tier
+        && a.enchanting == b.enchanting
+}
+
+/// Whether the client would accept this gift view at all: it treats a gift
+/// with no item and no chest as invalid and leaves its banner unclaimable.
+pub fn lists_anything(def: &GiftDef) -> bool {
+    !def.items.is_empty() || !def.chests.is_empty()
 }
 
 /// The fixed id of the gift that pays deferred gear out.
@@ -722,6 +810,230 @@ mod tests {
         st.deferred_gift_gear = owing(2, 0);
         let back: ServerState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
         assert_eq!(back.deferred_gift_gear, owing(2, 0));
+    }
+
+    const DECOR: Uuid = Uuid::from_u128(0xdec0);
+    const RULE: GearCapRule = GearCapRule {
+        fill_percent: 95,
+        payable_from_secs: DEC_25,
+    };
+
+    fn game_items() -> HashMap<Uuid, GameDataItem> {
+        HashMap::from([
+            (
+                ARMOR,
+                GameDataItem {
+                    name: "Armor".into(),
+                    r#type: 3,
+                },
+            ),
+            (
+                BOOTS,
+                GameDataItem {
+                    name: "Boots".into(),
+                    r#type: 3,
+                },
+            ),
+            (
+                DECOR,
+                GameDataItem {
+                    name: "Decoration".into(),
+                    r#type: 1,
+                },
+            ),
+        ])
+    }
+
+    fn line(template: Uuid, quantity: u64) -> GiftItem {
+        GiftItem {
+            item_template_id: template,
+            quantity,
+            arcane_tier: None,
+            enchanting: vec![],
+        }
+    }
+
+    /// Three armour sets, a decoration and gems: the shape of tonight's event
+    /// gift and of the calendar's armour doors.
+    fn sets_gift() -> GiftDef {
+        GiftDef {
+            global_gift_id: GIFT,
+            items: vec![
+                line(DECOR, 2),
+                line(ARMOR, 3),
+                line(BOOTS, 3),
+                line(crate::economy::GEMS, 600),
+            ],
+            chests: Vec::new(),
+            start_time: 0,
+            end_time: 0,
+            claim_count_limit: 1,
+            description: None,
+        }
+    }
+
+    /// What a claim would actually hand over, by template.
+    fn claim_pays(
+        def: &GiftDef,
+        ch: &CompleteCharacter,
+        inv: &CompleteInventory,
+    ) -> Vec<(Uuid, u64)> {
+        let mut reward = gifts::build_gift_reward(def, &game_items(), &repair());
+        cap_gift_gear(&mut reward, RULE, GIFT, ch, inv, &mut Vec::new());
+        let mut paid: Vec<(Uuid, u64)> = Vec::new();
+        for piece in &reward.items {
+            match paid
+                .iter_mut()
+                .find(|(t, _)| *t == piece.item.item_template_id)
+            {
+                Some((_, n)) => *n += 1,
+                None => paid.push((piece.item.item_template_id, 1)),
+            }
+        }
+        paid.sort();
+        paid
+    }
+
+    fn viewed_gear(view: &GiftDef) -> Vec<(Uuid, u64)> {
+        let mut gear: Vec<(Uuid, u64)> = view
+            .items
+            .iter()
+            .filter(|l| gifts::is_gear_line(l.item_template_id, &game_items()))
+            .map(|l| (l.item_template_id, l.quantity))
+            .collect();
+        gear.sort();
+        gear
+    }
+
+    /// THE BUG (#651): the view listed six pieces while the claim paid what
+    /// fit. At every fill level the view's gear is exactly the claim's.
+    #[test]
+    fn the_view_lists_exactly_what_the_claim_pays() {
+        let ch = character(8, 0);
+        for used in [0, 100, 108, 109, 110, 111, 112, 113, 114, 130] {
+            let inv = inventory(used);
+            let view = claimable_view(&sets_gift(), RULE, &ch, &inv, &game_items(), &repair());
+            assert_eq!(
+                viewed_gear(&view),
+                claim_pays(&sets_gift(), &ch, &inv),
+                "backpack at {used}"
+            );
+        }
+        // Room for three of six: one whole set and one more armour.
+        let view = claimable_view(
+            &sets_gift(),
+            RULE,
+            &ch,
+            &inventory(111),
+            &game_items(),
+            &repair(),
+        );
+        assert_eq!(viewed_gear(&view), vec![(ARMOR, 2), (BOOTS, 1)]);
+    }
+
+    /// Decorations, currencies and chests always arrive, so they are always
+    /// listed in full, and lines keep the gift's own order.
+    #[test]
+    fn stackables_and_currencies_are_always_listed() {
+        let mut gift = sets_gift();
+        gift.chests
+            .push(crate::static_data::GiftChest { rarity: 2 });
+        let view = claimable_view(
+            &gift,
+            RULE,
+            &character(8, 0),
+            &inventory(114),
+            &game_items(),
+            &repair(),
+        );
+        assert_eq!(
+            view.items
+                .iter()
+                .map(|l| (l.item_template_id, l.quantity))
+                .collect::<Vec<_>>(),
+            vec![(DECOR, 2), (crate::economy::GEMS, 600)]
+        );
+        assert_eq!(view.chests.len(), 1);
+        assert!(lists_anything(&view));
+        // With room for everything the view is the gift itself.
+        let whole = claimable_view(
+            &gift,
+            RULE,
+            &character(8, 0),
+            &inventory(0),
+            &game_items(),
+            &repair(),
+        );
+        let lines = |d: &GiftDef| -> Vec<(Uuid, u64)> {
+            d.items
+                .iter()
+                .map(|l| (l.item_template_id, l.quantity))
+                .collect()
+        };
+        assert_eq!(lines(&whole), lines(&gift));
+    }
+
+    /// A gift of gear only, and no room: the view lists nothing, which the
+    /// client would refuse — the caller must not serve it as it is.
+    #[test]
+    fn a_gear_only_gift_with_no_room_lists_nothing() {
+        let mut gift = sets_gift();
+        gift.items
+            .retain(|l| l.item_template_id == ARMOR || l.item_template_id == BOOTS);
+        let view = claimable_view(
+            &gift,
+            RULE,
+            &character(8, 0),
+            &inventory(114),
+            &game_items(),
+            &repair(),
+        );
+        assert!(view.items.is_empty());
+        assert!(!lists_anything(&view));
+        // CONTROL: one free slot is enough to list something again.
+        let one = claimable_view(
+            &gift,
+            RULE,
+            &character(8, 0),
+            &inventory(113),
+            &game_items(),
+            &repair(),
+        );
+        assert!(lists_anything(&one));
+        assert_eq!(viewed_gear(&one), vec![(ARMOR, 1)]);
+    }
+
+    /// Enchanted copies of one template are different pieces: the view keeps
+    /// them on their own lines, as the claim files them.
+    #[test]
+    fn identical_templates_with_different_enchants_stay_apart() {
+        let ench = vec![ItemSingleProperty {
+            id: Uuid::from_u128(0xe1),
+            tier: 10,
+        }];
+        let gift = GiftDef {
+            items: vec![
+                line(ARMOR, 1),
+                GiftItem {
+                    enchanting: ench.clone(),
+                    ..line(ARMOR, 1)
+                },
+            ],
+            ..sets_gift()
+        };
+        let view = claimable_view(
+            &gift,
+            RULE,
+            &character(8, 0),
+            &inventory(113),
+            &game_items(),
+            &repair(),
+        );
+        assert_eq!(view.items.len(), 1);
+        assert!(
+            view.items[0].enchanting.is_empty(),
+            "the gift's first line is paid first"
+        );
     }
 
     /// CONTROL: a gift that is not one of the calendar's armour gifts carries

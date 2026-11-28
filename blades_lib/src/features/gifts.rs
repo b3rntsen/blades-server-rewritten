@@ -47,6 +47,14 @@ pub fn needs_instance(template: Uuid, items: &HashMap<Uuid, GameDataItem>) -> bo
     economy::bucket_for_template(template, items) == Some(economy::ItemBucket::Instance)
 }
 
+/// Does a gift line of this template become backpack gear (one instance per
+/// unit)? Currencies never do, even if the type table were to say otherwise —
+/// the order [`build_gift_reward`] decides in, shared so a view of the gift
+/// cannot classify a line differently from the claim that pays it.
+pub fn is_gear_line(template: Uuid, items: &HashMap<Uuid, GameDataItem>) -> bool {
+    !economy::is_currency(template) && needs_instance(template, items)
+}
+
 /// Build the reward a gift grants.
 ///
 /// Currency templates credit the wallet. Gear — weapons, armour, shields, rings,
@@ -72,7 +80,7 @@ pub fn build_gift_reward(
     for item in &def.items {
         if economy::is_currency(item.item_template_id) {
             *reward.currencies.entry(item.item_template_id).or_insert(0) += item.quantity;
-        } else if needs_instance(item.item_template_id, items) {
+        } else if is_gear_line(item.item_template_id, items) {
             for _ in 0..item.quantity {
                 reward.items.push(gear_instance(item, repair_data));
             }
@@ -215,13 +223,16 @@ pub fn promote_legacy_gift_gear(
     promoted
 }
 
+/// Whether `now` (unix seconds) is inside the gift's window. 0 is "no bound"
+/// on either side.
+pub fn is_open(def: &GiftDef, now: i64) -> bool {
+    (def.start_time == 0 || now >= def.start_time) && (def.end_time == 0 || now <= def.end_time)
+}
+
 /// Whether the gift can be claimed now, given how many times this character has
 /// already claimed it. `now` is unix seconds.
 pub fn can_claim(def: &GiftDef, current_count: u64, now: i64) -> Result<(), GiftError> {
-    if def.start_time != 0 && now < def.start_time {
-        return Err(GiftError::NotActive);
-    }
-    if def.end_time != 0 && now > def.end_time {
+    if !is_open(def, now) {
         return Err(GiftError::NotActive);
     }
     if current_count >= def.claim_count_limit {

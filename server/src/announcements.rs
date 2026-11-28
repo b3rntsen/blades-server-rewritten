@@ -49,7 +49,7 @@ pub async fn get_announcements(
     let pending = pending_reward_seasons(&mut conn, character_id).await?;
 
     let now = now_secs();
-    let mut announcements = app_state.static_data.announcements.clone();
+    let mut announcements = live_static_announcements(&app_state.static_data.announcements, now);
     announcements.extend(
         pending
             .iter()
@@ -89,9 +89,18 @@ pub async fn get_announcements(
     // id is only discoverable here. ONE at a time — the oldest unclaimed for the
     // alt playing now; the next appears once it is claimed. A failure (the table
     // not yet migrated) costs only this banner, never the feed.
+    //
+    // An arena EVENT gift with no room in the backpack for any of its gear is
+    // skipped until there is room (tracker #651): its view would list nothing,
+    // which the client refuses, and a claim would hand over nothing.
     match crate::arena::arena_fight_gift::pending_for_live_alt(&mut conn, character_id).await {
         Ok(pending) => {
-            if let Some(gift) = pending.into_iter().next() {
+            let economy =
+                crate::global_gift::economy_for_arena_gifts(&mut conn, character_id, &pending)
+                    .await;
+            if let Some(gift) = pending.into_iter().find(|gift| {
+                crate::global_gift::arena_gift_view(gift, economy.as_ref(), &app_state).is_some()
+            }) {
                 announcements.push(arena_weapon_gift_announcement(&gift, now));
             }
         }
@@ -140,6 +149,20 @@ pub async fn get_announcements(
     }
 
     Ok(Json(AnnouncementsResponse { announcements }))
+}
+
+/// The capture-derived retail announcements that are still live at `now`.
+///
+/// THE BUG (tracker #651). All 156 are retail's and all of them had expired,
+/// yet every one was served on every refresh. One of them (`4b1196a7`, ttl
+/// 2026-07-01) carries retail's Sunset Gift, and the client asks for the view
+/// of every gift the feed names. Its single pending-gift field then let that
+/// 50,000-gem view land on the reward screen of a gift being claimed at the
+/// same moment. An expired entry is one the client would not show anyway, so
+/// nothing is lost by not sending it. Only the static feed is filtered: every
+/// banner built in code below sets its own window.
+fn live_static_announcements(feed: &[Announcement], now: i64) -> Vec<Announcement> {
+    feed.iter().filter(|a| a.ttl > now).cloned().collect()
 }
 
 /// The banner for one arena trophy-track town gift (HauDrauf #625). Gift-bearing
@@ -770,6 +793,56 @@ mod asset_host_tests {
             rewritten, 156,
             "every shipped url was minted on the dead host"
         );
+    }
+
+    /// THE BUG (tracker #651): every shipped retail announcement had expired,
+    /// yet all were served, among them the one carrying retail's Sunset Gift
+    /// (50,000 gems, 1,000 sigils) that landed on other gifts' reward screens.
+    /// On the night it was seen none of them is live.
+    #[test]
+    fn expired_retail_announcements_are_not_served() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../deploy/static/announcements.json"
+        );
+        let feed: Vec<Announcement> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let sunset_banner = "4b1196a7";
+        assert!(feed.iter().any(|a| a.id.starts_with(sunset_banner)));
+        let now = 1_795_858_620; // 2026-11-28
+        assert!(live_static_announcements(&feed, now).is_empty());
+        // CONTROL: inside its window the Sunset banner was served.
+        let sunset = feed
+            .iter()
+            .find(|a| a.id.starts_with(sunset_banner))
+            .unwrap();
+        let live = live_static_announcements(&feed, sunset.ttl - 1);
+        assert!(live.iter().any(|a| a.id == sunset.id));
+        assert!(live.iter().all(|a| a.ttl > sunset.ttl - 1));
+    }
+
+    /// The banners built in code are untouched by that filter and live now:
+    /// the deferred-gear payout and the arena gift.
+    #[test]
+    fn server_built_gift_banners_are_still_live() {
+        let now = 1_795_858_620;
+        let payout = deferred_gear_announcement(3, now);
+        assert!(payout.start_time <= now && now < payout.ttl);
+        let gift = crate::arena::arena_fight_gift::FightGiftRow {
+            id: Uuid::from_u128(0x526),
+            user_id: Uuid::nil(),
+            character_id: Uuid::nil(),
+            source_alt_uuid: None,
+            milestone: -20_261_128_000_000,
+            item: serde_json::json!([]),
+            created_at: now - 600,
+            granted_at: None,
+        };
+        let arena = arena_weapon_gift_announcement(&gift, now);
+        assert!(arena.start_time <= now && now < arena.ttl);
+        // And they survive the static filter's rule too, should anyone ever
+        // route them through it.
+        assert_eq!(live_static_announcements(&[payout, arena], now).len(), 2);
     }
 
     /// The default must be the host that actually answers, because an operator
