@@ -2001,6 +2001,12 @@ pub(super) fn resolve_ability_cast(
         // except after Reckless Fury, which forbids blocking: resuming the guard at
         // the animation's end would raise it for one tick before Fury drops it (#586).
         f.guard_resume_pending = ea.ability_uuid != uuid_reckless_fury();
+        // The same for a guard waiting on its swing's Recovery gate (#652): under Fury
+        // it would rise for one tick at the gate. Fury's end resumes a still-held guard
+        // (`reconcile_fury_end`).
+        if ea.ability_uuid == uuid_reckless_fury() {
+            f.guard_gate_pending = false;
+        }
         if f.actor_state() == ActorStateType::Blocking {
             f.blocking_until = None;
             f.reconcile_block(now);
@@ -8315,6 +8321,108 @@ mod tests {
         }
         assert!(fury_seen, "precondition: Fury opened");
     }
+
+    /// Commit a Heavy swing for slot 0 over the wire (press `t - 450 ms`, release
+    /// `t`); returns when its Recovery begins.
+    fn heavy_swing_652(combat: &mut MatchCombat, t: Instant) -> Instant {
+        combat.fighters[0].loadout.weapon.weight = Some(super::super::tables::Weight::Heavy);
+        let act = super::phase4_tests::make_act_frame;
+        let _ = on_c2s_input(combat, 0, &act(true, 0.0, false), t - Duration::from_millis(450));
+        let _ = on_c2s_input(combat, 0, &act(false, 0.45, false), t);
+        assert!(combat.pending_hits.iter().any(|h| h.sender == 0), "precondition: swing");
+        combat.fighters[0].recovery_began_at.unwrap()
+    }
+
+    fn gmid_count(out: &[(usize, Vec<u8>)], gmid: u8) -> usize {
+        out.iter()
+            .filter(|(_, f)| messages::user_message_gmid(f) == Some(gmid.into()))
+            .count()
+    }
+
+    /// #741 review: Reckless Fury cast while a block waits on the swing's Recovery
+    /// gate (#652) must not let the guard rise at the gate under Fury.
+    #[test]
+    fn report_652_a_fury_cast_cancels_a_guard_waiting_on_the_recovery_gate() {
+        let now = Instant::now();
+        let mut combat = make_live_combat(now);
+        let rf_uuid = "0cfe29cd-89d9-42ad-9227-8308e2f87c7f";
+        combat.fighters[0].loadout.abilities.push(EquippedAbility {
+            instance_uuid: rf_uuid.to_string(),
+            level: 1,
+            tag: AbilityTag::Maneuver,
+        });
+        combat.fighters[0].max_stamina = 660;
+        combat.fighters[0].stamina = 660;
+        let t = now + Duration::from_millis(500);
+        let recovery = heavy_swing_652(&mut combat, t);
+        let _ = on_c2s_input(
+            &mut combat,
+            0,
+            &super::phase4_tests::make_act_frame(true, 0.0, true),
+            t + Duration::from_millis(20),
+        );
+        assert!(combat.fighters[0].guard_gate_pending, "precondition: guard deferred");
+        let cast_at = recovery + Duration::from_millis(300);
+        let _ = on_tick(&mut combat, cast_at, false);
+        let _ = drain_state_changes(&mut combat, cast_at);
+        let out = on_c2s_input(&mut combat, 0, &make_ability_frame(120, rf_uuid), cast_at);
+        assert!(!out.is_empty(), "precondition: the cast was accepted");
+        let mut tt = cast_at;
+        let mut fury_seen = false;
+        for _ in 0..200 {
+            tt += Duration::from_millis(10);
+            let mut out = on_tick(&mut combat, tt, false);
+            out.extend(drain_state_changes(&mut combat, tt));
+            let f = &combat.fighters[0];
+            let fury = f.has_reckless_fury(tt);
+            fury_seen |= fury;
+            if fury {
+                assert_eq!(gmid_count(&out, 41), 0, "op41 under Fury at {tt:?}");
+                assert_ne!(f.actor_state(), ActorStateType::Blocking);
+            }
+        }
+        assert!(fury_seen, "precondition: Fury opened");
+    }
+
+    /// #741 review: Fury expiring mid-swing with block held must not cut the strike
+    /// (the older #608 resume path); the guard rises at the Recovery gate.
+    #[test]
+    fn report_652_fury_ending_mid_swing_waits_for_the_recovery_gate() {
+        let now = Instant::now();
+        let mut combat = make_live_combat(now);
+        let t = now + Duration::from_millis(500);
+        combat.fighters[0].reckless_fury_until = Some(t + Duration::from_secs(5));
+        let recovery = heavy_swing_652(&mut combat, t);
+        let _ = drain_state_changes(&mut combat, t);
+        // Block pressed during the strike, refused under Fury, held.
+        let _ = on_c2s_input(
+            &mut combat,
+            0,
+            &super::phase4_tests::make_act_frame(true, 0.0, true),
+            t + Duration::from_millis(10),
+        );
+        assert!(combat.fighters[0].guard_held);
+        // Fury runs out mid-swing.
+        combat.fighters[0].reckless_fury_until = Some(t + Duration::from_millis(30));
+        let mut out = Vec::new();
+        let mut tt = t + Duration::from_millis(30);
+        while tt < recovery + Duration::from_millis(680) {
+            out.extend(on_tick(&mut combat, tt, false));
+            out.extend(drain_state_changes(&mut combat, tt));
+            assert_ne!(
+                combat.fighters[0].actor_state(),
+                ActorStateType::Blocking,
+                "guard rose before the gate at {tt:?}"
+            );
+            tt += Duration::from_millis(10);
+        }
+        assert!(gmid_count(&out, 43) >= 1, "FollowThrough intact");
+        assert!(gmid_count(&out, 44) >= 1, "Recovery intact");
+        let late = recovery + Duration::from_millis(720);
+        let _ = on_tick(&mut combat, late, false);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+    }
+
 
     /// Report #608 fixture: the reporter's Ebony Light Hammer (prod, read-only SELECT
     /// 2026-11-23) — Weapon Poison Damage t10, optionally Fortify Primary Enchant

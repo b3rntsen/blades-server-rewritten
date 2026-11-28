@@ -3219,6 +3219,12 @@ impl Fighter {
         {
             return false;
         }
+        // Report #652: a lock that ends mid-swing (Fury expiring during the player's
+        // own strike) must not cut the strike; the guard waits for the gate.
+        if self.guard_gate(now) != GuardGate::Open {
+            self.guard_gate_pending = true;
+            return false;
+        }
         self.raise_guard(now);
         true
     }
