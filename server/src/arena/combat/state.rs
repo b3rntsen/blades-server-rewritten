@@ -1523,14 +1523,15 @@ impl Loadout {
                 max_damage_factor: w.max_damage_factor,
                 combo_damage_factor: w.combo_damage_factor,
                 recovery_time: w.recovery_time,
+                recovery_to_block_time: w.recovery_to_block_time,
             };
         }
         // attackDelay / backswing / maxDamageTime / maxF / comboDF / recoveryTime of
         // the standard Light, Balanced and Heavy templates (02 §2.3, §4.2, §5.1).
-        let (ad, bs, mdt, maxf, combo, rt) = match self.weapon.weight {
-            Some(Weight::Heavy) => (0.40, 0.25, 0.035, 0.987, 0.186, 1.00),
-            Some(Weight::Versatile) => (0.30, 0.20, 0.035, 0.625, 0.25, 0.80),
-            _ => (0.233_333, 0.116_667, 0.035, 0.325, 0.54, 0.55),
+        let (ad, bs, mdt, maxf, combo, rt, rtb) = match self.weapon.weight {
+            Some(Weight::Heavy) => (0.40, 0.25, 0.035, 0.987, 0.186, 1.00, 0.70),
+            Some(Weight::Versatile) => (0.30, 0.20, 0.035, 0.625, 0.25, 0.80, 0.50),
+            _ => (0.233_333, 0.116_667, 0.035, 0.325, 0.54, 0.55, 0.25),
         };
         ChargeParams {
             attack_delay: ad,
@@ -1540,6 +1541,7 @@ impl Loadout {
             max_damage_factor: maxf,
             combo_damage_factor: combo,
             recovery_time: rt,
+            recovery_to_block_time: rtb,
         }
     }
 }
@@ -1557,6 +1559,21 @@ pub struct ChargeParams {
     pub combo_damage_factor: f32,
     /// Recovery -> Idle, which ends the chain (02 §4.4, R1).
     pub recovery_time: f32,
+    /// `recoveryToBlockTime`: time in Recovery before Recovery -> Blocking is allowed
+    /// (0.25 / 0.50 / 0.70 s; combat-spec 12 §3, report #652).
+    pub recovery_to_block_time: f32,
+}
+
+/// Whether a guard pressed now may go up (report #652). See [`Fighter::guard_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardGate {
+    /// The current state may transition to Blocking now.
+    Open,
+    /// Recovery -> Blocking opens at this instant (`recoveryToBlockTime`).
+    OpensAt(Instant),
+    /// The current state cannot transition to Blocking at all (a charge, a swing,
+    /// a drain, a stagger, a paralysis, a maneuver, death). A held guard waits.
+    Closed,
 }
 
 impl ChargeParams {
@@ -2021,6 +2038,11 @@ pub struct Fighter {
     /// down, so the held guard goes back up when the lock ends — see
     /// [`Self::reconcile_held_guard_resume`] (report #530).
     pub guard_resume_pending: bool,
+    /// Report #652: a guard press arrived while the fighter's own swing could not yet
+    /// turn into a guard (Charging, the swing itself, or Recovery before
+    /// `recoveryToBlockTime`). While the button stays held the guard goes up the
+    /// moment the gate opens — see [`Fighter::reconcile_guard_gate`].
+    pub guard_gate_pending: bool,
     /// An attack press arrived during a maneuver and has not been released: its charge
     /// begins when the maneuver ends (tracker #562; `resolve::resume_held_attack`).
     pub attack_resume_pending: bool,
@@ -2577,6 +2599,7 @@ impl Fighter {
             last_input_block_zone: None,
             guard_held: false,
             guard_resume_pending: false,
+            guard_gate_pending: false,
             attack_resume_pending: false,
             damage_history: HashMap::new(),
             can_be_paralyzed: true, // players can be paralysed (vs boss innate immunity)
@@ -3056,6 +3079,86 @@ impl Fighter {
         self.blocking_until = Some(now + BLOCK_LEAK_GUARD);
         self.block_raised_at = Some(now);
         self.reset_combo();
+    }
+
+    /// Report #652: may this fighter's guard go up now, from the state it is in?
+    ///
+    /// Retail's `CanTransitionTo` (combat-spec 12 §3): Charging, AutoAttack/Attack
+    /// and FollowThrough never transition to Blocking, and Recovery does so only once
+    /// it has run `recoveryToBlockTime` (Light 0.25 / Versatile 0.50 / Heavy 0.70 s).
+    /// Of 3,269 retail-captured guard raises the previous state was Idle 2,338,
+    /// Recovery 826, Channeling 105 and Charging/AutoAttack/FollowThrough 0, with
+    /// the Recovery ones spiking at exactly those gate values. We used to raise the
+    /// guard from any state, which cancelled the player's own strike animation.
+    pub fn guard_gate(&self, now: Instant) -> GuardGate {
+        if self.is_dead()
+            || self.is_paralyzed()
+            || self.is_staggered(now)
+            || self.maneuver_active(now)
+        {
+            return GuardGate::Closed;
+        }
+        match self.actor_state {
+            ActorStateType::Charging
+            | ActorStateType::PlayerDraining
+            | ActorStateType::PlayerAttack
+            | ActorStateType::PlayerAutoAttack
+            | ActorStateType::PlayerFollowThrough
+            | ActorStateType::Staggered
+            | ActorStateType::Paralyzed
+            | ActorStateType::Maneuver
+            | ActorStateType::Dead => GuardGate::Closed,
+            ActorStateType::PlayerRecovery => {
+                let gate = std::time::Duration::from_secs_f32(
+                    self.loadout.charge_params().recovery_to_block_time.max(0.0),
+                );
+                let opens = self.state_entered + gate;
+                if now >= opens {
+                    GuardGate::Open
+                } else {
+                    GuardGate::OpensAt(opens)
+                }
+            }
+            _ => GuardGate::Open,
+        }
+    }
+
+    /// Report #652: raise a guard that was pressed while [`Self::guard_gate`] was shut
+    /// and is still held, as soon as the gate opens — retail's held block rises
+    /// exactly at `recoveryToBlockTime` (or at Idle). A release, an attack press, or
+    /// a guard raised by another path (stagger end, maneuver end) ends the wait.
+    ///
+    /// Returns true when the guard went up.
+    pub fn reconcile_guard_gate(&mut self, now: Instant) -> bool {
+        if !self.guard_gate_pending {
+            return false;
+        }
+        if !self.guard_held || self.actor_state == ActorStateType::Blocking {
+            self.guard_gate_pending = false;
+            return false;
+        }
+        if self.has_reckless_fury(now) {
+            // Fury's own end resumes a held guard (`reconcile_fury_end`).
+            return false;
+        }
+        let at = match self.guard_gate(now) {
+            GuardGate::Open => {
+                // Opened by the Recovery gate: rise at that instant, not at whichever
+                // tick noticed it.
+                if self.actor_state == ActorStateType::PlayerRecovery {
+                    let gate = std::time::Duration::from_secs_f32(
+                        self.loadout.charge_params().recovery_to_block_time.max(0.0),
+                    );
+                    (self.state_entered + gate).min(now)
+                } else {
+                    now
+                }
+            }
+            GuardGate::OpensAt(_) | GuardGate::Closed => return false,
+        };
+        self.guard_gate_pending = false;
+        self.raise_guard(at);
+        true
     }
 
     /// Clear an expired stagger, returning true when the fighter just recovered.
@@ -4919,6 +5022,7 @@ impl MatchCombat {
             f.last_input_block_zone = None;
             f.guard_held = false;
             f.guard_resume_pending = false;
+            f.guard_gate_pending = false;
             f.attack_resume_pending = false;
             f.damage_history.clear(); // ClearDamageHistory on round reset (§5.5)
             f.negation_pools.clear();

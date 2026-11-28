@@ -1021,7 +1021,18 @@ pub fn on_c2s_input(
     // would otherwise leave the flag set with no 8 s leak cap behind it — and an
     // attack press supersedes it, exactly as a live attack press cancels a guard.
     if let Some(act) = parse_input_activate(user_data) {
-        combat.fighters[sender].guard_held = act.held && act.block_zone == Some(true);
+        let f = &mut combat.fighters[sender];
+        // Report #652: the attack RELEASE that commits a charge the guard was pressed
+        // during does not let go of that guard — the block button is still down, and
+        // retail raises it when the swing's Recovery gate opens.
+        let commits_charge_under_held_guard = !act.held
+            && act.block_zone != Some(true)
+            && f.guard_held
+            && f.guard_gate_pending
+            && f.actor_state() == super::state::ActorStateType::Charging;
+        if !commits_charge_under_held_guard {
+            f.guard_held = act.held && act.block_zone == Some(true);
+        }
     }
     // A PARALYZED sender can't act — its inputs are locked for the paralyse duration
     // (`ActorParalyzedState`, §5.4). Handshake/block frames were already handled above;
@@ -1171,9 +1182,27 @@ pub fn on_c2s_input(
                     combat.game_session_id, combat.fighters[sender].loadout.display_name,
                 );
             } else if act.held {
-                // Guard UP (see `Fighter::raise_guard`).
-                f.raise_guard(now);
-                debug!("combat: slot {sender} op46 blockZone DOWN — guard UP");
+                // Report #652: a guard only rises from a state that may turn into one
+                // (`Fighter::guard_gate`). Pressed during the player's own charge or
+                // swing, or early in its Recovery, the strike plays out and the held
+                // guard goes up when the gate opens (`Fighter::reconcile_guard_gate`).
+                match f.guard_gate(now) {
+                    super::state::GuardGate::Open => {
+                        f.guard_gate_pending = false;
+                        // Guard UP (see `Fighter::raise_guard`).
+                        f.raise_guard(now);
+                        debug!("combat: slot {sender} op46 blockZone DOWN — guard UP");
+                    }
+                    gate => {
+                        f.guard_gate_pending = true;
+                        info!(
+                            "combat block: gsid={} slot={sender} actor={} event=deferred state={:?} gate={gate:?}",
+                            combat.game_session_id,
+                            f.loadout.display_name,
+                            f.actor_state(),
+                        );
+                    }
+                }
             } else {
                 // Guard DOWN on release. Retail ends a block with a gmid 39 carrying
                 // stateId 0, not a second 41 — 199 of 225 own-avatar exits are exactly
@@ -1194,8 +1223,12 @@ pub fn on_c2s_input(
                     debug!("combat: slot {sender} op46 blockZone UP — guard DOWN");
                 }
             }
-            // A block press is not a charge and never a swing.
-            combat.fighters[sender].charge_press_at = None;
+            // A block press is not a charge and never a swing. But a block pressed or
+            // released DURING a charge leaves that charge alone: its release still
+            // swings (report #652).
+            if combat.fighters[sender].actor_state() != ActorStateType::Charging {
+                combat.fighters[sender].charge_press_at = None;
+            }
             return Vec::new();
         }
         if act.held {
@@ -5234,6 +5267,9 @@ fn reconcile_paralysis(f: &mut super::state::Fighter, now: Instant) {
     }
     // Report #530: a guard held through a maneuver goes up at its end.
     f.reconcile_held_guard_resume(now);
+    // Report #652: a guard pressed during the fighter's own swing goes up when the
+    // swing's Recovery gate opens, if still held.
+    f.reconcile_guard_gate(now);
 }
 
 /// Tracker #562: start the charge of every attack held through a maneuver that has
@@ -7667,6 +7703,8 @@ pub fn on_tick(combat: &mut MatchCombat, now: Instant, debug_hold: bool) -> Vec<
         // The tick is the ONLY thing that moves it for a player who stops sending
         // input mid-swing, so this must run here as well as on the input path.
         f.reconcile_scheduled_states(now);
+        // Report #652: after the swing advanced, a held guard may now rise.
+        f.reconcile_guard_gate(now);
         // A chain whose Recovery ran out with no new charge begun is over (02 R1).
         let charge = f.charge_began_at.unwrap_or(now);
         f.expire_combo_chain(charge);
@@ -13017,7 +13055,9 @@ mod phase4_tests {
         on_c2s_input(&mut combat, 0, &make_act_frame(false, 0.25, false), release);
         let _ = drain_state_changes(&mut combat, release);
 
-        let guard_at = release + Duration::from_millis(200);
+        // Past the Light Recovery gate (Recovery from +67 ms, block from +317 ms;
+        // report #652), before the swing's Idle at +617 ms.
+        let guard_at = release + Duration::from_millis(350);
         on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), guard_at);
         assert_eq!(
             combat.fighters[0].actor_state(),
@@ -14575,6 +14615,202 @@ mod phase4_tests {
         assert!(combat.fighters[0].guard_held, "precondition");
         combat.reset_fighters_for_next_round(now + Duration::from_secs(1));
         assert!(!combat.fighters[0].guard_held);
+    }
+
+    // ---- Report #652: a block press cannot cut the player's own strike short -----
+    //
+    // Pogagoga: pressing block during one's own (two-handed) strike cancelled the
+    // strike animation and blocked instantly. Retail's `CanTransitionTo` (combat-spec
+    // 12 §3) never goes Charging/AutoAttack/FollowThrough -> Blocking, and Recovery ->
+    // Blocking only after `recoveryToBlockTime` (Light 0.25 / Versatile 0.50 / Heavy
+    // 0.70 s). Of 3,269 retail guard raises, 0 came from a charge or a swing, and the
+    // Recovery ones spike at exactly the gate: a held block rises when it opens.
+
+    /// The gate is an f32 seconds value, so the instant can differ by nanoseconds.
+    fn assert_near(got: Option<Instant>, want: Instant) {
+        let got = got.expect("guard raised");
+        let diff = if got > want { got - want } else { want - got };
+        assert!(diff < Duration::from_millis(1), "raised {diff:?} off the gate");
+    }
+
+    fn heavy(combat: &mut MatchCombat, slot: usize) {
+        combat.fighters[slot].loadout.weapon.weight = Some(super::super::tables::Weight::Heavy);
+    }
+
+    /// Press the attack at `t - hold` and release it at `t`; returns the instant
+    /// the swing's Recovery begins.
+    fn commit_swing(combat: &mut MatchCombat, slot: usize, hold_ms: u64, t: Instant) -> Instant {
+        let press = t - Duration::from_millis(hold_ms);
+        on_c2s_input(combat, slot, &make_act_frame(true, 0.0, false), press);
+        on_c2s_input(combat, slot, &make_act_frame(false, hold_ms as f32 / 1000.0, false), t);
+        assert!(
+            combat.pending_hits.iter().any(|h| h.sender == slot),
+            "precondition: the swing committed"
+        );
+        combat.fighters[slot].recovery_began_at.expect("swing schedules Recovery")
+    }
+
+    #[test]
+    fn report_652_a_block_pressed_during_a_heavy_swing_waits_for_the_recovery_gate() {
+        let now = Instant::now();
+        let mut combat = live_combat(now);
+        heavy(&mut combat, 0);
+        let hp_before = combat.fighters[1].health;
+        let t = now + Duration::from_millis(500);
+        let recovery = commit_swing(&mut combat, 0, 450, t);
+
+        // Block pressed 0.2 s into the strike, and held.
+        let press = t + Duration::from_millis(200);
+        on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), press);
+        assert_ne!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        assert!(combat.fighters[0].block_phase(press).is_none());
+        assert!(combat.fighters[0].guard_held);
+
+        // The strike still lands and plays out into Recovery.
+        let _ = on_tick(&mut combat, press + Duration::from_millis(1), false);
+        assert!(
+            combat.fighters[1].health < hp_before,
+            "the committed swing must still land"
+        );
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+
+        // Not yet at 0.65 s into Recovery...
+        let early = recovery + Duration::from_millis(650);
+        let _ = on_tick(&mut combat, early, false);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+        assert!(combat.fighters[0].block_phase(early).is_none());
+
+        // ...and up, timed from exactly recoveryToBlockTime (0.70 s), once past it.
+        let late = recovery + Duration::from_millis(720);
+        let mut out = on_tick(&mut combat, late, false);
+        out.extend(drain_state_changes(&mut combat, late));
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        assert_near(
+            combat.fighters[0].block_raised_at,
+            recovery + Duration::from_millis(700),
+        );
+        assert!(gmid41_count(&out) >= 1, "the guard goes out on the wire");
+    }
+
+    #[test]
+    fn report_652_a_block_pressed_mid_charge_does_not_kill_the_swing() {
+        let now = Instant::now();
+        let mut combat = live_combat(now);
+        heavy(&mut combat, 0);
+        let t0 = now + Duration::from_millis(100);
+        on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, false), t0);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Charging);
+
+        // Block pressed while the charge is held.
+        on_c2s_input(
+            &mut combat,
+            0,
+            &make_act_frame(true, 0.0, true),
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(
+            combat.fighters[0].actor_state(),
+            ActorStateType::Charging,
+            "a guard press cannot cut a charge short"
+        );
+        assert!(combat.fighters[0].charge_press_at.is_some());
+
+        // The attack release still swings.
+        let t = t0 + Duration::from_millis(450);
+        on_c2s_input(&mut combat, 0, &make_act_frame(false, 0.45, false), t);
+        assert!(
+            combat.pending_hits.iter().any(|h| h.sender == 0),
+            "the release after a mid-charge block press must still swing"
+        );
+        assert!(combat.fighters[0].guard_held, "the block button is still down");
+        let recovery = combat.fighters[0].recovery_began_at.unwrap();
+
+        // And the held guard goes up when the swing's Recovery gate opens.
+        let _ = on_tick(&mut combat, recovery + Duration::from_millis(600), false);
+        assert_ne!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        let _ = on_tick(&mut combat, recovery + Duration::from_millis(710), false);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+    }
+
+    /// The control: a block let go before the gate opens never rises.
+    #[test]
+    fn report_652_a_block_released_before_the_gate_never_rises() {
+        let now = Instant::now();
+        let mut combat = live_combat(now);
+        heavy(&mut combat, 0);
+        let t = now + Duration::from_millis(500);
+        let recovery = commit_swing(&mut combat, 0, 450, t);
+        on_c2s_input(
+            &mut combat,
+            0,
+            &make_act_frame(true, 0.0, true),
+            t + Duration::from_millis(200),
+        );
+        on_c2s_input(
+            &mut combat,
+            0,
+            &make_act_frame(false, 0.0, true),
+            t + Duration::from_millis(400),
+        );
+        for ms in [500u64, 700, 750, 900, 1_100, 1_500] {
+            let at = recovery + Duration::from_millis(ms);
+            let _ = on_tick(&mut combat, at, false);
+            assert_ne!(
+                combat.fighters[0].actor_state(),
+                ActorStateType::Blocking,
+                "released guard rose at +{ms} ms"
+            );
+            assert!(combat.fighters[0].block_phase(at).is_none());
+        }
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Idle);
+    }
+
+    #[test]
+    fn report_652_a_light_weapon_gate_is_a_quarter_second() {
+        let now = Instant::now();
+        let mut combat = live_combat(now); // Light fixture
+        let t = now + Duration::from_millis(500);
+        let recovery = commit_swing(&mut combat, 0, 250, t);
+        on_c2s_input(
+            &mut combat,
+            0,
+            &make_act_frame(true, 0.0, true),
+            t + Duration::from_millis(100),
+        );
+        let _ = on_tick(&mut combat, recovery + Duration::from_millis(200), false);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+        let _ = on_tick(&mut combat, recovery + Duration::from_millis(270), false);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        assert_near(
+            combat.fighters[0].block_raised_at,
+            recovery + Duration::from_millis(250),
+        );
+    }
+
+    #[test]
+    fn report_652_a_block_pressed_in_recovery_past_the_gate_rises_at_once() {
+        let now = Instant::now();
+        let mut combat = live_combat(now);
+        heavy(&mut combat, 0);
+        let t = now + Duration::from_millis(500);
+        let recovery = commit_swing(&mut combat, 0, 450, t);
+        let at = recovery + Duration::from_millis(800);
+        let _ = on_tick(&mut combat, at, false);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+        on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), at);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        assert_eq!(combat.fighters[0].block_raised_at, Some(at));
+    }
+
+    #[test]
+    fn report_652_a_block_from_idle_is_still_immediate() {
+        let now = Instant::now();
+        let mut combat = live_combat(now);
+        heavy(&mut combat, 0);
+        on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), now);
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        assert_eq!(combat.fighters[0].block_raised_at, Some(now));
+        assert!(!combat.fighters[0].guard_gate_pending);
     }
 
     /// End to end, the reporter's case: the opponent's swing that arrives after the
@@ -23011,11 +23247,14 @@ mod crit_charge_combo_tests {
     #[test]
     fn a_guard_a_spell_or_a_midline_crossing_ends_the_chain() {
         let now = Instant::now();
-        let press2 = now + Duration::from_secs_f32(0.45);
+        // Inside the first swing's Recovery (0.317 s .. 0.867 s on Light).
+        let press2 = now + Duration::from_secs_f32(0.70);
 
         let mut guard = fight(now, Weight::Light, 200.0);
         swing(&mut guard, RIGHT, RIGHT, now, 0.25);
-        let g = now + Duration::from_secs_f32(0.30);
+        // Past Recovery's `recoveryToBlockTime` (0.25 s), so the guard can rise
+        // (report #652: an earlier press waits for the gate).
+        let g = now + Duration::from_secs_f32(0.60);
         on_c2s_input(&mut guard, 0, &make_act_frame(true, 0.0, true), g);
         on_c2s_input(
             &mut guard,
