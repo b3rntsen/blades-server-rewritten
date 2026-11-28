@@ -189,17 +189,134 @@ fn cap_event_gear(
     gift: &arena_fight_gift::FightGiftRow,
     entry: &mut CharacterDbEntryEconomy,
 ) -> u64 {
-    let Some((event, _)) = gift.event() else {
+    let Some(rule) = event_gear_rule(gift) else {
         return 0;
     };
     gift_capacity::cap_gift_gear(
         reward,
-        event.gear_rule(),
+        rule,
         gift.id,
         &entry.character.0,
         &entry.inventory.0,
         &mut entry.server_state.0.deferred_gift_gear,
     )
+}
+
+/// The backpack rule an arena gift carries: an event gift's (tracker #526), and
+/// none for the every-25th-fight weapon. One lookup for the claim and the view.
+fn event_gear_rule(gift: &arena_fight_gift::FightGiftRow) -> Option<gift_capacity::GearCapRule> {
+    gift.event().map(|(event, _)| event.gear_rule())
+}
+
+/// The character's economy row (character, inventory, server state), unlocked:
+/// for a view, never for a write.
+async fn economy_entry(
+    conn: &mut diesel_async::AsyncPgConnection,
+    character_id: Uuid,
+) -> Option<CharacterDbEntryEconomy> {
+    use crate::schema::characters;
+    characters::table
+        .filter(characters::id.eq(character_id))
+        .select(CharacterDbEntryEconomy::as_select())
+        .first(conn)
+        .await
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// A gift with a backpack rule as its claim would pay it right now
+/// ([`gift_capacity::claimable_view`]), or `None` when that lists nothing the
+/// client would accept.
+fn view_under_rule(
+    def: &GiftDef,
+    rule: gift_capacity::GearCapRule,
+    entry: &CharacterDbEntryEconomy,
+    globals: &ServerGlobal,
+) -> Option<GiftDef> {
+    view_under_rule_with(
+        def,
+        rule,
+        entry,
+        &globals.game_data.items_template,
+        &globals.repair_data,
+    )
+}
+
+fn view_under_rule_with(
+    def: &GiftDef,
+    rule: gift_capacity::GearCapRule,
+    entry: &CharacterDbEntryEconomy,
+    items: &std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem>,
+    repair_data: &blades_lib::features::repair::RepairData,
+) -> Option<GiftDef> {
+    let view = gift_capacity::claimable_view(
+        def,
+        rule,
+        &entry.character.0,
+        &entry.inventory.0,
+        items,
+        repair_data,
+    );
+    gift_capacity::lists_anything(&view).then_some(view)
+}
+
+/// What the GET view of an unclaimed-or-claimed arena gift lists, or `None`
+/// when it must not be offered at all.
+///
+/// The client's reward screen lists THIS, not the claim's response (tracker
+/// #526/#651), so an event gift's view lists only the gear its claim would
+/// hand over now; the rest is still filed by the claim and paid later by the
+/// deferred-gear banner. An event gift with no room for any of it lists
+/// nothing, which the client refuses — so it is `None`, and the announcements
+/// feed does not advertise it until there is room.
+///
+/// A claimed gift, or the every-25th weapon (no rule), is the gift as it is.
+/// `economy` is needed only for an unclaimed event gift; without it the gift
+/// is shown whole, as before.
+pub(crate) fn arena_gift_view(
+    gift: &arena_fight_gift::FightGiftRow,
+    economy: Option<&CharacterDbEntryEconomy>,
+    globals: &ServerGlobal,
+) -> Option<GiftDef> {
+    arena_gift_view_with(
+        gift,
+        economy,
+        &globals.game_data.items_template,
+        &globals.repair_data,
+    )
+}
+
+fn arena_gift_view_with(
+    gift: &arena_fight_gift::FightGiftRow,
+    economy: Option<&CharacterDbEntryEconomy>,
+    items: &std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem>,
+    repair_data: &blades_lib::features::repair::RepairData,
+) -> Option<GiftDef> {
+    let def = gift.gift_def()?;
+    match (event_gear_rule(gift), economy) {
+        (Some(rule), Some(entry)) if gift.granted_at.is_none() => {
+            view_under_rule_with(&def, rule, entry, items, repair_data)
+        }
+        _ => Some(def),
+    }
+}
+
+/// The economy row an arena gift view needs, read only when one of `gifts` is
+/// an unclaimed event gift.
+pub(crate) async fn economy_for_arena_gifts(
+    conn: &mut diesel_async::AsyncPgConnection,
+    character_id: Uuid,
+    gifts: &[arena_fight_gift::FightGiftRow],
+) -> Option<CharacterDbEntryEconomy> {
+    if gifts
+        .iter()
+        .any(|g| g.granted_at.is_none() && event_gear_rule(g).is_some())
+    {
+        economy_entry(conn, character_id).await
+    } else {
+        None
+    }
 }
 
 /// Take the owed gear that is due and fits off the character's file, as a
@@ -444,8 +561,9 @@ pub async fn get_global_gift(
         if !season_store::award_belongs_to_alt(gift.source_alt_uuid, alt) {
             return Err(map_gift_err(GiftError::NotFound));
         }
-        let def = gift
-            .gift_def()
+        let economy =
+            economy_for_arena_gifts(&mut conn, character_id, std::slice::from_ref(&gift)).await;
+        let def = arena_gift_view(&gift, economy.as_ref(), &app_state)
             .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
         return Ok(Json(GiftViewResponse {
             global_gift: GiftView {
@@ -488,6 +606,37 @@ pub async fn get_global_gift(
         .get(&gift_id)
         .copied()
         .unwrap_or(0);
+
+    // A gift outside its window is not a live gift, and is never served as one
+    // to a character that has not claimed it (tracker #651). Retail's expired
+    // Sunset Gift (50,000 gems, 1,000 sigils) was served here on every feed
+    // refresh, and the client's single pending-gift field let that view land on
+    // another gift's reward screen. Same answer as an unknown id. A claimed
+    // gift keeps its view, as a claimed season gift does. Calendar doors run on
+    // the calendar clock, as their claim does.
+    let now = if blades_lib::features::december_2026::door(gift_id).is_some() {
+        crate::december::clock_for(&mut conn, character_id, now_secs()).await
+    } else {
+        now_secs()
+    };
+    if claim_count == 0 && !gifts::is_open(&def, now) {
+        return Err(map_gift_err(GiftError::NotFound));
+    }
+
+    // A gift with a backpack rule (the calendar's armour doors) lists only the
+    // gear its claim would hand over now, for the same reason as an arena event
+    // gift. Should that list nothing, the gift is shown whole rather than made
+    // unclaimable: a door closes at midnight, and its claim still files every
+    // piece for the later payout.
+    let def = match gift_capacity::rule_for(gift_id) {
+        Some(rule) if claim_count < def.claim_count_limit => {
+            match economy_entry(&mut conn, character_id).await {
+                Some(entry) => view_under_rule(&def, rule, &entry, &app_state).unwrap_or(def),
+                None => def,
+            }
+        }
+        _ => def,
+    };
 
     Ok(Json(GiftViewResponse {
         global_gift: GiftView {
@@ -1449,5 +1598,98 @@ mod deferred_gear_tests {
         assert_eq!(held, 0);
         assert_eq!(reward.items.len(), 3);
         assert!(e.server_state.0.deferred_gift_gear.is_empty());
+    }
+
+    /// Gear for every template of `def` but the Beacon, which is a decoration.
+    fn item_types(
+        def: &GiftDef,
+    ) -> std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem> {
+        def.items
+            .iter()
+            .map(|l| {
+                let kind = if l.item_template_id == crate::arena::arena_event::BEACON_DECORATION {
+                    1
+                } else {
+                    3
+                };
+                (
+                    l.item_template_id,
+                    blades_lib::game_data::GameDataItem {
+                        name: String::new(),
+                        r#type: kind,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn gear_count(def: &GiftDef) -> u64 {
+        def.items
+            .iter()
+            .filter(|l| l.item_template_id != crate::arena::arena_event::BEACON_DECORATION)
+            .map(|l| l.quantity)
+            .sum()
+    }
+
+    /// THE BUG (tracker #526/#651): the reward screen lists the GET view, and
+    /// the view listed all eight pieces of the participation gift while the
+    /// claim handed over five. The view now lists what the claim pays, Beacons
+    /// included, at every fill level.
+    #[test]
+    fn an_event_gift_view_lists_what_its_claim_pays() {
+        use crate::arena::arena_event::{BEACON_DECORATION, HAPPY_HOUR_2026_11_28 as E};
+        let row = fight_gift_row(
+            E.milestone(0),
+            serde_json::to_value(E.participation_gift()).unwrap(),
+        );
+        let def = row.gift_def().unwrap();
+        let types = item_types(&def);
+        for used in [0, 100, 106, 109, 113, 114, 200] {
+            let e = entry(used, 0);
+            let view = arena_gift_view_with(&row, Some(&e), &types, &repair())
+                .expect("the Beacons always arrive, so it is always shown");
+            let mut reward = claimed(&def);
+            cap_event_gear(&mut reward, &row, &mut entry(used, 0));
+            assert_eq!(
+                gear_count(&view),
+                reward.items.len() as u64,
+                "backpack at {used}"
+            );
+            assert_eq!(
+                view.items
+                    .iter()
+                    .find(|l| l.item_template_id == BEACON_DECORATION)
+                    .map(|l| l.quantity),
+                Some(2)
+            );
+        }
+        // Without the economy row it is shown whole, as before.
+        let whole = arena_gift_view_with(&row, None, &types, &repair()).unwrap();
+        assert_eq!(gear_count(&whole), 8);
+    }
+
+    /// An event weapon with no room at all lists nothing the client would
+    /// accept, so it is not offered — the feed skips it until there is room.
+    /// A claimed one, and the every-25th-fight weapon, are shown as they are.
+    #[test]
+    fn an_event_weapon_with_no_room_is_not_offered() {
+        use crate::arena::arena_event::HAPPY_HOUR_2026_11_28 as E;
+        let line = E.weapon_gift(Uuid::from_u128(2), 1);
+        let row = fight_gift_row(E.milestone(1), serde_json::to_value(&line).unwrap());
+        let types = item_types(&row.gift_def().unwrap());
+        assert!(arena_gift_view_with(&row, Some(&entry(114, 0)), &types, &repair()).is_none());
+        // CONTROL: one free slot, and it is offered with its weapon.
+        let view = arena_gift_view_with(&row, Some(&entry(113, 0)), &types, &repair()).unwrap();
+        assert_eq!(gear_count(&view), 1);
+
+        let mut claimed_row = fight_gift_row(E.milestone(1), serde_json::to_value(&line).unwrap());
+        claimed_row.granted_at = Some(1);
+        assert!(
+            arena_gift_view_with(&claimed_row, Some(&entry(114, 0)), &types, &repair()).is_some()
+        );
+
+        let monthly = fight_gift_row(25, serde_json::to_value(&line).unwrap());
+        let view = arena_gift_view_with(&monthly, Some(&entry(400, 0)), &types, &repair()).unwrap();
+        assert_eq!(gear_count(&view), 1);
     }
 }
