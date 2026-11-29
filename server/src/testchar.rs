@@ -609,7 +609,20 @@ pub(crate) async fn apply_migration_for_tests(conn: &mut AsyncPgConnection) {
     )
     .await
     .expect("dev_alt_lock_accounts migration applies");
+    // And AI copies' accounts (`crate::character_names::is_ai_copy_user`) — the
+    // table only: the migration's registry function needs the names schema.
+    diesel_async::SimpleAsyncConnection::batch_execute(conn, AI_COPY_USERS_DDL_FOR_TESTS)
+        .await
+        .expect("arena_ai_copy_users table applies");
 }
+
+/// `arena_ai_copy_users` as `2026-11-16-000002-0000_ai_copy_users` creates it.
+#[cfg(test)]
+pub(crate) const AI_COPY_USERS_DDL_FOR_TESTS: &str =
+    "CREATE TABLE IF NOT EXISTS arena_ai_copy_users (
+    user_id   UUID PRIMARY KEY,
+    marked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)";
 
 #[cfg(test)]
 mod tests {

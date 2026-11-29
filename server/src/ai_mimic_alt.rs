@@ -300,6 +300,24 @@ mod tests {
     use super::*;
     use diesel_async::SimpleAsyncConnection;
 
+    /// Tracker #677: an AI copy is an opponent, never a player on a ranking. Every
+    /// query a board, a season award or a guild score is built from leaves its
+    /// account out; each is pinned here so none can quietly lose the clause (the
+    /// DB tests `an_ai_copy_never_ranks_and_its_namesake_player_still_does` and
+    /// `the_human_board_never_lists_an_ai_copy` prove the clause filters).
+    #[test]
+    fn every_ranking_query_leaves_ai_copies_out() {
+        let marker = "FROM arena_ai_copy_users ai WHERE ai.user_id";
+        let ranked = crate::arena::leaderboards::RANKED_CTE;
+        assert_eq!(ranked.matches(marker).count(), 2, "live AND saved alts");
+        // Season standings: the awards and `guilds.trophies` are built on them.
+        assert!(crate::arena::season_store::FREEZE_STANDINGS_SQL.contains(marker));
+        assert!(crate::arena::ranking::h2h_board_sql(true).contains(marker));
+        assert!(crate::arena::ranking::h2h_board_sql(false).contains(marker));
+        assert!(crate::arena::top100_boards::GUILD_ROSTER_SQL.contains(marker));
+        assert!(crate::arena::monthly_matches::MONTHLY_MATCHES_SQL.contains(marker));
+    }
+
     const SCHEMA: &str = "
         CREATE TABLE users (
             id UUID PRIMARY KEY,

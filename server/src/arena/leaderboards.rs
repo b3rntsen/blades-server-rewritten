@@ -229,6 +229,12 @@ pub(crate) const RANKED_CTE: &str = "
               AND NOT EXISTS (
                     SELECT 1 FROM dev_alt_lock_accounts dl WHERE dl.child_character_id = c.id
               )
+              -- An AI copy is an opponent, not a player: its account
+              -- (`arena_ai_copy_users`) never ranks, whatever cups it was copied
+              -- with (tracker #677).
+              AND NOT EXISTS (
+                    SELECT 1 FROM arena_ai_copy_users ai WHERE ai.user_id = c.user_id
+              )
             UNION ALL
             -- A switched-out alt keeps its own wins and its own guild: the
             -- membership parked in its newest version, while that guild exists.
@@ -266,6 +272,9 @@ pub(crate) const RANKED_CTE: &str = "
                   )
                   AND NOT EXISTS (
                         SELECT 1 FROM test_characters tc WHERE tc.alt_uuid = v.source_alt_uuid
+                  )
+                  AND NOT EXISTS (
+                        SELECT 1 FROM arena_ai_copy_users ai WHERE ai.user_id = v.user_id
                   )
                 -- The NEWEST snapshot, not the best: an alt that lost cups after
                 -- its peak ranks on what it holds now. The > 0 filter is applied

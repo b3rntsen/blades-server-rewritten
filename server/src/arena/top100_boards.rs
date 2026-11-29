@@ -553,7 +553,8 @@ pub(crate) const GUILD_ROSTER_SQL: &str = "\
     WHERE gm.guild_id = $1 \
       AND NOT EXISTS (SELECT 1 FROM test_characters tc \
                       WHERE tc.alt_uuid = COALESCE(c.source_alt_uuid, c.id)) \
-      AND NOT EXISTS (SELECT 1 FROM dev_alt_lock_accounts dl WHERE dl.child_character_id = c.id)";
+      AND NOT EXISTS (SELECT 1 FROM dev_alt_lock_accounts dl WHERE dl.child_character_id = c.id) \
+      AND NOT EXISTS (SELECT 1 FROM arena_ai_copy_users ai WHERE ai.user_id = c.user_id)";
 
 /// `GET /api/dev/v1/arena-ranking/guild-members?guild_id=X&board=game|h2h&season=…`
 /// — how a guild's score on the website's top 100 is made up, member by member.

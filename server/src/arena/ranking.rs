@@ -1352,6 +1352,7 @@ pub(crate) const H2H_REPLAY_ROWS_CTE: &str = "\
 /// the alt itself is in: the live membership, or the one parked in its newest
 /// version while that guild exists. An operator test alt is never listed (the
 /// replay already gives it no rating; this keeps it off even if one existed).
+/// Nor is an AI copy's account (`arena_ai_copy_users`, tracker #677).
 pub(crate) const H2H_BOARD_ENTRIES_SQL: &str = "\
     WITH entries AS ( \
          SELECT r.character_id, r.alt_key, r.rating, r.wins, r.losses, r.ties, r.matches, \
@@ -1389,6 +1390,7 @@ pub(crate) const H2H_BOARD_ENTRIES_SQL: &str = "\
          WHERE r.matches >= $1 {SEASON_FILTER} \
            AND NOT EXISTS (SELECT 1 FROM test_characters tc WHERE tc.alt_uuid = r.alt_key) \
            AND NOT EXISTS (SELECT 1 FROM dev_alt_lock_accounts dl WHERE dl.child_character_id = c.id) \
+           AND NOT EXISTS (SELECT 1 FROM arena_ai_copy_users ai WHERE ai.user_id = c.user_id) \
      ) \
      SELECT row_number() OVER (ORDER BY rating DESC, matches DESC, last_match_at ASC NULLS LAST, \
                                         character_id, alt_key) AS rank, \
@@ -2257,7 +2259,7 @@ mod tests {
                  ties INTEGER NOT NULL DEFAULT 0, matches INTEGER NOT NULL DEFAULT 0, \
                  last_match_at TIMESTAMPTZ, PRIMARY KEY (season_id, character_id))",
             "CREATE TABLE characters (id UUID PRIMARY KEY, character JSONB NOT NULL, \
-                 source_alt_uuid UUID)",
+                 source_alt_uuid UUID, user_id UUID)",
             "CREATE TABLE character_versions (id UUID PRIMARY KEY, character_id UUID NOT NULL, \
                  user_id UUID, \
                  source_alt_uuid UUID, character JSONB NOT NULL, server_state JSONB, \
@@ -3032,6 +3034,74 @@ mod tests {
             .get_results(conn)
             .await
             .unwrap()
+        }
+
+        /// Tracker #677: an AI copy's account (`arena_ai_copy_users`) is never on
+        /// the human board, whatever rating it holds; the real player of the same
+        /// name is.
+        #[tokio::test]
+        async fn the_human_board_never_lists_an_ai_copy() {
+            let Some(mut conn) = fixture().await else {
+                eprintln!("SKIP: TEST_DATABASE_URL unset — AI-copy h2h exclusion not verified");
+                return;
+            };
+            let season = Uuid::from_u128(1000);
+            seed_season(&mut conn, season, 1_700_000_000, 1_700_086_400).await;
+            let (player, copy) = (Uuid::from_u128(0x61), Uuid::from_u128(0x62));
+            let (player_user, copy_user) = (Uuid::from_u128(0x71), Uuid::from_u128(0x72));
+            for (id, user, rating) in [(player, player_user, 1500), (copy, copy_user, 1900)] {
+                seed_alt_character(&mut conn, id, None, "juniormunk").await;
+                diesel::sql_query("UPDATE characters SET user_id = $1 WHERE id = $2")
+                    .bind::<diesel::sql_types::Uuid, _>(user)
+                    .bind::<diesel::sql_types::Uuid, _>(id)
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                for table in ["arena_h2h_ratings", "arena_h2h_season_ratings"] {
+                    let season_col = if table == "arena_h2h_season_ratings" {
+                        format!("'{season}', ")
+                    } else {
+                        String::new()
+                    };
+                    let cols = if season_col.is_empty() {
+                        ""
+                    } else {
+                        "season_id, "
+                    };
+                    diesel::sql_query(format!(
+                        "INSERT INTO {table} ({cols}character_id, alt_key, rating, wins, matches) \
+                         VALUES ({season_col}'{id}', '{id}', {rating}, 5, 5)"
+                    ))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                }
+            }
+            async fn names(conn: &mut AsyncPgConnection, season: Option<Uuid>) -> Vec<(Uuid, i32)> {
+                h2h_board(conn, season, 1, 100)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| (e.character_id, e.rating))
+                    .collect()
+            }
+            // The control: unmarked, the copy is listed (first, on its rating).
+            assert_eq!(
+                names(&mut conn, Some(season)).await,
+                vec![(copy, 1900), (player, 1500)]
+            );
+
+            diesel::sql_query("INSERT INTO arena_ai_copy_users (user_id) VALUES ($1)")
+                .bind::<diesel::sql_types::Uuid, _>(copy_user)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(names(&mut conn, Some(season)).await, vec![(player, 1500)]);
+            assert_eq!(
+                names(&mut conn, None).await,
+                vec![(player, 1500)],
+                "all-time too"
+            );
         }
 
         /// NBS-2, measured: Ivan (an alt switched out of the live row, whose live

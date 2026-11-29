@@ -266,7 +266,9 @@ pub const AWARD_BELONGS_TO_LIVE_ALT_SQL: &str = "(a.source_alt_uuid IS NULL \
 ///
 /// An operator test alt (`crate::testchar`) has no standing: it is not
 /// placed, not awarded, and adds nothing to its guild's season score or to
-/// `guilds.trophies` (`guild::recompute_guild_trophies` reads this).
+/// `guilds.trophies` (`guild::recompute_guild_trophies` reads this). Neither has
+/// an AI copy (`arena_ai_copy_users`, tracker #677): it is an opponent, not a
+/// player, so it is never placed, awarded or counted toward a guild.
 pub(crate) const FREEZE_STANDINGS_SQL: &str = "\
     WITH season_results AS ( \
          SELECT r.character_id, r.recorded_at, r.id, r.trophy_delta, r.win, \
@@ -322,6 +324,7 @@ pub(crate) const FREEZE_STANDINGS_SQL: &str = "\
      WHERE m.latest = 1 \
        AND NOT EXISTS (SELECT 1 FROM test_characters tc WHERE tc.alt_uuid = m.alt) \
        AND NOT EXISTS (SELECT 1 FROM dev_alt_lock_accounts dl WHERE dl.child_character_id = c.id) \
+       AND NOT EXISTS (SELECT 1 FROM arena_ai_copy_users ai WHERE ai.user_id = c.user_id) \
      ORDER BY m.trophies DESC, m.matches DESC, c.id, m.alt";
 
 /// Live standings for every character that scored, best first.

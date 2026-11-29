@@ -7405,6 +7405,134 @@ mod tests {
             );
         }
 
+        /// Tracker #677: "juniormunk" was on the Top 100 twice — the player in
+        /// their guild, and the AI copy the website's "Mimic as AI" made of them
+        /// (an `arena_ai_copy_users` account, stored under the bare name and
+        /// holding the cups it was copied with). An AI copy is an opponent, not
+        /// a player: it is on no board, in no season standing (so it is never
+        /// awarded) and adds nothing to a guild's score — while the real player
+        /// of the same name keeps their place.
+        #[tokio::test]
+        async fn an_ai_copy_never_ranks_and_its_namesake_player_still_does() {
+            use diesel::sql_types::{BigInt, Uuid as SqlUuid};
+            let mut c = db!();
+            let season = Uuid::new_v4();
+            let now = chrono::Utc::now().timestamp();
+            let (starts, ends) = (now - 86_400, now + 86_400);
+            let (player, player_user) = seed_character(&mut c, "juniormunk", 50, 0).await;
+            let (copy, copy_user) = seed_character(&mut c, "juniormunk", 50, 0).await;
+            // A kept version under the copy's account too: the board's saved-alt
+            // branch must leave it out as well.
+            let copy_alt = Uuid::new_v4();
+            let mut sql = format!(
+                "INSERT INTO arena_seasons (id, number, name, starts_at, ends_at, status) \
+                     VALUES ('{season}', 3, 'S', {starts}, {ends}, 'active'); \
+                 INSERT INTO guilds (id, name, tag_id) VALUES ('g1', 'New Bladers', '1234'); \
+                 INSERT INTO guild_members (guild_id, user_id, character_id) VALUES \
+                     ('g1', '{player_user}', '{player}'), ('g1', '{copy_user}', '{copy}'); \
+                 INSERT INTO character_versions (id, character_id, user_id, source_alt_uuid, \
+                     name, level, character, data, inventory, wallet, server_state, saved_at) \
+                   VALUES ('{}', '{copy}', '{copy_user}', '{copy_alt}', 'juniormunk', 50, \
+                     '{{\"name\":\"juniormunk\",\"pvpTrophies\":900,\"pvpSeasonId\":\"{season}\"}}', \
+                     '{{}}', '{{}}', '{{}}', '{{}}', {now}); ",
+                Uuid::new_v4(),
+            );
+            for (cid, cups) in [(player, 120), (copy, 2670)] {
+                sql += &format!(
+                    "UPDATE characters SET character = character || \
+                         '{{\"pvpTrophies\":{cups},\"pvpSeasonId\":\"{season}\"}}'::jsonb \
+                       WHERE id = '{cid}'; \
+                     INSERT INTO arena_match_results (id, character_id, win, trophy_delta, recorded_at) \
+                       VALUES ('{}', '{cid}', true, {cups}, to_timestamp({})); ",
+                    Uuid::new_v4(),
+                    now - 600,
+                );
+            }
+            diesel_async::SimpleAsyncConnection::batch_execute(&mut c, &sql)
+                .await
+                .unwrap();
+
+            async fn board(c: &mut AsyncPgConnection) -> Vec<(Uuid, String, i64)> {
+                crate::arena::leaderboards::ranked_entries(c, 100, 0)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| (e.user_id, e.character_name, e.score))
+                    .collect()
+            }
+            #[derive(diesel::QueryableByName)]
+            struct Standing {
+                #[diesel(sql_type = SqlUuid)]
+                character_id: Uuid,
+                #[diesel(sql_type = BigInt)]
+                trophies: i64,
+            }
+            async fn standings(c: &mut AsyncPgConnection, s: i64, e: i64) -> Vec<(Uuid, i64)> {
+                diesel::sql_query(crate::arena::season_store::FREEZE_STANDINGS_SQL)
+                    .bind::<BigInt, _>(s)
+                    .bind::<BigInt, _>(e)
+                    .load::<Standing>(c)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| (r.character_id, r.trophies))
+                    .collect()
+            }
+            #[derive(diesel::QueryableByName)]
+            struct GuildCups {
+                #[diesel(sql_type = BigInt)]
+                trophies: i64,
+            }
+            async fn guild_cups(c: &mut AsyncPgConnection) -> i64 {
+                crate::guild::recompute_guild_trophies_for_tests(c).await;
+                diesel::sql_query("SELECT trophies FROM guilds WHERE id = 'g1'")
+                    .get_result::<GuildCups>(c)
+                    .await
+                    .unwrap()
+                    .trophies
+            }
+
+            // The control: until its account is known to be an AI copy's, the
+            // copy ranks like anyone — so every assertion below is down to the
+            // marker alone.
+            let before = board(&mut c).await;
+            assert_eq!(
+                before.len(),
+                3,
+                "player, copy and the copy's kept version: {before:?}"
+            );
+            assert_eq!(standings(&mut c, starts, ends).await.len(), 2);
+            let guild_before = guild_cups(&mut c).await;
+
+            crate::character_names::mark_ai_copy_user(&mut c, copy_user)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                board(&mut c).await,
+                vec![(player_user, "juniormunk".to_string(), 120)],
+                "the in-game board and the website's Top 100 list the player only"
+            );
+            assert_eq!(
+                crate::arena::leaderboards::count_entries(&mut c)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                standings(&mut c, starts, ends).await,
+                vec![(player, 120)],
+                "the season standings (awards, guild ladder) hold the player only"
+            );
+            let guild_after = guild_cups(&mut c).await;
+            assert_eq!(
+                guild_after,
+                crate::arena::season_store::guild_weighted_score(vec![120]),
+                "the guild keeps its player's share and loses the copy's (was {guild_before})"
+            );
+            assert!(guild_after < guild_before);
+        }
+
         fn error_code(err: &crate::BladeApiError) -> String {
             format!("{err:?}")
         }
