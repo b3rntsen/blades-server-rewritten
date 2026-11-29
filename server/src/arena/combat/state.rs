@@ -2638,6 +2638,15 @@ impl Fighter {
             .any(|e| e.is_maneuver && now < e.until)
     }
 
+    /// Is one of this fighter's own spells still in its interruptible phase — an
+    /// `AbilityChannel` wind-up or a channel — i.e. is its client in `Channeling` for
+    /// the cast? See [`Self::reconcile_guard_gate`] (report #659).
+    pub fn own_spell_running(&self, now: Instant) -> bool {
+        self.executions
+            .iter()
+            .any(|e| !e.is_maneuver && e.started_at <= now && now < e.until)
+    }
+
     /// Is an op53 cast pose still standing, i.e. is the client showing this actor in
     /// `Channeling`? `Actor$$CanCast@0x1c58f54` lets a cast through from Channeling.
     pub fn in_channel_pose(&self, now: Instant) -> bool {
@@ -3141,6 +3150,18 @@ impl Fighter {
             // Fury's own end resumes a held guard (`reconcile_fury_end`).
             return false;
         }
+        // Report #659: a spell cast from the swing's Recovery while this guard waited
+        // (CanCast lets it through: the actor is not Blocking) puts the client in
+        // `Channeling`, and a guard raised there self-interrupts the spell
+        // (`ChannelingState$$EndChanneling@0x1a52578`, op59) — the magicka is lost and
+        // the cooldown restarts, for a block the player pressed BEFORE casting. The
+        // client never raises a deferred guard over its own cast, so the wait goes on
+        // until the wind-up or channel ends and the still-held guard rises then. A
+        // fresh press during the cast is not this path: it raises the guard and
+        // cancels the spell, as retail does (105 captured Channeling -> Blocking raises).
+        if self.own_spell_running(now) {
+            return false;
+        }
         let at = match self.guard_gate(now) {
             GuardGate::Open => {
                 // Opened by the Recovery gate: rise at that instant, not at whichever
@@ -3156,6 +3177,16 @@ impl Fighter {
             }
             GuardGate::OpensAt(_) | GuardGate::Closed => return false,
         };
+        // ...and never before a spell it waited on had ended: a guard dated inside the
+        // wind-up would self-interrupt it after all (`self_interrupt_spells` cancels a
+        // spell whose window strictly contains the transition).
+        let at = self
+            .executions
+            .iter()
+            .filter(|e| !e.is_maneuver && e.until <= now)
+            .map(|e| e.until)
+            .fold(at, Instant::max)
+            .min(now);
         self.guard_gate_pending = false;
         self.raise_guard(at);
         true

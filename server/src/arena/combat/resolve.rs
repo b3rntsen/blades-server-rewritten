@@ -12627,7 +12627,7 @@ mod phase4_tests {
     }
     use super::super::gamedata;
     use super::*;
-    use crate::arena::combat::state::{Fighter, NetObjectType, NetRole};
+    use crate::arena::combat::state::{EquippedAbility, Fighter, NetObjectType, NetRole};
 
     // ---------------------------------------------------------------------
     // Phase 4.1 — swing-side classification from real client input geometry
@@ -14919,6 +14919,229 @@ mod phase4_tests {
         assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
         assert_eq!(combat.fighters[0].block_raised_at, Some(now));
         assert!(!combat.fighters[0].guard_gate_pending);
+    }
+
+    // ---- Report #659: a deferred guard must not cancel a spell cast under it -------
+    //
+    // A block held through the player's own swing waits for the Recovery gate (#652).
+    // A spell cast in Recovery after the combo point but before that gate passes
+    // CanCast (the actor is not Blocking), so its magicka is paid and its wind-up
+    // starts. The waiting guard then rose over the wind-up, which self-interrupts the
+    // spell (op59): magicka lost, cooldown restarted. The guard must wait for the
+    // spell to end instead, and rise then if the block is still held.
+
+    const FIREBALL_659: &str = "d07a8d30-9a1c-49b0-866d-97a8aa1534cf";
+    const FROSTBITE_659: &str = "4be1d681-c35d-4540-b255-c2910ac80664";
+
+    fn op59_count(out: &[(usize, Vec<u8>)]) -> usize {
+        out.iter()
+            .filter(|(_, f)| messages::user_message_gmid(f) == Some(59))
+            .count()
+    }
+
+    /// Heavy swing for slot 0, block pressed 20 ms after the release and held; ticks
+    /// to `cast_ms` into Recovery and casts `uuid` there. Returns (combat, cast instant,
+    /// every frame sent so far from the cast on).
+    fn cast_under_deferred_guard_659(
+        uuid: &str,
+        cast_ms: u64,
+    ) -> (MatchCombat, Instant, Vec<(usize, Vec<u8>)>) {
+        let now = Instant::now();
+        let mut combat = live_combat(now);
+        heavy(&mut combat, 0);
+        for f in combat.fighters.iter_mut() {
+            f.max_magicka = 5_000;
+            f.magicka = 5_000;
+        }
+        combat.fighters[0].loadout.abilities.push(EquippedAbility {
+            instance_uuid: uuid.to_string(),
+            level: 1,
+            tag: super::super::loadout::ability_tag_for_template(uuid),
+        });
+        let t = now + Duration::from_millis(500);
+        let recovery = commit_swing(&mut combat, 0, 450, t);
+        on_c2s_input(
+            &mut combat,
+            0,
+            &make_act_frame(true, 0.0, true),
+            t + Duration::from_millis(20),
+        );
+        assert!(combat.fighters[0].guard_gate_pending, "precondition: guard deferred");
+        let cast_at = recovery + Duration::from_millis(cast_ms);
+        let mut tt = t + Duration::from_millis(30);
+        while tt < cast_at {
+            let _ = on_tick(&mut combat, tt, false);
+            let _ = drain_state_changes(&mut combat, tt);
+            tt += Duration::from_millis(10);
+        }
+        let _ = on_tick(&mut combat, cast_at, false);
+        let _ = drain_state_changes(&mut combat, cast_at);
+        assert_eq!(
+            combat.fighters[0].actor_state(),
+            ActorStateType::PlayerRecovery,
+            "precondition: cast from Recovery, before the gate"
+        );
+        let magicka_before = combat.fighters[0].magicka;
+        let frame = messages::request_execute_ability(combat.fighters[0].net_object_id, uuid);
+        let mut out = on_c2s_input(&mut combat, 0, &frame, cast_at);
+        out.extend(drain_state_changes(&mut combat, cast_at));
+        assert!(
+            combat.fighters[0].magicka < magicka_before,
+            "precondition: the cast was accepted and paid for"
+        );
+        assert!(combat.fighters[0].guard_held, "precondition: block still held");
+        (combat, cast_at, out)
+    }
+
+    fn run_ticks_659(
+        combat: &mut MatchCombat,
+        from: Instant,
+        to: Instant,
+        mut each: impl FnMut(&MatchCombat, Instant),
+    ) -> Vec<(usize, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut tt = from;
+        while tt < to {
+            tt += Duration::from_millis(10);
+            out.extend(on_tick(combat, tt, false));
+            out.extend(drain_state_changes(combat, tt));
+            each(combat, tt);
+        }
+        out
+    }
+
+    /// The reporter's case: heavy swing, block held, Fireball 0.3 s into Recovery.
+    /// The fireball lands, no op59, and the held guard rises when the 0.9 s wind-up
+    /// ends — not at the 0.70 s Recovery gate, which falls inside the wind-up.
+    #[test]
+    fn report_659_a_spell_cast_under_a_deferred_guard_is_not_cancelled_by_it() {
+        let (mut combat, cast_at, mut out) = cast_under_deferred_guard_659(FIREBALL_659, 300);
+        let hp_before = combat.fighters[1].health;
+        let wind_up_end = cast_at + Duration::from_millis(900);
+        out.extend(run_ticks_659(
+            &mut combat,
+            cast_at,
+            cast_at + Duration::from_millis(1_500),
+            |c, tt| {
+                if tt < wind_up_end {
+                    assert_ne!(
+                        c.fighters[0].actor_state(),
+                        ActorStateType::Blocking,
+                        "guard rose inside the wind-up at +{} ms",
+                        tt.duration_since(cast_at).as_millis()
+                    );
+                }
+            },
+        ));
+        assert_eq!(op59_count(&out), 0, "the guard must not interrupt the Fireball");
+        assert!(
+            combat.fighters[1].health < hp_before,
+            "the Fireball lands (hp {} -> {})",
+            hp_before,
+            combat.fighters[1].health
+        );
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        assert_near(combat.fighters[0].block_raised_at, wind_up_end);
+        assert!(gmid41_count(&out) >= 1, "the guard goes out on the wire");
+        assert!(!combat.fighters[0].guard_gate_pending);
+    }
+
+    /// Released during the wind-up, the deferred guard never rises.
+    #[test]
+    fn report_659_a_block_released_during_the_wind_up_never_rises() {
+        let (mut combat, cast_at, mut out) = cast_under_deferred_guard_659(FIREBALL_659, 300);
+        let hp_before = combat.fighters[1].health;
+        let release = cast_at + Duration::from_millis(400);
+        out.extend(run_ticks_659(&mut combat, cast_at, release, |_, _| {}));
+        out.extend(on_c2s_input(&mut combat, 0, &make_act_frame(false, 0.0, true), release));
+        assert!(!combat.fighters[0].guard_held);
+        out.extend(run_ticks_659(
+            &mut combat,
+            release,
+            cast_at + Duration::from_millis(2_000),
+            |c, tt| {
+                assert_ne!(
+                    c.fighters[0].actor_state(),
+                    ActorStateType::Blocking,
+                    "released guard rose at +{} ms",
+                    tt.duration_since(cast_at).as_millis()
+                );
+            },
+        ));
+        assert_eq!(op59_count(&out), 0);
+        assert!(combat.fighters[1].health < hp_before, "the Fireball lands");
+        assert!(!combat.fighters[0].guard_gate_pending);
+    }
+
+    /// A channelled spell (Frostbite, 3 s channel ticking every 0.2 s) cast under the
+    /// deferred guard runs its whole channel; the held guard rises after it.
+    #[test]
+    fn report_659_a_channel_cast_under_a_deferred_guard_runs_to_its_end() {
+        let (mut combat, cast_at, mut out) = cast_under_deferred_guard_659(FROSTBITE_659, 300);
+        let channel_end = cast_at + Duration::from_secs(3);
+        let hp_before = combat.fighters[1].health;
+        out.extend(run_ticks_659(
+            &mut combat,
+            cast_at,
+            cast_at + Duration::from_millis(3_300),
+            |c, tt| {
+                if tt < channel_end {
+                    assert_ne!(
+                        c.fighters[0].actor_state(),
+                        ActorStateType::Blocking,
+                        "guard rose inside the channel at +{} ms",
+                        tt.duration_since(cast_at).as_millis()
+                    );
+                }
+            },
+        ));
+        assert_eq!(op59_count(&out), 0, "the guard must not stop the channel");
+        assert!(combat.fighters[1].health < hp_before, "the channel ticked");
+        let tick_hits = combat
+            .channels
+            .iter()
+            .filter(|ch| ch.caster_slot == 0 && ch.ability_uuid == FROSTBITE_659)
+            .all(|ch| ch.remaining_ticks == 0);
+        assert!(tick_hits, "every Frostbite tick ran");
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        assert_near(combat.fighters[0].block_raised_at, channel_end);
+    }
+
+    /// A spell the OPPONENT interrupts (a stagger in the wind-up) ends the wait the
+    /// usual way: op59 (not a self-interrupt), and the still-held guard rises when the
+    /// stagger ends (#357).
+    #[test]
+    fn report_659_a_spell_staggered_out_of_its_wind_up_lets_the_held_guard_rise_after() {
+        let (mut combat, cast_at, mut out) = cast_under_deferred_guard_659(FIREBALL_659, 300);
+        let hp_before = combat.fighters[1].health;
+        let hit = cast_at + Duration::from_millis(200);
+        out.extend(run_ticks_659(&mut combat, cast_at, hit, |_, _| {}));
+        assert!(combat.fighters[0].apply_stagger_for(hit, 1.0));
+        out.extend(drain_state_changes(&mut combat, hit));
+        assert_eq!(op59_count(&out), 2, "the stagger interrupts the Fireball (one per viewer)");
+        out.extend(run_ticks_659(
+            &mut combat,
+            hit,
+            hit + Duration::from_millis(1_200),
+            |_, _| {},
+        ));
+        assert!(combat.fighters[1].health >= hp_before, "an interrupted Fireball deals nothing");
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+    }
+
+    /// Unchanged: a FRESH block press during the wind-up still raises the guard and
+    /// self-interrupts the spell (retail's Channeling -> Blocking).
+    #[test]
+    fn report_659_a_fresh_block_press_during_the_wind_up_still_cancels_it() {
+        let (mut combat, cast_at, mut out) = cast_under_deferred_guard_659(FIREBALL_659, 300);
+        let release = cast_at + Duration::from_millis(100);
+        out.extend(on_c2s_input(&mut combat, 0, &make_act_frame(false, 0.0, true), release));
+        let press = cast_at + Duration::from_millis(500);
+        out.extend(run_ticks_659(&mut combat, release, press, |_, _| {}));
+        out.extend(on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), press));
+        out.extend(drain_state_changes(&mut combat, press));
+        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+        assert_eq!(op59_count(&out), 2, "selfInterrupt op59 to both viewers");
     }
 
     /// End to end, the reporter's case: the opponent's swing that arrives after the
