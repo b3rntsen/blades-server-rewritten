@@ -4536,7 +4536,7 @@ async fn matchmaker_loop(
         // Brackets widen while tickets wait, so two that could not meet a moment ago
         // may meet now. Cheap: the queue holds a handful of tickets.
         if !draining && full_since.is_none() && waiting.len() >= 2 {
-            run_pairing_round(
+            let paired = run_pairing_round(
                 &mut waiting,
                 &registry,
                 &config,
@@ -4545,6 +4545,12 @@ async fn matchmaker_loop(
                 &mut match_users,
             )
             .await;
+            // That round may have taken the last free slot. Re-gate before the
+            // fallback branch below, or its last call / bot match would fail to
+            // allocate and refuse those players with no grace at all.
+            if !paired.is_empty() && !waiting.is_empty() && registry.free_slots() == 0 {
+                continue;
+            }
         }
         floors.retain(|tid, _| waiting.iter().any(|(t, _)| t.ticket_id == *tid));
         bot_floors.retain(|tid, _| waiting.iter().any(|(t, _)| t.ticket_id == *tid));
@@ -4995,14 +5001,34 @@ async fn refuse_full_tickets(
             keep.push((t, since));
             continue;
         }
-        active_tickets.remove_queued(t.user_id, t.ticket_id);
         if t.rms.is_gone().await {
+            active_tickets.remove_queued(t.user_id, t.ticket_id);
             info!(
                 "matchmaker: arena full — waiting ticket {} abandoned (RMS gone), dropped",
                 t.ticket_id
             );
             continue;
         }
+        // Between sockets (an ordinary state — the client reconnects its RMS feed
+        // about once a minute): only `Succeeded` is replayed on the next socket, so a
+        // `Failed` sent now would be lost and the player left searching. Keep the
+        // ticket and try again on the next pass; `is_gone` drops it after 30 s.
+        if t.rms
+            .send(MatchmakingMessage::Failed {
+                ticket_id: t.ticket_id,
+            })
+            .await
+            .is_err()
+        {
+            info!(
+                "matchmaker: arena full — ticket {} has no live RMS socket; Failed deferred",
+                t.ticket_id
+            );
+            next_due = Some(next_due.map_or(FALLBACK_REEVALUATE, |d| d.min(FALLBACK_REEVALUATE)));
+            keep.push((t, since));
+            continue;
+        }
+        active_tickets.remove_queued(t.user_id, t.ticket_id);
         registry.capacity.note_refusal();
         warn!(
             "matchmaker: arena FULL ({} slots in use, full for {:.0}s) — ticket {} (user {}) \
@@ -5014,12 +5040,6 @@ async fn refuse_full_tickets(
             t.user_id,
             now.saturating_duration_since(blocked).as_secs_f32(),
         );
-        let _ = t
-            .rms
-            .send(MatchmakingMessage::Failed {
-                ticket_id: t.ticket_id,
-            })
-            .await;
     }
     *waiting = keep;
     next_due
