@@ -442,7 +442,7 @@ pub fn payout_gift_def(
 ///
 /// The reward's item ids are nil, as [`gifts::build_gift_reward`] leaves them:
 /// the handler mints them. An empty reward means nothing was due or nothing fit,
-/// and `deferred` is untouched.
+/// and no piece was taken off `deferred`.
 pub fn pay_deferred(
     deferred: &mut Vec<DeferredGiftGear>,
     character: &CompleteCharacter,
@@ -1257,9 +1257,34 @@ mod tests {
         );
 
         // At 115 the boots are past 95 %; the armour still has 2 slots.
+        let listed = payout_gift_def(&deferred, &ch, &inventory(115), DEC_25).unwrap();
+        assert_eq!(
+            listed
+                .items
+                .iter()
+                .map(|l| (l.item_template_id, l.quantity))
+                .collect::<Vec<_>>(),
+            vec![(ARMOR, 2)]
+        );
         let paid = pay_deferred(&mut deferred, &ch, &inventory(115), DEC_25, &repair());
         assert_eq!(paid.items.len(), 2);
         assert_eq!(deferred, vec![owing_from(GIFT, BOOTS, 1)]);
+    }
+
+    /// The production case from 25 December: the Happy Hour (no rule left, so
+    /// 95 %) and a December door filed the SAME armour. At 115 only the
+    /// December entry has room, and the payout takes its pieces off that entry,
+    /// not off the older arena entry of the same template.
+    #[test]
+    fn a_payout_takes_pieces_off_the_entry_it_listed() {
+        let (december, _) = december_rule();
+        let ch = character(8, 0);
+        let mut deferred = vec![owing_from(GIFT, ARMOR, 1), owing_from(december, ARMOR, 2)];
+        let listed = payout_gift_def(&deferred, &ch, &inventory(115), DEC_25).unwrap();
+        assert_eq!(listed.items.iter().map(|l| l.quantity).sum::<u64>(), 2);
+        let paid = pay_deferred(&mut deferred, &ch, &inventory(115), DEC_25, &repair());
+        assert_eq!(paid.items.len(), 2);
+        assert_eq!(deferred, vec![owing_from(GIFT, ARMOR, 1)]);
     }
 
     /// The door's view and its claim agree under the December rule at every

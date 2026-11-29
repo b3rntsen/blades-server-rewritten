@@ -1024,7 +1024,7 @@ mod tests {
         }
     }
 
-    // --- the 95 % rule on the real gifts -----------------------------------
+    // --- the backpack rule on the real gifts --------------------------------
 
     fn character(inventory_level: u16) -> CompleteCharacter {
         CompleteCharacter {
