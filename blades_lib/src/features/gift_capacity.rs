@@ -9,7 +9,7 @@
 //! far over the limit stops the character loading at all (387 items loaded,
 //! 397 did not). A gift of twelve armour pieces to every player is exactly the
 //! case that hurts, so for a gift that carries a [`GearCapRule`] the claim
-//! grants only the gear that keeps the backpack at or below the rule's share of
+//! grants only the gear that keeps the backpack within the rule's limit of
 //! its capacity, and files the rest on the character as [`DeferredGiftGear`].
 //!
 //! Only gear is held back. Currencies and stackables (decorations, materials,
@@ -99,11 +99,33 @@ pub fn backpack_used(inventory: &CompleteInventory) -> u64 {
     inventory.backpack.items.0.len() as u64
 }
 
+/// How far gifted gear may fill the backpack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GearLimit {
+    /// Gear fills at most this share of the capacity, in percent (rounded
+    /// down): the arena events' 95 % rule (tracker #526).
+    FillPercent(u64),
+    /// Gear fills the backpack up to capacity minus this many slots: the
+    /// December calendar's "until only 3 slots are free" (tracker #499,
+    /// HauDrauf 2026-11-29: players did not understand 95 %).
+    KeepFree(u64),
+}
+
+impl GearLimit {
+    /// The backpack fill gifted gear may reach under this limit.
+    pub fn slots(self, capacity: u64) -> u64 {
+        match self {
+            GearLimit::FillPercent(percent) => capacity * percent.min(100) / 100,
+            GearLimit::KeepFree(free) => capacity.saturating_sub(free),
+        }
+    }
+}
+
 /// A gift whose gear must leave room in the backpack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GearCapRule {
-    /// The share of the backpack gifted gear may fill, in percent.
-    pub fill_percent: u64,
+    /// How far gifted gear may fill the backpack.
+    pub limit: GearLimit,
     /// Unix seconds from which gear that did not fit is paid out.
     pub payable_from_secs: i64,
 }
@@ -117,15 +139,16 @@ pub fn rule_for(gift_id: Uuid) -> Option<GearCapRule> {
     crate::features::december_2026::gear_cap_rule(gift_id)
 }
 
-/// How many more gear items fit while the backpack stays at or below
-/// `fill_percent` of its capacity. 0 when it is already there or beyond.
+/// How many more gear items fit while the backpack stays within `limit`.
+/// 0 when it is already there or beyond.
 pub fn gear_room(
     character: &CompleteCharacter,
     inventory: &CompleteInventory,
-    fill_percent: u64,
+    limit: GearLimit,
 ) -> u64 {
-    let limit = backpack_capacity(character) * fill_percent.min(100) / 100;
-    limit.saturating_sub(backpack_used(inventory))
+    limit
+        .slots(backpack_capacity(character))
+        .saturating_sub(backpack_used(inventory))
 }
 
 /// Gear a gift owed a character and could not hand over without overfilling
@@ -227,7 +250,7 @@ pub fn cap_gift_gear(
     deferred: &mut Vec<DeferredGiftGear>,
 ) -> u64 {
     order_set_by_set(&mut reward.items);
-    let room = gear_room(character, inventory, rule.fill_percent);
+    let room = gear_room(character, inventory, rule.limit);
     withhold_gear(reward, room, gift_id, rule.payable_from_secs, deferred)
 }
 
@@ -323,32 +346,68 @@ pub fn lists_anything(def: &GiftDef) -> bool {
 /// per player.
 pub const DEFERRED_GEAR_GIFT_ID: Uuid = Uuid::from_u128(0xdefe44ed_6ea4_4d12_9a95_499000000001);
 
-/// The share of the backpack a deferred payout may fill: the same 95 % the
-/// rule that deferred it used.
-pub const DEFERRED_PAYOUT_FILL_PERCENT: u64 = 95;
+/// The limit a deferred payout keeps to for gear whose gift no longer names a
+/// rule ([`rule_for`] knows only the calendar doors; an arena event gift's id
+/// is a database row): the same 95 % the arena events used.
+pub const DEFERRED_PAYOUT_FALLBACK_LIMIT: GearLimit = GearLimit::FillPercent(95);
 
-/// What a deferred payout would hand over right now: the pieces that are due
-/// and fit, oldest entry first. Empty when nothing is due or nothing fits.
-pub fn payable_now(deferred: &[DeferredGiftGear], now: i64, room: u64) -> Vec<GiftItem> {
-    let mut left = room;
-    let mut out = Vec::new();
-    for entry in deferred {
-        if left == 0 {
-            break;
-        }
+/// The limit a payout keeps to for one filed entry: the rule of the gift that
+/// filed it, so December armour is paid only down to 3 free slots, as its
+/// claim was.
+fn payout_limit(entry: &DeferredGiftGear) -> GearLimit {
+    rule_for(entry.gift_id).map_or(DEFERRED_PAYOUT_FALLBACK_LIMIT, |rule| rule.limit)
+}
+
+/// Which filed entries a payout would draw on right now, and how many pieces of
+/// each: oldest entry first, each within its own gift's limit, counting the
+/// pieces already drawn this payout.
+fn payout_plan(
+    deferred: &[DeferredGiftGear],
+    now: i64,
+    capacity: u64,
+    used: u64,
+) -> Vec<(usize, u64)> {
+    let mut filled = used;
+    let mut plan = Vec::new();
+    for (index, entry) in deferred.iter().enumerate() {
         if entry.payable_from_secs > now || entry.quantity == 0 {
             continue;
         }
-        let quantity = entry.quantity.min(left);
-        left -= quantity;
-        out.push(GiftItem {
+        let room = payout_limit(entry).slots(capacity).saturating_sub(filled);
+        let quantity = entry.quantity.min(room);
+        if quantity > 0 {
+            filled += quantity;
+            plan.push((index, quantity));
+        }
+    }
+    plan
+}
+
+/// What a deferred payout would hand over right now: the pieces that are due
+/// and fit, oldest entry first. Empty when nothing is due or nothing fits.
+pub fn payable_now(
+    deferred: &[DeferredGiftGear],
+    now: i64,
+    character: &CompleteCharacter,
+    inventory: &CompleteInventory,
+) -> Vec<GiftItem> {
+    payout_plan(
+        deferred,
+        now,
+        backpack_capacity(character),
+        backpack_used(inventory),
+    )
+    .into_iter()
+    .map(|(index, quantity)| {
+        let entry = &deferred[index];
+        GiftItem {
             item_template_id: entry.item_template_id,
             quantity,
             arcane_tier: entry.arcane_tier,
             enchanting: entry.enchanting.clone(),
-        });
-    }
-    out
+        }
+    })
+    .collect()
 }
 
 /// How many pieces are still owed, due or not.
@@ -364,8 +423,7 @@ pub fn payout_gift_def(
     inventory: &CompleteInventory,
     now: i64,
 ) -> Option<GiftDef> {
-    let room = gear_room(character, inventory, DEFERRED_PAYOUT_FILL_PERCENT);
-    let items = payable_now(deferred, now, room);
+    let items = payable_now(deferred, now, character, inventory);
     if items.is_empty() {
         return None;
     }
@@ -384,7 +442,7 @@ pub fn payout_gift_def(
 ///
 /// The reward's item ids are nil, as [`gifts::build_gift_reward`] leaves them:
 /// the handler mints them. An empty reward means nothing was due or nothing fit,
-/// and `deferred` is untouched.
+/// and no piece was taken off `deferred`.
 pub fn pay_deferred(
     deferred: &mut Vec<DeferredGiftGear>,
     character: &CompleteCharacter,
@@ -392,32 +450,29 @@ pub fn pay_deferred(
     now: i64,
     repair_data: &RepairData,
 ) -> RewardGrant {
-    let Some(def) = payout_gift_def(deferred, character, inventory, now) else {
-        return RewardGrant::default();
-    };
+    // The same plan the payout gift lists ([`payout_gift_def`]), taken off the
+    // very entries it drew on.
+    let plan = payout_plan(
+        deferred,
+        now,
+        backpack_capacity(character),
+        backpack_used(inventory),
+    );
     let mut reward = RewardGrant::default();
-    for line in &def.items {
+    for (index, quantity) in plan {
+        let entry = &mut deferred[index];
+        let line = GiftItem {
+            item_template_id: entry.item_template_id,
+            quantity,
+            arcane_tier: entry.arcane_tier,
+            enchanting: entry.enchanting.clone(),
+        };
         // Built by the same function a gift claim uses, so a piece paid late is
         // the piece the gift would have granted.
-        for _ in 0..line.quantity {
-            reward.items.push(gifts::gear_instance(line, repair_data));
+        for _ in 0..quantity {
+            reward.items.push(gifts::gear_instance(&line, repair_data));
         }
-        let mut left = line.quantity;
-        for entry in deferred.iter_mut() {
-            if left == 0 {
-                break;
-            }
-            if entry.payable_from_secs > now
-                || entry.item_template_id != line.item_template_id
-                || entry.arcane_tier != line.arcane_tier
-                || entry.enchanting != line.enchanting
-            {
-                continue;
-            }
-            let taken = entry.quantity.min(left);
-            entry.quantity -= taken;
-            left -= taken;
-        }
+        entry.quantity -= quantity;
     }
     deferred.retain(|entry| entry.quantity > 0);
     reward
@@ -535,13 +590,32 @@ mod tests {
     #[test]
     fn room_is_what_keeps_the_backpack_at_95_percent() {
         let ch = character(8, 0);
-        assert_eq!(gear_room(&ch, &inventory(0), 95), 114);
-        assert_eq!(gear_room(&ch, &inventory(110), 95), 4);
-        assert_eq!(gear_room(&ch, &inventory(111), 95), 3);
-        assert_eq!(gear_room(&ch, &inventory(114), 95), 0);
-        assert_eq!(gear_room(&ch, &inventory(400), 95), 0, "never negative");
+        assert_eq!(
+            gear_room(&ch, &inventory(0), GearLimit::FillPercent(95)),
+            114
+        );
+        assert_eq!(
+            gear_room(&ch, &inventory(110), GearLimit::FillPercent(95)),
+            4
+        );
+        assert_eq!(
+            gear_room(&ch, &inventory(111), GearLimit::FillPercent(95)),
+            3
+        );
+        assert_eq!(
+            gear_room(&ch, &inventory(114), GearLimit::FillPercent(95)),
+            0
+        );
+        assert_eq!(
+            gear_room(&ch, &inventory(400), GearLimit::FillPercent(95)),
+            0,
+            "never negative"
+        );
         // The limit rounds DOWN: 95 % of 150 is 142.5, so 142.
-        assert_eq!(gear_room(&character(11, 0), &inventory(0), 95), 142);
+        assert_eq!(
+            gear_room(&character(11, 0), &inventory(0), GearLimit::FillPercent(95)),
+            142
+        );
     }
 
     /// With room for everything the reward is untouched and nothing is filed.
@@ -553,7 +627,7 @@ mod tests {
         let held = cap_gift_gear(
             &mut reward,
             GearCapRule {
-                fill_percent: 95,
+                limit: GearLimit::FillPercent(95),
                 payable_from_secs: DEC_25,
             },
             GIFT,
@@ -577,7 +651,7 @@ mod tests {
         let held = cap_gift_gear(
             &mut reward,
             GearCapRule {
-                fill_percent: 95,
+                limit: GearLimit::FillPercent(95),
                 payable_from_secs: DEC_25,
             },
             GIFT,
@@ -622,7 +696,7 @@ mod tests {
         let held = cap_gift_gear(
             &mut reward,
             GearCapRule {
-                fill_percent: 95,
+                limit: GearLimit::FillPercent(95),
                 payable_from_secs: DEC_25,
             },
             GIFT,
@@ -814,7 +888,7 @@ mod tests {
 
     const DECOR: Uuid = Uuid::from_u128(0xdec0);
     const RULE: GearCapRule = GearCapRule {
-        fill_percent: 95,
+        limit: GearLimit::FillPercent(95),
         payable_from_secs: DEC_25,
     };
 
@@ -1046,5 +1120,203 @@ mod tests {
             rule_for(Uuid::from_u128(0x32d4f977_5438_457d_9b48_69e5eaf70eb0)),
             None
         );
+    }
+
+    // --- "keep 3 slots free" (tracker #499, HauDrauf 2026-11-29) ----------
+
+    /// The December armour door's own rule, as the claim looks it up.
+    fn december_rule() -> (Uuid, GearCapRule) {
+        let gift_id = crate::features::december_2026::door_gift_id(24);
+        (
+            gift_id,
+            rule_for(gift_id).expect("the 24th is an armour door"),
+        )
+    }
+
+    #[test]
+    fn keep_free_room_is_capacity_minus_the_reserve() {
+        let ch = character(8, 0); // capacity 120
+        let keep3 = GearLimit::KeepFree(3);
+        assert_eq!(gear_room(&ch, &inventory(0), keep3), 117);
+        assert_eq!(gear_room(&ch, &inventory(115), keep3), 2);
+        assert_eq!(gear_room(&ch, &inventory(117), keep3), 0);
+        assert_eq!(gear_room(&ch, &inventory(400), keep3), 0, "never negative");
+        assert_eq!(
+            GearLimit::KeepFree(3).slots(2),
+            0,
+            "a tiny backpack saturates"
+        );
+        assert_eq!(december_rule().1.limit, GearLimit::KeepFree(3));
+    }
+
+    /// A claim under the December rule with 5 free slots and 4 pieces: two
+    /// arrive, two are filed, and the Gems and stackables arrive in full.
+    #[test]
+    fn december_claim_with_5_free_pays_2_and_files_2() {
+        let (gift_id, rule) = december_rule();
+        let ch = character(8, 0);
+        let mut reward = gear_reward(&[ARMOR, BOOTS, ARMOR, BOOTS]);
+        reward.currencies.insert(crate::economy::GEMS, 600);
+        reward.stackable_items.insert(Uuid::from_u128(7), 3);
+        let mut deferred = Vec::new();
+        let held = cap_gift_gear(
+            &mut reward,
+            rule,
+            gift_id,
+            &ch,
+            &inventory(115),
+            &mut deferred,
+        );
+        assert_eq!(held, 2);
+        assert_eq!(reward.items.len(), 2);
+        assert_eq!(owed(&deferred), 2);
+        assert!(deferred.iter().all(|d| d.gift_id == gift_id));
+        assert_eq!(reward.currencies[&crate::economy::GEMS], 600);
+        assert_eq!(reward.stackable_items.get(&Uuid::from_u128(7)), Some(&3));
+    }
+
+    /// With exactly 3 free slots no gear arrives; everything else does.
+    #[test]
+    fn december_claim_with_3_free_files_all_gear() {
+        let (gift_id, rule) = december_rule();
+        let ch = character(8, 0);
+        let mut reward = gear_reward(&[ARMOR, BOOTS, ARMOR, BOOTS]);
+        reward.currencies.insert(crate::economy::GEMS, 600);
+        reward.stackable_items.insert(Uuid::from_u128(7), 3);
+        let mut deferred = Vec::new();
+        let held = cap_gift_gear(
+            &mut reward,
+            rule,
+            gift_id,
+            &ch,
+            &inventory(117),
+            &mut deferred,
+        );
+        assert_eq!(held, 4);
+        assert!(reward.items.is_empty());
+        assert_eq!(owed(&deferred), 4);
+        assert_eq!(reward.currencies[&crate::economy::GEMS], 600);
+        assert_eq!(reward.stackable_items.get(&Uuid::from_u128(7)), Some(&3));
+    }
+
+    fn owing_from(gift_id: Uuid, template: Uuid, quantity: u64) -> DeferredGiftGear {
+        DeferredGiftGear {
+            gift_id,
+            item_template_id: template,
+            quantity,
+            arcane_tier: None,
+            enchanting: vec![],
+            payable_from_secs: DEC_25,
+        }
+    }
+
+    /// December armour is paid out only down to 3 free slots, as it was
+    /// claimed; the payout gift lists exactly what the payout hands over.
+    #[test]
+    fn december_payout_stops_at_3_free() {
+        let (gift_id, _) = december_rule();
+        let ch = character(8, 0);
+        let mut deferred = vec![owing_from(gift_id, ARMOR, 6)];
+
+        let listed = payout_gift_def(&deferred, &ch, &inventory(113), DEC_25).unwrap();
+        let paid = pay_deferred(&mut deferred, &ch, &inventory(113), DEC_25, &repair());
+        assert_eq!(paid.items.len(), 4, "113 + 4 = 117: three free");
+        assert_eq!(listed.items.iter().map(|l| l.quantity).sum::<u64>(), 4);
+        assert_eq!(owed(&deferred), 2);
+
+        assert!(payout_gift_def(&deferred, &ch, &inventory(117), DEC_25).is_none());
+        let none = pay_deferred(&mut deferred, &ch, &inventory(117), DEC_25, &repair());
+        assert!(none.is_empty());
+        assert_eq!(owed(&deferred), 2);
+    }
+
+    /// Each filed entry keeps to the rule of the gift that filed it: gear from
+    /// a gift with no rule left (an arena event) still stops at 95 %, December
+    /// armour at 3 free — counted together, oldest first.
+    #[test]
+    fn a_payout_keeps_each_entry_to_its_own_gift_rule() {
+        let (december, _) = december_rule();
+        let ch = character(8, 0); // 95 % = 114, keep 3 = 117
+        let mut deferred = vec![owing_from(GIFT, BOOTS, 5), owing_from(december, ARMOR, 5)];
+
+        // At 110: four boots (to 114), then three armours (to 117).
+        let listed = payout_gift_def(&deferred, &ch, &inventory(110), DEC_25).unwrap();
+        assert_eq!(
+            listed
+                .items
+                .iter()
+                .map(|l| (l.item_template_id, l.quantity))
+                .collect::<Vec<_>>(),
+            vec![(BOOTS, 4), (ARMOR, 3)]
+        );
+        let paid = pay_deferred(&mut deferred, &ch, &inventory(110), DEC_25, &repair());
+        assert_eq!(paid.items.len(), 7);
+        assert_eq!(
+            deferred,
+            vec![owing_from(GIFT, BOOTS, 1), owing_from(december, ARMOR, 2)]
+        );
+
+        // At 115 the boots are past 95 %; the armour still has 2 slots.
+        let listed = payout_gift_def(&deferred, &ch, &inventory(115), DEC_25).unwrap();
+        assert_eq!(
+            listed
+                .items
+                .iter()
+                .map(|l| (l.item_template_id, l.quantity))
+                .collect::<Vec<_>>(),
+            vec![(ARMOR, 2)]
+        );
+        let paid = pay_deferred(&mut deferred, &ch, &inventory(115), DEC_25, &repair());
+        assert_eq!(paid.items.len(), 2);
+        assert_eq!(deferred, vec![owing_from(GIFT, BOOTS, 1)]);
+    }
+
+    /// The production case from 25 December: the Happy Hour (no rule left, so
+    /// 95 %) and a December door filed the SAME armour. At 115 only the
+    /// December entry has room, and the payout takes its pieces off that entry,
+    /// not off the older arena entry of the same template.
+    #[test]
+    fn a_payout_takes_pieces_off_the_entry_it_listed() {
+        let (december, _) = december_rule();
+        let ch = character(8, 0);
+        let mut deferred = vec![owing_from(GIFT, ARMOR, 1), owing_from(december, ARMOR, 2)];
+        let listed = payout_gift_def(&deferred, &ch, &inventory(115), DEC_25).unwrap();
+        assert_eq!(listed.items.iter().map(|l| l.quantity).sum::<u64>(), 2);
+        let paid = pay_deferred(&mut deferred, &ch, &inventory(115), DEC_25, &repair());
+        assert_eq!(paid.items.len(), 2);
+        assert_eq!(deferred, vec![owing_from(GIFT, ARMOR, 1)]);
+    }
+
+    /// The door's view and its claim agree under the December rule at every
+    /// fill level around the reserve.
+    #[test]
+    fn december_view_lists_exactly_what_the_claim_pays() {
+        let (gift_id, rule) = december_rule();
+        let ch = character(8, 0);
+        let mut gift = sets_gift();
+        gift.global_gift_id = gift_id;
+        for used in [0, 100, 111, 112, 113, 114, 115, 116, 117, 118, 130] {
+            let inv = inventory(used);
+            let view = claimable_view(&gift, rule, &ch, &inv, &game_items(), &repair());
+            let mut reward = gifts::build_gift_reward(&gift, &game_items(), &repair());
+            cap_gift_gear(&mut reward, rule, gift_id, &ch, &inv, &mut Vec::new());
+            let mut paid: Vec<(Uuid, u64)> = Vec::new();
+            for piece in &reward.items {
+                match paid
+                    .iter_mut()
+                    .find(|(t, _)| *t == piece.item.item_template_id)
+                {
+                    Some((_, n)) => *n += 1,
+                    None => paid.push((piece.item.item_template_id, 1)),
+                }
+            }
+            paid.sort();
+            assert_eq!(viewed_gear(&view), paid, "backpack at {used}");
+            assert_eq!(
+                viewed_gear(&view).iter().map(|(_, n)| n).sum::<u64>(),
+                117u64.saturating_sub(used).min(6),
+                "backpack at {used}"
+            );
+        }
     }
 }

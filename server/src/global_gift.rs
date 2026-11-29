@@ -1615,8 +1615,8 @@ mod deferred_gear_tests {
     }
 
     /// The claim path on the real 24 December gift (tracker #499): built as the
-    /// handler builds it, a backpack at 107 of 120 is handed seven of the twelve
-    /// pieces — to exactly 95 % — with the Gems and every stackable in full,
+    /// handler builds it, a backpack at 110 of 120 is handed seven of the twelve
+    /// pieces — to exactly 3 free slots — with the Gems and every stackable in full,
     /// and the other five are on the character's file, payable from the 25th.
     #[test]
     fn claiming_the_24th_into_a_nearly_full_backpack_defers_the_rest() {
@@ -1628,7 +1628,7 @@ mod deferred_gear_tests {
 
         let gift_id = door_gift_id(24);
         let def = gift(gift_id).unwrap();
-        let mut e = entry(107, 0);
+        let mut e = entry(110, 0);
         let mut reward = gifts::build_gift_reward(def, &items, &repair());
         let mut next = counter();
         for item in &mut reward.items {
@@ -1651,7 +1651,11 @@ mod deferred_gear_tests {
             &mut e.character.0,
             &mut tracker,
         );
-        assert_eq!(e.inventory.0.backpack.items.0.len(), 114, "95 % of 120");
+        assert_eq!(
+            e.inventory.0.backpack.items.0.len(),
+            117,
+            "3 slots free of 120"
+        );
         assert_eq!(e.wallet.0.balance(blades_lib::economy::GEMS), 1_200);
         let filed = &e.server_state.0.deferred_gift_gear;
         assert_eq!(filed.iter().map(|d| d.quantity).sum::<u64>(), 5);
