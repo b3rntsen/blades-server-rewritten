@@ -889,6 +889,22 @@ pub(crate) async fn apply_unlock_alt(
     return_child_seat_to_parent(conn, child, parent, alt)
         .await
         .map_err(internal)?;
+    // The alt's guild requests (#667) go back with it: filed under the
+    // parent's row and the alt, so the parent collects them when it plays the
+    // alt and the board lists them under the alt's member id until then.
+    diesel::sql_query(
+        "UPDATE guild_exchanges \
+            SET requester_character_id = p.id, requester_user_id = p.user_id, \
+                requester_alt_key = COALESCE(requester_alt_key, $3) \
+           FROM characters p \
+          WHERE p.user_id = $2 AND requester_character_id = $1",
+    )
+    .bind::<SqlUuid, _>(character_id)
+    .bind::<SqlUuid, _>(parent)
+    .bind::<SqlUuid, _>(alt)
+    .execute(conn)
+    .await
+    .map_err(internal)?;
     // Dormant: the row no longer claims to be the alt.
     diesel::sql_query("UPDATE characters SET source_alt_uuid = NULL WHERE id = $1")
         .bind::<SqlUuid, _>(character_id)
@@ -2025,6 +2041,56 @@ mod tests {
                 .await
                 .unwrap();
         assert!(child_seats.is_empty(), "the dormant child keeps no seat");
+    }
+
+    /// #667: a guild request the locked alt posts on the device goes back to
+    /// the parent with the alt: filed under the parent's row and the alt, so
+    /// the parent collects it when it plays the alt.
+    #[tokio::test]
+    async fn a_request_posted_on_the_locked_device_returns_with_the_alt() {
+        let mut c = db!();
+        let (parent, parent_char, _, x) = owner(&mut c).await;
+        c.batch_execute("INSERT INTO guilds (id, name, tag_id) VALUES ('g1', 'One', '1111')")
+            .await
+            .unwrap();
+        let locked = apply_lock_alt(&mut c, &lock(parent, x, "pixel"))
+            .await
+            .unwrap();
+        let item = Uuid::new_v4();
+        let id = crate::guild::post_exchange_for_tests(
+            &mut c,
+            "g1",
+            locked.child_user_id,
+            locked.character_id,
+            item,
+        )
+        .await;
+        unlock(&mut c, parent).await;
+        #[derive(diesel::QueryableByName)]
+        struct R {
+            #[diesel(sql_type = SqlUuid)]
+            requester_character_id: Uuid,
+            #[diesel(sql_type = SqlUuid)]
+            requester_user_id: Uuid,
+            #[diesel(sql_type = diesel::sql_types::Nullable<SqlUuid>)]
+            requester_alt_key: Option<Uuid>,
+        }
+        let r: R = diesel::sql_query(
+            "SELECT requester_character_id, requester_user_id, requester_alt_key \
+               FROM guild_exchanges WHERE id = $1",
+        )
+        .bind::<Text, _>(&id)
+        .get_result(&mut c)
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                r.requester_character_id,
+                r.requester_user_id,
+                r.requester_alt_key
+            ),
+            (parent_char, parent, Some(x))
+        );
     }
 
     #[test]

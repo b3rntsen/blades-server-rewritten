@@ -309,6 +309,7 @@ diesel::table! {
         creation_time -> Int8,
         redeemed -> Bool,
         redeemed_amount -> Int8,
+        requester_alt_key -> Nullable<Uuid>,
     }
 }
 
