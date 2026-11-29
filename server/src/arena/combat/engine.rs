@@ -747,6 +747,12 @@ impl MatchInstance {
         self.combat.winner = Some(winner);
     }
 
+    /// Test seam: jump straight to `Finished`, as a completed post-match walk ends.
+    #[cfg(test)]
+    pub(crate) fn finish_for_test(&mut self) {
+        self.combat.phase = FlowState::Finished;
+    }
+
     /// True while the FSM is still waiting for its peers (`Connecting`) — i.e. the
     /// round-start identity burst has NOT been emitted yet.
     ///

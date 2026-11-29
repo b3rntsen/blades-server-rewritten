@@ -57,6 +57,17 @@ const MATCH_MAX_AGE: Duration = Duration::from_secs(600); // absolute safety net
 /// connected two seconds later and played the match. Reclaiming on the cancel alone
 /// would have killed that fight.
 const ABANDONED_MIN_AGE: Duration = Duration::from_secs(10);
+/// How long an address that left a match stays barred from being rebound into a
+/// DIFFERENT match (#681). The retail client keeps one ENet CONNECT `data` word for
+/// its whole process, so its old match's socket can dial again — seconds after that
+/// match ended (prod 2026-11-28: 27 of 37 reconnect rebinds came from a socket the
+/// player's previous match had used, all 72–182 s after that match's bind) — and,
+/// carrying the same `data` and IP, used to pass for a reconnect into the player's
+/// NEW match. Its slot then followed a dead socket and the player stood frozen. A
+/// NAT handing the same port back for a genuine reconnect was seen only ~20 min
+/// after release (176.60.22.7 cycling 15 ports; both sides played), so a few minutes
+/// bars the zombie without touching that.
+pub const STALE_SOCKET_TTL: Duration = Duration::from_secs(300);
 
 /// Retail `BGS.Game.Network.Shared.DisconnectReason` values (il2cpp dump.cs,
 /// TypeDefIndex 12558), passed as the ENet disconnect `data` so a client that reads
@@ -537,6 +548,11 @@ pub struct MatchRegistry {
     /// this is how it learns when another player's fight ended (humans first: their
     /// end starts the cooldown). Pruned to the last hour.
     ended: Mutex<HashMap<Uuid, Instant>>,
+    /// Which match each address last belonged to, and when it was bound to or
+    /// released from it (#681). A reconnect rebind into another match is refused
+    /// while that match still exists or for [`STALE_SOCKET_TTL`] after the address
+    /// left it. Lock order: always taken last, never held while taking another.
+    addr_owner: Mutex<HashMap<SocketAddr, (Uuid, Instant)>>,
 }
 
 /// **DEBUG/experimental.** One queued packet injection: raw decrypted s2c
@@ -646,6 +662,7 @@ impl MatchRegistry {
             debug_hold_expires_at: None,
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            addr_owner: Mutex::new(HashMap::new()),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -669,6 +686,7 @@ impl MatchRegistry {
             debug_hold_expires_at: Some(expires_at),
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            addr_owner: Mutex::new(HashMap::new()),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -700,6 +718,7 @@ impl MatchRegistry {
             debug_hold_expires_at: debug_hold_window.map(|window| now + window),
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            addr_owner: Mutex::new(HashMap::new()),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -712,6 +731,58 @@ impl MatchRegistry {
             // the capture platform maps it back to the contributor whose session
             // holds the frames this key decrypts.
             s.submit(&crypto.key, &crypto.nonce, &peer.ip().to_string());
+        }
+    }
+
+    /// Record that `addr` was bound to, or just released from, match `gsid` (#681).
+    fn note_addr_owner(&self, addr: SocketAddr, gsid: Uuid, now: Instant) {
+        let mut owners = self.addr_owner.lock().unwrap();
+        // A live match keeps its addresses at most MATCH_MAX_AGE; past that plus the
+        // TTL no entry can bar anything any more.
+        owners.retain(|_, (_, at)| {
+            now.saturating_duration_since(*at) < MATCH_MAX_AGE + STALE_SOCKET_TTL
+        });
+        owners.insert(addr, (gsid, now));
+    }
+
+    /// The match `addr` belonged to when that bars rebinding it into `target`: a
+    /// different match that still exists, or one it left under [`STALE_SOCKET_TTL`]
+    /// ago (#681). `matches` is the caller's locked registry.
+    fn stale_owner(
+        &self,
+        matches: &HashMap<Uuid, Match>,
+        addr: SocketAddr,
+        target: Uuid,
+        now: Instant,
+    ) -> Option<Uuid> {
+        let mut owners = self.addr_owner.lock().unwrap();
+        let entry = owners.get_mut(&addr)?;
+        let (owner, at) = *entry;
+        let stale = owner != target
+            && (matches.contains_key(&owner)
+                || now.saturating_duration_since(at) < STALE_SOCKET_TTL);
+        if stale {
+            // A socket that keeps dialling in as a stale one stays barred (a
+            // `recheck_reconnects` retry must not let it through once the TTL lapses).
+            entry.1 = now;
+        }
+        stale.then_some(owner)
+    }
+
+    /// Test seam: pretend `addr` left its match `by` earlier than recorded (#681).
+    #[cfg(test)]
+    fn age_addr_owner_for_test(&self, addr: SocketAddr, by: Duration) {
+        if let Some((_, at)) = self.addr_owner.lock().unwrap().get_mut(&addr) {
+            *at = at.checked_sub(by).expect("Instant underflow in test");
+        }
+    }
+
+    /// Test seam: end match `gsid` so the next [`Self::take_finished_peers`] retires
+    /// it exactly as a completed post-match walk would.
+    #[cfg(test)]
+    pub(crate) fn finish_for_test(&self, game_session_id: Uuid) {
+        if let Some(m) = self.matches.lock().unwrap().get_mut(&game_session_id) {
+            m.instance.finish_for_test();
         }
     }
 
@@ -918,6 +989,7 @@ impl MatchRegistry {
             ),
         }
         self.addr_index.lock().unwrap().insert(peer, gsid);
+        self.note_addr_owner(peer, gsid, Instant::now());
         info!(
             "match registry: admitted {peer} (psess {player_session_id}) into match {gsid} [{}/{}]",
             m.players.len(),
@@ -1000,6 +1072,7 @@ impl MatchRegistry {
                 );
             }
         }
+        self.note_addr_owner(peer, gsid, Instant::now());
         info!(
             "match registry: connection {peer} bound to match {gsid} [{}/{}]",
             m.players.len(),
@@ -1237,11 +1310,24 @@ impl MatchRegistry {
         }
 
         let (gsid, player_idx, old_peer) = candidate?;
+        let now = Instant::now();
+        // The marker check is two bytes of plaintext, so a dead socket of another
+        // match that keeps sending can eventually pass it by chance (#681).
+        if let Some(owner) = self.stale_owner(&matches, peer, gsid, now) {
+            warn!(
+                "match registry: refusing encrypted peer rebind {old_peer} → {peer} in match \
+                 {gsid}: {peer} belonged to match {owner} (stale socket)"
+            );
+            return None;
+        }
         let m = matches
             .get_mut(&gsid)
             .expect("rebind candidate match exists");
         info!("match registry: encrypted peer rebind {old_peer} → {peer} in match {gsid}");
-        Some(migrate_player(m, &mut addr_index, player_idx, peer))
+        let rebind = migrate_player(m, &mut addr_index, player_idx, peer);
+        self.note_addr_owner(old_peer, gsid, now);
+        self.note_addr_owner(peer, gsid, now);
+        Some(rebind)
     }
 
     /// Record the ENet CONNECT `data` of a newly connected address and, when it is
@@ -1319,6 +1405,18 @@ impl MatchRegistry {
             }
         }
         let (gsid, player_idx, old_peer, same_ip) = candidate?;
+        let now = Instant::now();
+        // The CONNECT `data` word is per process, not per match: the socket of the
+        // player's PREVIOUS match dialling again carries the same word from the same
+        // IP. Rebinding to it strands the slot on a dead socket (#681).
+        if let Some(owner) = self.stale_owner(&matches, peer, gsid, now) {
+            warn!(
+                "match registry: refusing reconnect rebind {old_peer} → {peer} in match {gsid}: \
+                 {peer} belonged to match {owner} (stale socket of a previous match; same ENet \
+                 connect data {data:#010x})"
+            );
+            return None;
+        }
         let m = matches
             .get_mut(&gsid)
             .expect("reconnect candidate match exists");
@@ -1333,7 +1431,10 @@ impl MatchRegistry {
             },
             if parked { "; slot was parked" } else { "" },
         );
-        Some(migrate_player(m, &mut addr_index, player_idx, peer))
+        let rebind = migrate_player(m, &mut addr_index, player_idx, peer);
+        self.note_addr_owner(old_peer, gsid, now);
+        self.note_addr_owner(peer, gsid, now);
+        Some(rebind)
     }
 
     /// Record that `account` made an authenticated HTTP request from `ip` (#506).
@@ -1495,6 +1596,7 @@ impl MatchRegistry {
         let Some(gsid) = self.addr_index.lock().unwrap().remove(peer) else {
             return;
         };
+        self.note_addr_owner(*peer, gsid, Instant::now());
         let mut matches = self.matches.lock().unwrap();
         if let Some(m) = matches.get_mut(&gsid) {
             m.players.retain(|p| &p.addr != peer);
@@ -1614,6 +1716,7 @@ impl MatchRegistry {
         let Some(gsid) = self.addr_index.lock().unwrap().remove(peer) else {
             return Vec::new();
         };
+        self.note_addr_owner(*peer, gsid, now);
         let mut out = Vec::new();
         let mut matches = self.matches.lock().unwrap();
         if let Some(m) = matches.get_mut(&gsid) {
@@ -1677,6 +1780,9 @@ impl MatchRegistry {
     /// Record a retiring match's end for the humans-first cooldown. Only a real
     /// human-vs-human fight counts; a solo-vs-bot match or a never-joined pair does not.
     fn note_retired(&self, m: &Match, now: Instant) {
+        for p in &m.players {
+            self.note_addr_owner(p.addr, m.game_session_id, now);
+        }
         {
             let mut ended = self.ended.lock().unwrap();
             ended.retain(|_, at| now.saturating_duration_since(*at) < ENDED_MEMORY);
@@ -3592,5 +3698,143 @@ mod tests {
         let no_park = ReconnectPolicy::from_env_values(None, Some("0"));
         assert_eq!(no_park.grace, None);
         assert!(no_park.new_ip);
+    }
+
+    // ---- #681: a previous match's socket must not take the new match's slot ----
+
+    const S681_DATA: u32 = 0x1999_c77d; // prod 2026-11-28, match dfdaded5
+    fn s681_ip() -> IpAddr {
+        "62.157.57.164".parse().unwrap()
+    }
+
+    /// A solo-vs-bot match whose ticket came from `s681_ip()`, with the human
+    /// connected from `addr` under [`S681_DATA`].
+    fn s681_match(reg: &MatchRegistry, addr: SocketAddr) -> Uuid {
+        let gsid = Uuid::new_v4();
+        assert!(reg.allocate_with_bots_and_peer_ips(
+            &[format!("psess-{gsid}")],
+            vec![Loadout::default(), Loadout::default()],
+            gsid,
+            1,
+            &[Some(s681_ip())],
+            MatchRankingContext::default(),
+        ));
+        assert!(reg.note_connect(addr, S681_DATA).is_none(), "first connect");
+        reg.admit_connection(addr, &[3u8; 32]).expect("admitted");
+        gsid
+    }
+
+    /// Match b428d97b ends with the player on :44004; he is paired again at once
+    /// and joins dfdaded5 from :49378. The old process's :44004 socket then dials
+    /// in again with the same CONNECT data from the same IP.
+    fn s681_previous_then_next(reg: &MatchRegistry) -> (SocketAddr, SocketAddr, Uuid) {
+        let previous: SocketAddr = "62.157.57.164:44004".parse().unwrap();
+        let live: SocketAddr = "62.157.57.164:49378".parse().unwrap();
+        let first = s681_match(reg, previous);
+        reg.finish_for_test(first);
+        assert_eq!(reg.take_finished_peers(), vec![previous]);
+        let next = s681_match(reg, live);
+        (previous, live, next)
+    }
+
+    /// The #681 hijack, replayed: the rebind used to move dfdaded5's slot onto the
+    /// dead :44004 socket, so the player's live traffic on :49378 went nowhere.
+    #[test]
+    fn a_previous_matchs_socket_cannot_rebind_into_the_next_match() {
+        for policy in [ReconnectPolicy::OFF, D45] {
+            let reg = MatchRegistry::new_with_reconnect(4, policy);
+            let (previous, live, next) = s681_previous_then_next(&reg);
+            assert!(
+                reg.note_connect(previous, S681_DATA).is_none(),
+                "the previous match's socket is not a reconnect into the next one"
+            );
+            assert!(reg.is_active(&live), "the slot keeps its live socket");
+            assert!(!reg.is_active(&previous));
+            assert_eq!(reg.debug_list()[0].peers[0].addr, live);
+            assert_eq!(reg.debug_list()[0].peers[0].rebind_count, 0);
+
+            // A genuine reconnect of the same match (Wi-Fi flap → a fresh port)
+            // still moves the slot.
+            let fresh: SocketAddr = "62.157.57.164:51234".parse().unwrap();
+            let rebind = reg
+                .note_connect(fresh, S681_DATA)
+                .expect("a fresh port of the same match is a reconnect");
+            assert_eq!(rebind.old_addr, live);
+            assert!(reg.is_active(&fresh));
+            assert_eq!(reg.debug_list()[0].game_session_id, next);
+        }
+    }
+
+    /// A refused stale socket that keeps trying (an account sighting re-runs every
+    /// unbound connect) stays refused, even across what would have been its TTL.
+    #[test]
+    fn a_refused_stale_socket_stays_refused_on_recheck() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (previous, live, _) = s681_previous_then_next(&reg);
+        let account = Uuid::new_v4();
+        reg.set_slot_accounts(reg.debug_list()[0].game_session_id, &[Some(account)]);
+        let almost = STALE_SOCKET_TTL - Duration::from_secs(1);
+        assert!(reg.note_connect(previous, S681_DATA).is_none());
+        reg.age_addr_owner_for_test(previous, almost);
+        reg.note_account_ip(account, "10.1.2.3".parse().unwrap());
+        assert!(reg.recheck_reconnects().is_empty(), "still inside the TTL");
+        reg.age_addr_owner_for_test(previous, almost);
+        // Nearly two TTLs after the match ended, but the last refusal refreshed it.
+        reg.note_account_ip(account, "10.1.2.4".parse().unwrap());
+        assert!(
+            reg.recheck_reconnects().is_empty(),
+            "the refusal refreshed the bar"
+        );
+        assert!(reg.is_active(&live));
+    }
+
+    /// Past the TTL the address is just an address: a NAT that hands a long-ago
+    /// port back for a genuine reconnect (176.60.22.7 cycling 15 ports, ~20 min
+    /// apart, both sides playing) must still rebind.
+    #[test]
+    fn an_old_matchs_socket_rebinds_again_once_the_ttl_has_passed() {
+        let reg = MatchRegistry::new(4);
+        let (previous, live, _) = s681_previous_then_next(&reg);
+        reg.age_addr_owner_for_test(previous, STALE_SOCKET_TTL);
+        let rebind = reg
+            .note_connect(previous, S681_DATA)
+            .expect("past the TTL the port is free to come back");
+        assert_eq!(rebind.old_addr, live);
+        assert!(reg.is_active(&previous));
+    }
+
+    /// The ciphertext proof is two plaintext bytes, so the previous match's socket
+    /// must not win the slot that way either; a fresh port still does.
+    #[test]
+    fn a_previous_matchs_socket_cannot_take_the_slot_by_ciphertext() {
+        let reg = MatchRegistry::new(4);
+        let previous: SocketAddr = "62.157.57.164:44004".parse().unwrap();
+        let live: SocketAddr = "62.157.57.164:49378".parse().unwrap();
+        let first = s681_match(&reg, previous);
+        reg.finish_for_test(first);
+        reg.take_finished_peers();
+
+        let gsid = Uuid::new_v4();
+        assert!(reg.allocate_with_bots_and_peer_ips(
+            &["psess-next".to_string()],
+            vec![Loadout::default(), Loadout::default()],
+            gsid,
+            1,
+            &[Some(s681_ip())],
+            MatchRankingContext::default(),
+        ));
+        let (client_sk, client_pk) = gen_keypair();
+        let (server_pk, nonce) = reg.admit_connection(live, &client_pk).expect("admitted");
+        let key = x25519_shared(&client_sk, &server_pk);
+        let mut encrypted = vec![0x84, 54, 0, 0, 0, 0];
+        chacha20_legacy_xor(&mut encrypted, &key, &nonce);
+
+        assert!(reg.rebind_encrypted_peer(previous, &encrypted).is_none());
+        assert!(reg.is_active(&live));
+        let fresh: SocketAddr = "62.157.57.164:51234".parse().unwrap();
+        let rebind = reg
+            .rebind_encrypted_peer(fresh, &encrypted)
+            .expect("a fresh port with valid ciphertext is the client");
+        assert_eq!(rebind.old_addr, live);
     }
 }
