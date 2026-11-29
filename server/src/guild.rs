@@ -2651,6 +2651,26 @@ async fn depart_guild(
 // `2026-11-23-000000-0000_alts_stay_in_guilds` moves every seat parked that way
 // into `guild_alt_seats`.
 
+/// `guild_exchanges.requester_alt_key` (tracker #667), the same idempotent
+/// statement as its migration. Run at startup so a binary that lands before
+/// the migration one-shot (a hand restart, `arena.sh sync`) does not fail every
+/// exchange read on a missing column. A failure only logs: the one-shot applies
+/// the file too.
+pub(crate) const EXCHANGE_ALT_DDL: &str =
+    include_str!("../../migrations/2026-11-29-000000-0000_guild_exchange_requester_alt/up.sql");
+
+pub(crate) async fn ensure_exchange_alt_column(pool: &crate::DbPool) {
+    let Ok(mut conn) = pool.get().await else {
+        log::warn!("[guild] no connection to ensure guild_exchanges.requester_alt_key");
+        return;
+    };
+    if let Err(e) =
+        diesel_async::SimpleAsyncConnection::batch_execute(&mut *conn, EXCHANGE_ALT_DDL).await
+    {
+        log::warn!("[guild] could not ensure guild_exchanges.requester_alt_key: {e}");
+    }
+}
+
 /// The tables and columns this module needs from the 2026-11-23 migration, or
 /// the first one missing. Checked once at startup (main.rs): running without
 /// them would fail every guild read.
@@ -2973,6 +2993,21 @@ pub(crate) async fn park_alt_seat(
     .await?;
     // A row that never had a label is known by its version id from now on.
     let alt_key = keys.label.unwrap_or(version_id);
+
+    // Its guild requests stay on the board as the outgoing alt's (#667). A
+    // request with no alt key (from before the column, or brought back from a
+    // version that parked it) is the played alt's, i.e. this one's: file it
+    // under the key it goes by from now on, as the board does below.
+    diesel::sql_query(
+        "UPDATE guild_exchanges SET requester_alt_key = $2
+          WHERE requester_character_id = $1
+            AND (requester_alt_key IS NULL OR requester_alt_key = $3)",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(character_id)
+    .bind::<diesel::sql_types::Uuid, _>(alt_key)
+    .bind::<diesel::sql_types::Uuid, _>(keys.live_key.unwrap_or(alt_key))
+    .execute(conn)
+    .await?;
 
     // The board and the id registry knew the played alt by its live key; when
     // that was the bare character id, re-file it under the alt's lasting key.
@@ -3751,6 +3786,13 @@ struct GuildExchangeRow {
     /// How much of `donation_sum` has been paid out to the requester. A collect
     /// pays `donation_sum - redeemed_amount`, so no donation is paid twice.
     redeemed_amount: i64,
+    /// The alt that posted the request (tracker #667): the account's one
+    /// `characters` row is shared by every alt, so `requester_character_id`
+    /// alone cannot tell them apart. `COALESCE(source_alt_uuid, id)` of the row
+    /// at creation — the key guild seats and `alt_member_ids` use. NULL for a
+    /// request from before the column: it belongs to whichever alt is played,
+    /// exactly as every request did before ([`AltScope`]).
+    requester_alt_key: Option<Uuid>,
 }
 
 /// Wire shape for a single guild exchange (used in list + create responses).
@@ -3811,17 +3853,34 @@ async fn load_exchanges(
         .await?)
 }
 
-async fn current_users_for_characters(
+/// Who holds each requester character row now, as (account, the alt it is
+/// playing: `COALESCE(source_alt_uuid, id)`). An account link moves the row,
+/// so the stored `requester_user_id` can be stale.
+async fn current_requesters(
     conn: &mut AsyncPgConnection,
     character_ids: &[Uuid],
-) -> Result<HashMap<Uuid, Uuid>, BladeApiError> {
+) -> Result<HashMap<Uuid, (Uuid, Uuid)>, BladeApiError> {
     use crate::schema::characters::dsl as c;
-    let rows: Vec<(Uuid, Uuid)> = c::characters
+    let rows: Vec<(Uuid, Uuid, Option<Uuid>)> = c::characters
         .filter(c::id.eq_any(character_ids))
-        .select((c::id, c::user_id))
+        .select((c::id, c::user_id, c::source_alt_uuid))
         .load(conn)
         .await?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .map(|(id, user, alt)| (id, (user, alt.unwrap_or(id))))
+        .collect())
+}
+
+/// The alt the character row is playing (`COALESCE(source_alt_uuid, id)`).
+async fn played_alt_key(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+) -> Result<Option<Uuid>, BladeApiError> {
+    Ok(current_requesters(conn, &[character_id])
+        .await?
+        .get(&character_id)
+        .map(|&(_, alt)| alt))
 }
 
 /// Load economy entry for the session character (must be owned by the session user).
@@ -3882,27 +3941,43 @@ pub async fn list_exchanges(
         .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, GUILD_SERVICE_ID, 1))?;
 
     let rows = load_exchanges(&mut conn, &m.guild_id).await?;
-    let requester_ids: Vec<Uuid> = rows.iter().map(|r| r.requester_character_id).collect();
-    let current_requesters = current_users_for_characters(&mut conn, &requester_ids).await?;
     let viewer = session.session.user_id;
-    let wires = rows
-        .iter()
-        .map(|r| {
-            let mut wire = GuildExchangeWire::from_row_with_requester(
-                r,
-                true,
-                current_requesters
-                    .get(&r.requester_character_id)
-                    .copied()
-                    .unwrap_or(r.requester_user_id),
-            );
-            wire.donations = Some(visible_donations(&r.donations.0, viewer));
-            wire
-        })
-        .collect();
+    let wires = exchange_wires(&mut conn, &rows, viewer).await?;
     Ok(Json(ExchangeListResponse {
         guild_exchanges: wires,
     }))
+}
+
+/// The board as the game reads it. A request goes out under the id its alt is
+/// known by NOW, the way rosters list seats (#703): the account id while the
+/// alt is played, the alt's member id (`alt_member_ids`) while it is not. The
+/// client takes a request whose `requesterUserId` is its own id for its own
+/// (tracker #667: alt B's client showed alt A's request as B's). A request
+/// with no alt key (from before the column) stands for the played alt, as
+/// before.
+async fn exchange_wires(
+    conn: &mut AsyncPgConnection,
+    rows: &[GuildExchangeRow],
+    viewer: Uuid,
+) -> Result<Vec<GuildExchangeWire>, BladeApiError> {
+    let requester_ids: Vec<Uuid> = rows.iter().map(|r| r.requester_character_id).collect();
+    let current = current_requesters(conn, &requester_ids).await?;
+    let mut wires = Vec::with_capacity(rows.len());
+    for r in rows {
+        let requester = match current.get(&r.requester_character_id) {
+            Some(&(account, played)) => match r.requester_alt_key {
+                Some(alt) if alt != played => {
+                    alt_member_id(conn, account, alt, Some(r.requester_character_id)).await?
+                }
+                _ => account,
+            },
+            None => r.requester_user_id,
+        };
+        let mut wire = GuildExchangeWire::from_row_with_requester(r, true, requester);
+        wire.donations = Some(visible_donations(&r.donations.0, viewer));
+        wires.push(wire);
+    }
+    Ok(wires)
 }
 
 #[derive(Deserialize)]
@@ -3929,6 +4004,7 @@ mod exchange_amount_tests {
             creation_time: 1,
             redeemed: false,
             redeemed_amount: 0,
+            requester_alt_key: None,
         }
     }
 
@@ -4725,6 +4801,7 @@ pub async fn create_exchange(
     };
     let (requested_amount, max_donation_amount) = request_amounts(item_template_id, town_level)
         .ok_or_else(|| BladeApiError::new(StatusCode::BAD_REQUEST, GUILD_SERVICE_ID, 15))?;
+    let played = played_alt_key(&mut conn, character_id).await?;
     let ts = now_secs();
     let row = GuildExchangeRow {
         id: Uuid::new_v4().to_string(),
@@ -4739,16 +4816,12 @@ pub async fn create_exchange(
         creation_time: ts,
         redeemed: false,
         redeemed_amount: 0,
+        requester_alt_key: played,
     };
     let row = conn
         .transaction(move |conn| {
             async move {
-                close_open_requests(conn, character_id).await?;
-                use crate::schema::guild_exchanges;
-                diesel::insert_into(guild_exchanges::table)
-                    .values(&row)
-                    .execute(conn)
-                    .await?;
+                post_request(conn, &row).await?;
                 let mut entry = load_economy(conn, character_id, user_id).await?;
                 entry.character.0.last_guild_exchange_request_time = ts.max(0) as u64;
                 write_economy(conn, entry).await?;
@@ -4760,6 +4833,113 @@ pub async fn create_exchange(
     Ok(Json(CreateExchangeResponse {
         guild_exchange: GuildExchangeWire::from_row(&row, false),
     }))
+}
+
+/// Put a request on the board, closing the posting alt's previous one.
+async fn post_request(
+    conn: &mut AsyncPgConnection,
+    row: &GuildExchangeRow,
+) -> Result<(), BladeApiError> {
+    close_open_requests(
+        conn,
+        row.requester_character_id,
+        AltScope::played(row.requester_alt_key),
+    )
+    .await?;
+    use crate::schema::guild_exchanges;
+    diesel::insert_into(guild_exchanges::table)
+        .values(row)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// `create_exchange` minus the session and the economy stamp, for tests: the
+/// played alt of `character_id` posts a 10/5 request for `item`; its id.
+#[cfg(test)]
+pub(crate) async fn post_exchange_for_tests(
+    conn: &mut AsyncPgConnection,
+    guild_id: &str,
+    user_id: Uuid,
+    character_id: Uuid,
+    item: Uuid,
+) -> String {
+    let row = GuildExchangeRow {
+        id: Uuid::new_v4().to_string(),
+        guild_id: guild_id.to_string(),
+        requester_user_id: user_id,
+        requester_character_id: character_id,
+        item_template_id: item,
+        requested_amount: 10,
+        max_donation_amount: 5,
+        donations: JsonDbWrapper(vec![]),
+        donation_sum: 0,
+        creation_time: now_secs(),
+        redeemed: false,
+        redeemed_amount: 0,
+        requester_alt_key: played_alt_key(conn, character_id).await.unwrap(),
+    };
+    post_request(conn, &row).await.unwrap();
+    row.id
+}
+
+/// The board as `viewer`'s client reads it: (requesterUserId, donationSum).
+#[cfg(test)]
+pub(crate) async fn exchange_board_for_tests(
+    conn: &mut AsyncPgConnection,
+    guild_id: &str,
+    viewer: Uuid,
+) -> Vec<(Uuid, i64)> {
+    let rows = load_exchanges(conn, guild_id).await.unwrap();
+    exchange_wires(conn, &rows, viewer)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|w| (w.requester_user_id, w.donation_sum))
+        .collect()
+}
+
+/// A donate as the route does it, minus the inventories: the refusal, the
+/// pick, and `max_donation_amount` added to the chosen request. Its id, or the
+/// refusal's (service, code).
+#[cfg(test)]
+pub(crate) async fn donate_for_tests(
+    conn: &mut AsyncPgConnection,
+    guild_id: &str,
+    requester_user_id: Uuid,
+    requester_character_id: Uuid,
+    item_template_id: Uuid,
+    donor_user_id: Uuid,
+    donor_character_id: Uuid,
+) -> Result<String, (u64, u64)> {
+    let req = DonateRequest {
+        requester_user_id,
+        requester_character_id,
+        item_template_id,
+    };
+    let ex = donation_target(conn, guild_id, &req, donor_user_id, donor_character_id)
+        .await
+        .map_err(|e| (e.service_id(), e.error_code()))?;
+    diesel::sql_query(
+        "UPDATE guild_exchanges SET donation_sum = donation_sum + max_donation_amount WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(&ex.id)
+    .execute(conn)
+    .await
+    .unwrap();
+    Ok(ex.id)
+}
+
+/// `redeem_exchange`'s collect for the played alt, for tests.
+#[cfg(test)]
+pub(crate) async fn collect_for_tests(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+) -> Vec<(Uuid, i64)> {
+    let played = played_alt_key(conn, character_id).await.unwrap();
+    collect_unpaid_donations(conn, character_id, AltScope::played(played))
+        .await
+        .unwrap()
 }
 
 /// Retail's GUILD_EXCHANGE service id. Donate refusals go out under it, with a
@@ -4801,6 +4981,7 @@ async fn pick_donatable_exchange(
     conn: &mut AsyncPgConnection,
     guild_id: &str,
     req: &DonateRequest,
+    scope: AltScope,
 ) -> Result<GuildExchangeRow, BladeApiError> {
     use crate::schema::guild_exchanges::dsl as ge;
     let candidates: Vec<GuildExchangeRow> = ge::guild_exchanges
@@ -4808,6 +4989,7 @@ async fn pick_donatable_exchange(
         .filter(ge::requester_character_id.eq(req.requester_character_id))
         .filter(ge::item_template_id.eq(req.item_template_id))
         .filter(ge::redeemed.eq(false))
+        .filter(scope.predicate())
         .order((ge::creation_time.asc(), ge::id.asc()))
         .select(GuildExchangeRow::as_select())
         .for_no_key_update()
@@ -4873,31 +5055,9 @@ pub async fn donate_exchange(
 
     conn.transaction(move |conn| {
         async move {
-            // The request is found (and locked) by `pick_donatable_exchange`.
-            // Nobody funds their own request.
-            //
-            // MEASURED: 3,198 donations across 1,350 captured retail exchanges,
-            // and not one has `donatorUserId == requesterUserId`. That absence
-            // is not vacuous — 48 people appear as both a requester and a donor,
-            // contributing 208 donations, and every one of those went to
-            // somebody else's request.
-            //
-            // We allowed it, and 2 of the 11 donations on prod are self
-            // donations. Self-funding is free guild score: the donor debits and
-            // the requester credits the same inventory.
-            //
-            // Checked against the REQUEST rather than any candidate row, since
-            // it is a property of who is asking, not of which row wins below.
-            if req.requester_user_id == donor_user_id {
-                return Err(BladeApiError::new(
-                    StatusCode::CONFLICT,
-                    GUILD_SERVICE_ID,
-                    14,
-                ));
-            }
-
             use crate::schema::guild_exchanges::dsl as ge;
-            let exchange = pick_donatable_exchange(conn, &m.guild_id, &req).await?;
+            let exchange =
+                donation_target(conn, &m.guild_id, &req, donor_user_id, donor_character_id).await?;
             let remaining = (exchange.requested_amount - exchange.donation_sum).max(0);
             // Debit the donor's stackable — up to `maxDonationAmount`, capped by what
             // the request still needs and by what the donor holds. A donor holding
@@ -5009,6 +5169,49 @@ pub async fn donate_exchange(
     .await
 }
 
+/// The request a donate lands on, after refusing a self donation.
+async fn donation_target(
+    conn: &mut AsyncPgConnection,
+    guild_id: &str,
+    req: &DonateRequest,
+    donor_user_id: Uuid,
+    donor_character_id: Uuid,
+) -> Result<GuildExchangeRow, BladeApiError> {
+    // The request is found (and locked) by `pick_donatable_exchange`.
+    // Nobody funds their own request.
+    //
+    // MEASURED: 3,198 donations across 1,350 captured retail exchanges,
+    // and not one has `donatorUserId == requesterUserId`. That absence
+    // is not vacuous — 48 people appear as both a requester and a donor,
+    // contributing 208 donations, and every one of those went to
+    // somebody else's request.
+    //
+    // We allowed it, and 2 of the 11 donations on prod are self
+    // donations. Self-funding is free guild score: the donor debits and
+    // the requester credits the same inventory.
+    //
+    // Checked against the REQUEST rather than any candidate row, since
+    // it is a property of who is asking, not of which row wins below.
+    //
+    // Per ACCOUNT, not per alt (owner decision d167 pending): a request
+    // of another alt of the donor's account is listed under that alt's
+    // member id (#667), so the account that holds the requester row is
+    // compared too, and the row itself.
+    let addressed = addressed_alt(conn, req).await?;
+    if req.requester_user_id == donor_user_id
+        || addressed.account == Some(donor_user_id)
+        || req.requester_character_id == donor_character_id
+    {
+        return Err(BladeApiError::new(
+            StatusCode::CONFLICT,
+            GUILD_SERVICE_ID,
+            14,
+        ));
+    }
+
+    pick_donatable_exchange(conn, guild_id, req, addressed.scope).await
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GuildExchangeRedeemReward {
@@ -5036,20 +5239,117 @@ struct RedeemResponse {
 /// partly filled request that the owner had collected was gone from the board once
 /// they posted the next one. Donations not yet collected stay collectable:
 /// [`collect_unpaid_donations`] does not look at `redeemed`.
+///
+/// Only the posting alt's own (tracker #667): every alt of an account shares
+/// the character row, and a request of an alt not being played stays open.
 async fn close_open_requests(
     conn: &mut AsyncPgConnection,
     character_id: Uuid,
+    scope: AltScope,
 ) -> Result<(), BladeApiError> {
     use crate::schema::guild_exchanges::dsl as ge;
     diesel::update(
         ge::guild_exchanges
             .filter(ge::requester_character_id.eq(character_id))
-            .filter(ge::redeemed.eq(false)),
+            .filter(ge::redeemed.eq(false))
+            .filter(scope.predicate()),
     )
     .set(ge::redeemed.eq(true))
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Which of a character row's requests an action may touch (tracker #667).
+/// Every alt of an account shares the row, so the alt is part of the key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AltScope {
+    /// The alt being played: its own requests and those with no alt key (from
+    /// before the column — they keep today's "whoever is played" reading).
+    Played(Uuid),
+    /// An alt not being played, addressed by its member id: its own only.
+    Parked(Uuid),
+    /// No alt known (no live row): every request of the row, as before.
+    Any,
+}
+
+impl AltScope {
+    fn played(alt: Option<Uuid>) -> Self {
+        alt.map_or(AltScope::Any, AltScope::Played)
+    }
+
+    /// The rows this scope covers, as a filter on `guild_exchanges`.
+    fn predicate(
+        self,
+    ) -> Box<
+        dyn BoxableExpression<
+                crate::schema::guild_exchanges::table,
+                diesel::pg::Pg,
+                SqlType = diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+            >,
+    > {
+        use crate::schema::guild_exchanges::dsl as ge;
+        match self {
+            AltScope::Played(alt) => Box::new(
+                ge::requester_alt_key
+                    .is_null()
+                    .nullable()
+                    .or(ge::requester_alt_key.eq(alt)),
+            ),
+            AltScope::Parked(alt) => Box::new(ge::requester_alt_key.eq(alt)),
+            AltScope::Any => Box::new(ge::id.is_not_null().nullable()),
+        }
+    }
+}
+
+/// Whose request a donate names, and which of the row's requests it may land
+/// on. The donate carries the id the board listed: the account id for the
+/// played alt, a member id for an alt not played ([`exchange_wires`]).
+struct AddressedAlt {
+    /// The account holding the requester row now.
+    account: Option<Uuid>,
+    scope: AltScope,
+}
+
+async fn addressed_alt(
+    conn: &mut AsyncPgConnection,
+    req: &DonateRequest,
+) -> Result<AddressedAlt, BladeApiError> {
+    let current = current_requesters(conn, &[req.requester_character_id]).await?;
+    let Some(&(account, played)) = current.get(&req.requester_character_id) else {
+        return Ok(AddressedAlt {
+            account: None,
+            scope: AltScope::Any,
+        });
+    };
+    #[derive(QueryableByName)]
+    struct K {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        alt_key: Uuid,
+    }
+    let parked = if req.requester_user_id == account {
+        None
+    } else {
+        diesel::sql_query(
+            "SELECT alt_key FROM alt_member_ids WHERE member_id = $1 AND user_id = $2",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(req.requester_user_id)
+        .bind::<diesel::sql_types::Uuid, _>(account)
+        .get_result::<K>(conn)
+        .await
+        .optional()?
+        .map(|k| k.alt_key)
+    };
+    Ok(AddressedAlt {
+        account: Some(account),
+        scope: match parked {
+            Some(alt) if alt != played => AltScope::Parked(alt),
+            // The account id, a member id of the played alt, or an id the row
+            // no longer answers to (a stale account id after a link): the
+            // played alt, as before.
+            _ => AltScope::Played(played),
+        },
+    })
 }
 
 /// Pay out a character's guild requests: the donations that arrived since the
@@ -5060,14 +5360,19 @@ async fn close_open_requests(
 /// (tracker #434; evidence on [`partial_collect_keeps_the_request_open`]). It
 /// closes once it is full. Closed requests are still read here, so donations that
 /// reached one before [`close_open_requests`] replaced it are paid, not lost.
+///
+/// Only the played alt's requests (tracker #667): what was given to another alt
+/// of the account waits until that alt is played.
 async fn collect_unpaid_donations(
     conn: &mut AsyncPgConnection,
     character_id: Uuid,
+    scope: AltScope,
 ) -> Result<Vec<(Uuid, i64)>, BladeApiError> {
     use crate::schema::guild_exchanges::dsl as ge;
     let exchanges: Vec<GuildExchangeRow> = ge::guild_exchanges
         .filter(ge::requester_character_id.eq(character_id))
         .filter(ge::donation_sum.gt(ge::redeemed_amount))
+        .filter(scope.predicate())
         .order((ge::creation_time.asc(), ge::id.asc()))
         .select(GuildExchangeRow::as_select())
         .for_no_key_update()
@@ -5108,7 +5413,9 @@ pub async fn redeem_exchange(
 
     conn.transaction(move |conn| {
         async move {
-            let payouts = collect_unpaid_donations(conn, character_id).await?;
+            let played = played_alt_key(conn, character_id).await?;
+            let payouts =
+                collect_unpaid_donations(conn, character_id, AltScope::played(played)).await?;
 
             let mut entry = load_economy(conn, character_id, user_id).await?;
             let mut tracker = InventoryChangeTracker::default();
@@ -5751,6 +6058,7 @@ mod donating_with_several_requests_for_one_item {
                 creation_time: i as i64,
                 redeemed: false,
                 redeemed_amount: 0,
+                requester_alt_key: None,
             })
             .collect();
         pick_candidate(&rows)
@@ -6370,6 +6678,7 @@ mod partial_collect_keeps_the_request_open {
             include_str!(
                 "../../migrations/2026-10-26-000000-0000_guild_exchange_partial_redeem/up.sql"
             ),
+            EXCHANGE_ALT_DDL,
         ] {
             conn.batch_execute(ddl).await.unwrap();
         }
@@ -6421,7 +6730,9 @@ mod partial_collect_keeps_the_request_open {
         donate_five(&mut c, "salts").await;
 
         // First collect: the 5 that are there.
-        let paid = collect_unpaid_donations(&mut c, CHARACTER).await.unwrap();
+        let paid = collect_unpaid_donations(&mut c, CHARACTER, AltScope::Any)
+            .await
+            .unwrap();
         assert_eq!(paid, vec![(FIRE_SALTS, 5)]);
         assert_eq!(
             board(&mut c).await,
@@ -6431,13 +6742,17 @@ mod partial_collect_keeps_the_request_open {
 
         // Collecting again before anyone gives more pays nothing.
         assert_eq!(
-            collect_unpaid_donations(&mut c, CHARACTER).await.unwrap(),
+            collect_unpaid_donations(&mut c, CHARACTER, AltScope::Any)
+                .await
+                .unwrap(),
             vec![]
         );
 
         // The second donor fills it; the collect pays only the new 5.
         donate_five(&mut c, "salts").await;
-        let paid = collect_unpaid_donations(&mut c, CHARACTER).await.unwrap();
+        let paid = collect_unpaid_donations(&mut c, CHARACTER, AltScope::Any)
+            .await
+            .unwrap();
         assert_eq!(
             paid,
             vec![(FIRE_SALTS, 5)],
@@ -6445,7 +6760,9 @@ mod partial_collect_keeps_the_request_open {
         );
         assert_eq!(board(&mut c).await, vec![], "full and collected: closed");
         assert_eq!(
-            collect_unpaid_donations(&mut c, CHARACTER).await.unwrap(),
+            collect_unpaid_donations(&mut c, CHARACTER, AltScope::Any)
+                .await
+                .unwrap(),
             vec![]
         );
     }
@@ -6460,7 +6777,9 @@ mod partial_collect_keeps_the_request_open {
         request(&mut c, "salts", 100).await;
         donate_five(&mut c, "salts").await;
         donate_five(&mut c, "salts").await;
-        let paid = collect_unpaid_donations(&mut c, CHARACTER).await.unwrap();
+        let paid = collect_unpaid_donations(&mut c, CHARACTER, AltScope::Any)
+            .await
+            .unwrap();
         assert_eq!(paid, vec![(FIRE_SALTS, 10)]);
         assert_eq!(board(&mut c).await, vec![]);
     }
@@ -6474,17 +6793,23 @@ mod partial_collect_keeps_the_request_open {
         };
         request(&mut c, "old", 100).await;
         donate_five(&mut c, "old").await;
-        collect_unpaid_donations(&mut c, CHARACTER).await.unwrap();
+        collect_unpaid_donations(&mut c, CHARACTER, AltScope::Any)
+            .await
+            .unwrap();
         donate_five(&mut c, "old").await; // 10/10, not yet collected
 
-        close_open_requests(&mut c, CHARACTER).await.unwrap();
+        close_open_requests(&mut c, CHARACTER, AltScope::Any)
+            .await
+            .unwrap();
         request(&mut c, "new", 200).await;
         assert_eq!(
             board(&mut c).await,
             vec![("new".to_string(), 0)],
             "one request per character on the board"
         );
-        let paid = collect_unpaid_donations(&mut c, CHARACTER).await.unwrap();
+        let paid = collect_unpaid_donations(&mut c, CHARACTER, AltScope::Any)
+            .await
+            .unwrap();
         assert_eq!(paid, vec![(FIRE_SALTS, 5)], "the old request's second 5");
     }
 
@@ -6516,7 +6841,9 @@ mod partial_collect_keeps_the_request_open {
         .await
         .unwrap();
         assert_eq!(
-            collect_unpaid_donations(&mut c, CHARACTER).await.unwrap(),
+            collect_unpaid_donations(&mut c, CHARACTER, AltScope::Any)
+                .await
+                .unwrap(),
             vec![]
         );
     }
@@ -6650,6 +6977,7 @@ mod donate_to_a_filled_request {
             include_str!(
                 "../../migrations/2026-10-26-000000-0000_guild_exchange_partial_redeem/up.sql"
             ),
+            EXCHANGE_ALT_DDL,
         ] {
             conn.batch_execute(ddl).await.unwrap();
         }
@@ -6690,7 +7018,7 @@ mod donate_to_a_filled_request {
             return;
         };
         request(&mut c, 20, false).await;
-        let err = match pick_donatable_exchange(&mut c, "g", &donate()).await {
+        let err = match pick_donatable_exchange(&mut c, "g", &donate(), AltScope::Any).await {
             Err(e) => e,
             Ok(_) => panic!("a full request must refuse the donation"),
         };
@@ -6708,7 +7036,7 @@ mod donate_to_a_filled_request {
             return;
         };
         request(&mut c, 20, true).await;
-        let err = match pick_donatable_exchange(&mut c, "g", &donate()).await {
+        let err = match pick_donatable_exchange(&mut c, "g", &donate(), AltScope::Any).await {
             Err(e) => e,
             Ok(_) => panic!("a closed request must refuse the donation"),
         };
@@ -6726,7 +7054,7 @@ mod donate_to_a_filled_request {
             return;
         };
         request(&mut c, 15, false).await;
-        let row = pick_donatable_exchange(&mut c, "g", &donate())
+        let row = pick_donatable_exchange(&mut c, "g", &donate(), AltScope::Any)
             .await
             .unwrap_or_else(|_| panic!("15/20 is open"));
         assert_eq!(row.donation_sum, 15);

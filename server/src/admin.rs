@@ -887,10 +887,10 @@ struct AltRowTable {
     /// Key in the version's `server_state`.
     key: &'static str,
     by: AltRowKey,
-    /// Copies the live rows into version `$1`.
-    park: &'static str,
-    /// Removes them from the live table.
-    delete: &'static str,
+    /// Copies the live rows into version `$1`, and removes them from the live
+    /// table. `None`: the rows no longer travel (they stay live, keyed by alt),
+    /// and only versions that parked them before are restored.
+    park: Option<(&'static str, &'static str)>,
     /// Writes a parked array (the last parameter, after the ids `by` names)
     /// back under the live ids. Every NOT NULL column is named and coalesced, for
     /// the reason [`UNPARK_QUESTS_SQL`] gives. `ON CONFLICT DO NOTHING`: a row
@@ -911,14 +911,16 @@ const ALT_ROW_TABLES: &[AltRowTable] = &[
     AltRowTable {
         key: "parkedGuildApplications",
         by: AltRowKey::CharacterOrUser,
-        park: r#"
+        park: Some((
+            r#"
 UPDATE character_versions
    SET server_state = server_state || jsonb_build_object('parkedGuildApplications',
          COALESCE((SELECT jsonb_agg(to_jsonb(a) - 'character_id' - 'user_id')
                      FROM guild_applications a
                     WHERE a.character_id = $2 OR a.user_id = $3), '[]'::jsonb))
  WHERE id = $1"#,
-        delete: "DELETE FROM guild_applications WHERE character_id = $1 OR user_id = $2",
+            "DELETE FROM guild_applications WHERE character_id = $1 OR user_id = $2",
+        )),
         restore: r#"
 INSERT INTO guild_applications (guild_id, user_id, character_id, state, creation_time)
 SELECT r.guild_id, $2, $1, COALESCE(r.state, 'APPLIED'), COALESCE(r.creation_time, 0)
@@ -932,14 +934,16 @@ ON CONFLICT DO NOTHING"#,
         // The re-join cooldown and ban list: a guild's decision about THIS alt.
         key: "parkedGuildRemovals",
         by: AltRowKey::User,
-        park: r#"
+        park: Some((
+            r#"
 UPDATE character_versions
    SET server_state = server_state || jsonb_build_object('parkedGuildRemovals',
          COALESCE((SELECT jsonb_agg(to_jsonb(x) - 'user_id')
                      FROM guild_removals x
                     WHERE x.user_id = $2), '[]'::jsonb))
  WHERE id = $1"#,
-        delete: "DELETE FROM guild_removals WHERE user_id = $1",
+            "DELETE FROM guild_removals WHERE user_id = $1",
+        )),
         restore: r#"
 INSERT INTO guild_removals (guild_id, user_id, removed_at, banned)
 SELECT r.guild_id, $1, COALESCE(r.removed_at, 0), COALESCE(r.banned, false)
@@ -949,25 +953,19 @@ SELECT r.guild_id, $1, COALESCE(r.removed_at, 0), COALESCE(r.banned, false)
 ON CONFLICT DO NOTHING"#,
     },
     AltRowTable {
-        // Open donation requests. Redeeming pays whoever holds the requester's
-        // character id, which every alt shares — so before this, one alt could
-        // collect the items guildmates donated to another. A closed request with
-        // donations not yet collected (#434: replaced by a newer request) still
-        // belongs to the alt, so it travels too, with what it has paid so far.
+        // Donation requests. Until tracker #667 they travelled with the alt
+        // (parked here on a switch, restored on the way back), because a
+        // request was keyed only by the character row every alt shares. They
+        // now stay on the guild board, keyed by alt (`requester_alt_key`):
+        // guildmates can still give to a parked alt's request, and only that
+        // alt collects (owner decision d125: an alt not played keeps its guild
+        // life). Versions that parked requests before still bring them back;
+        // they land without an alt key, which means the played alt — the one
+        // being restored — and are filed under it when it is next left
+        // (`guild::park_alt_seat`).
         key: "parkedGuildExchanges",
         by: AltRowKey::CharacterOrUser,
-        park: r#"
-UPDATE character_versions
-   SET server_state = server_state || jsonb_build_object('parkedGuildExchanges',
-         COALESCE((SELECT jsonb_agg(to_jsonb(x) - 'requester_character_id' - 'requester_user_id')
-                     FROM guild_exchanges x
-                    WHERE (NOT x.redeemed OR x.donation_sum > x.redeemed_amount)
-                      AND (x.requester_character_id = $2 OR x.requester_user_id = $3)),
-                  '[]'::jsonb))
- WHERE id = $1"#,
-        delete: "DELETE FROM guild_exchanges \
-                  WHERE (NOT redeemed OR donation_sum > redeemed_amount) \
-                    AND (requester_character_id = $1 OR requester_user_id = $2)",
+        park: None,
         restore: r#"
 INSERT INTO guild_exchanges
        (id, guild_id, requester_user_id, requester_character_id, item_template_id,
@@ -988,14 +986,16 @@ ON CONFLICT DO NOTHING"#,
         // A Free for All window pays once per CHARACTER; each alt is one.
         key: "parkedFreeForAllGrants",
         by: AltRowKey::Character,
-        park: r#"
+        park: Some((
+            r#"
 UPDATE character_versions
    SET server_state = server_state || jsonb_build_object('parkedFreeForAllGrants',
          COALESCE((SELECT jsonb_agg(to_jsonb(g) - 'character_id')
                      FROM free_for_all_grants g
                     WHERE g.character_id = $2), '[]'::jsonb))
  WHERE id = $1"#,
-        delete: "DELETE FROM free_for_all_grants WHERE character_id = $1",
+            "DELETE FROM free_for_all_grants WHERE character_id = $1",
+        )),
         // Only for a window that still exists (the grant cascades with its run).
         restore: r#"
 INSERT INTO free_for_all_grants (run_id, character_id, gems, granted_at)
@@ -1009,14 +1009,16 @@ ON CONFLICT DO NOTHING"#,
         // The creation-allowance ledger (#193): one row per character created.
         key: "parkedCreationAllowance",
         by: AltRowKey::Character,
-        park: r#"
+        park: Some((
+            r#"
 UPDATE character_versions
    SET server_state = server_state || jsonb_build_object('parkedCreationAllowance',
          COALESCE((SELECT jsonb_agg(to_jsonb(a) - 'character_id')
                      FROM character_creation_allowance a
                     WHERE a.character_id = $2), '[]'::jsonb))
  WHERE id = $1"#,
-        delete: "DELETE FROM character_creation_allowance WHERE character_id = $1",
+            "DELETE FROM character_creation_allowance WHERE character_id = $1",
+        )),
         restore: r#"
 INSERT INTO character_creation_allowance (character_id, currency_id, amount, reason, granted_at)
 SELECT $1, r.currency_id, COALESCE(r.amount, 0), COALESCE(r.reason, 'creation'),
@@ -1031,12 +1033,13 @@ ON CONFLICT DO NOTHING"#,
 /// The migrations that create every [`ALT_ROW_TABLES`] table, for test fixtures
 /// that exercise a switch: the real DDL, not a copy that could drift.
 #[cfg(test)]
-pub(crate) const ALT_ROW_TABLE_MIGRATIONS: [&str; 8] = [
+pub(crate) const ALT_ROW_TABLE_MIGRATIONS: [&str; 9] = [
     include_str!("../../migrations/2026-06-20-010000-0000_add_guilds/up.sql"),
     include_str!("../../migrations/2026-11-22-000000-0000_guild_co_masters/up.sql"),
     include_str!("../../migrations/2026-11-23-000000-0000_alts_stay_in_guilds/up.sql"),
     include_str!("../../migrations/2026-06-20-020000-0000_add_guild_exchanges/up.sql"),
     include_str!("../../migrations/2026-10-26-000000-0000_guild_exchange_partial_redeem/up.sql"),
+    include_str!("../../migrations/2026-11-29-000000-0000_guild_exchange_requester_alt/up.sql"),
     include_str!("../../migrations/2026-08-25-000000-0000_add_guild_applications_and_ranks/up.sql"),
     include_str!("../../migrations/2026-09-18-000000-0000_add_free_for_all/up.sql"),
     include_str!("../../migrations/2026-09-20-000000-0000_add_character_creation_allowance/up.sql"),
@@ -1055,37 +1058,40 @@ async fn park_alt_rows_in_version(
     // The guild seat stays in its guild, as the seat of an alt not played.
     crate::guild::park_alt_seat(conn, character_id, user_id, version_id).await?;
     for t in ALT_ROW_TABLES {
+        let Some((park, delete)) = t.park else {
+            continue;
+        };
         match t.by {
             AltRowKey::Character => {
-                diesel::sql_query(t.park)
+                diesel::sql_query(park)
                     .bind::<SqlUuid, _>(version_id)
                     .bind::<SqlUuid, _>(character_id)
                     .execute(&mut *conn)
                     .await?;
-                diesel::sql_query(t.delete)
+                diesel::sql_query(delete)
                     .bind::<SqlUuid, _>(character_id)
                     .execute(&mut *conn)
                     .await?;
             }
             AltRowKey::User => {
-                diesel::sql_query(t.park)
+                diesel::sql_query(park)
                     .bind::<SqlUuid, _>(version_id)
                     .bind::<SqlUuid, _>(user_id)
                     .execute(&mut *conn)
                     .await?;
-                diesel::sql_query(t.delete)
+                diesel::sql_query(delete)
                     .bind::<SqlUuid, _>(user_id)
                     .execute(&mut *conn)
                     .await?;
             }
             AltRowKey::CharacterOrUser => {
-                diesel::sql_query(t.park)
+                diesel::sql_query(park)
                     .bind::<SqlUuid, _>(version_id)
                     .bind::<SqlUuid, _>(character_id)
                     .bind::<SqlUuid, _>(user_id)
                     .execute(&mut *conn)
                     .await?;
-                diesel::sql_query(t.delete)
+                diesel::sql_query(delete)
                     .bind::<SqlUuid, _>(character_id)
                     .bind::<SqlUuid, _>(user_id)
                     .execute(&mut *conn)
@@ -8645,12 +8651,19 @@ mod tests {
                 let a_rows = format!(
                     "SELECT (SELECT count(*) FROM guild_members WHERE user_id = '{uid}') \
                           + (SELECT count(*) FROM guild_removals WHERE user_id = '{uid}') \
-                          + (SELECT count(*) FROM guild_exchanges WHERE id = 'open') \
                           + (SELECT count(*) FROM free_for_all_grants WHERE character_id = '{cid}') \
                           + (SELECT count(*) FROM character_creation_allowance \
                               WHERE character_id = '{cid}') AS n"
                 );
-                assert_eq!(n(&mut c, &a_rows).await, 5, "control: A holds all five");
+                assert_eq!(n(&mut c, &a_rows).await, 4, "control: A holds all four");
+                // A's open request is the guild's to see and give to whoever is
+                // played (#667): it stays live, filed under A.
+                let a_request = format!(
+                    "SELECT count(*) AS n FROM guild_exchanges WHERE id = 'open' \
+                       AND donation_sum = 3 AND requester_character_id = '{cid}' \
+                       AND requester_user_id = '{uid}' AND NOT redeemed \
+                       AND requester_alt_key = '{alt_a}'"
+                );
 
                 // A -> B. B's version predates this, so B arrives with none of it.
                 let out = apply_switch_alt(&mut c, &switch(uid, alt_b, None))
@@ -8660,6 +8673,11 @@ mod tests {
                     n(&mut c, &a_rows).await,
                     0,
                     "nothing of A's may stay live on B"
+                );
+                assert_eq!(
+                    n(&mut c, &a_request).await,
+                    1,
+                    "A's open request stays on the board, as A's"
                 );
                 assert_eq!(
                     n(
@@ -8701,19 +8719,11 @@ mod tests {
                     guild_of(&mut c, uid).await,
                     Some(("ga".into(), "GRANDMASTER".into()))
                 );
-                assert_eq!(n(&mut c, &a_rows).await, 5);
+                assert_eq!(n(&mut c, &a_rows).await, 4);
                 assert_eq!(
-                    n(
-                        &mut c,
-                        &format!(
-                            "SELECT count(*) AS n FROM guild_exchanges WHERE id = 'open' \
-                           AND donation_sum = 3 AND requester_character_id = '{cid}' \
-                           AND requester_user_id = '{uid}' AND NOT redeemed"
-                        )
-                    )
-                    .await,
+                    n(&mut c, &a_request).await,
                     1,
-                    "the open request comes back with the donations it had"
+                    "the open request is still A's, with the donations it had"
                 );
                 assert_eq!(
                     n(
@@ -8757,6 +8767,172 @@ mod tests {
                     .await,
                     1
                 );
+            }
+
+            /// Tracker #667 / d125: an alt's guild requests are its own. Alt A's
+            /// request stays on the board while B is played, under A's member
+            /// id (B's client must not take it for B's); B posting does not
+            /// close it; what guildmates give A is collected only by A; and a
+            /// request from before alt keys belongs to the alt that was played.
+            /// A donation within the account stays refused (d167 pending).
+            #[tokio::test]
+            async fn exchange_requests_belong_to_their_alt() {
+                use crate::guild::{
+                    collect_for_tests as collect, donate_for_tests as donate,
+                    exchange_board_for_tests as board, member_id_for_tests,
+                    post_exchange_for_tests as post,
+                };
+                let mut c = db!();
+                let (alt_a, alt_b) = (Uuid::new_v4(), Uuid::new_v4());
+                let (cid, uid) = seed_character_on_alt(&mut c, "Aran", 40, 0, Some(alt_a)).await;
+                legacy_version(&mut c, cid, uid, alt_b, alt_a).await;
+                guilds(&mut c).await;
+                let (mate_u, mate_c) = (Uuid::new_v4(), Uuid::new_v4());
+                let (salts, gems) = (Uuid::new_v4(), Uuid::new_v4());
+                sql(&mut c, &format!(
+                    "INSERT INTO guild_members (guild_id, user_id, character_id, rank, join_date) VALUES \
+                         ('ga', '{uid}', '{cid}', 'MEMBER', 100), \
+                         ('ga', '{mate_u}', '{mate_c}', 'MEMBER', 200)"
+                ))
+                .await;
+
+                // A plays: one request of its own, and one from before alt keys.
+                let a_req = post(&mut c, "ga", uid, cid, salts).await;
+                sql(
+                    &mut c,
+                    &format!(
+                        "INSERT INTO guild_exchanges (id, guild_id, requester_user_id, \
+                         requester_character_id, item_template_id, requested_amount, \
+                         max_donation_amount, creation_time) \
+                         VALUES ('legacy', 'ga', '{uid}', '{cid}', '{gems}', 10, 5, 1)"
+                    ),
+                )
+                .await;
+                let mut seen = board(&mut c, "ga", mate_u).await;
+                seen.sort();
+                assert_eq!(seen, vec![(uid, 0), (uid, 0)], "both are the played alt's");
+                // A no-alt-key request answers to the played alt, as before.
+                assert_eq!(
+                    donate(&mut c, "ga", uid, cid, gems, mate_u, mate_c).await,
+                    Ok("legacy".to_string())
+                );
+                assert_eq!(
+                    donate(&mut c, "ga", uid, cid, salts, mate_u, mate_c).await,
+                    Ok(a_req.clone())
+                );
+
+                // A -> B. A's requests stay up, under A's member id.
+                apply_switch_alt(&mut c, &switch(uid, alt_b, None))
+                    .await
+                    .unwrap();
+                let member_a = member_id_for_tests(&mut c, uid, alt_a).await;
+                assert_ne!(member_a, uid);
+                assert_eq!(
+                    board(&mut c, "ga", uid).await,
+                    vec![(member_a, 5), (member_a, 5)],
+                    "B's client must not see A's requests as its own"
+                );
+                assert_eq!(
+                    collect(&mut c, cid).await,
+                    vec![],
+                    "B collects nothing of A's"
+                );
+
+                // B posts its own: A's stays open.
+                let b_req = post(&mut c, "ga", uid, cid, salts).await;
+                let mut seen = board(&mut c, "ga", mate_u).await;
+                seen.sort();
+                let mut want = vec![(member_a, 5), (member_a, 5), (uid, 0)];
+                want.sort();
+                assert_eq!(seen, want, "B's request does not close A's");
+
+                // A guildmate gives to each by the id the board lists.
+                assert_eq!(
+                    donate(&mut c, "ga", uid, cid, salts, mate_u, mate_c).await,
+                    Ok(b_req.clone()),
+                    "the account id is the played alt's request, not A's older one"
+                );
+                assert_eq!(
+                    donate(&mut c, "ga", member_a, cid, salts, mate_u, mate_c).await,
+                    Ok(a_req.clone())
+                );
+                // Within the account: still refused, by either id.
+                for requester in [uid, member_a] {
+                    let refused = donate(&mut c, "ga", requester, cid, salts, uid, cid).await;
+                    assert_eq!(
+                        refused.map_err(|e| e.1),
+                        Err(14),
+                        "self donation via {requester}"
+                    );
+                }
+                assert_eq!(
+                    collect(&mut c, cid).await,
+                    vec![(salts, 5)],
+                    "B's own 5 only"
+                );
+
+                // B -> A: A collects what was given to it, and B's request is B's.
+                apply_switch_alt(&mut c, &switch(uid, alt_a, None))
+                    .await
+                    .unwrap();
+                let member_b = member_id_for_tests(&mut c, uid, alt_b).await;
+                let mut seen = board(&mut c, "ga", uid).await;
+                seen.sort();
+                let mut want = vec![(uid, 10), (uid, 5), (member_b, 5)];
+                want.sort();
+                assert_eq!(seen, want);
+                let mut paid = collect(&mut c, cid).await;
+                paid.sort();
+                let mut want = vec![(salts, 10), (gems, 5)];
+                want.sort();
+                assert_eq!(paid, want);
+                assert_eq!(collect(&mut c, cid).await, vec![], "paid once");
+            }
+
+            /// A version that parked its requests before #667 still brings them
+            /// back, and they are filed under that alt when it is next left.
+            #[tokio::test]
+            async fn requests_parked_before_667_come_back_with_their_alt() {
+                use crate::guild::member_id_for_tests;
+                let mut c = db!();
+                let (alt_a, alt_b) = (Uuid::new_v4(), Uuid::new_v4());
+                let (cid, uid) = seed_character_on_alt(&mut c, "Aran", 40, 0, Some(alt_b)).await;
+                guilds(&mut c).await;
+                let item = Uuid::new_v4();
+                // A's version, taken the old way: the request rode in server_state.
+                legacy_version(&mut c, cid, uid, alt_a, alt_b).await;
+                sql(
+                    &mut c,
+                    &format!(
+                        "UPDATE character_versions SET server_state = server_state || \
+                         jsonb_build_object('parkedGuildExchanges', jsonb_build_array( \
+                           jsonb_build_object('id', 'old', 'guild_id', 'ga', \
+                             'item_template_id', '{item}', 'requested_amount', 10, \
+                             'max_donation_amount', 5, 'donation_sum', 5, 'redeemed', false, \
+                             'redeemed_amount', 0, 'creation_time', 1))) \
+                      WHERE source_alt_uuid = '{alt_a}'"
+                    ),
+                )
+                .await;
+                apply_switch_alt(&mut c, &switch(uid, alt_a, None))
+                    .await
+                    .unwrap();
+                let open_as = |key: &str| {
+                    format!(
+                        "SELECT count(*) AS n FROM guild_exchanges WHERE id = 'old' \
+                           AND requester_character_id = '{cid}' AND NOT redeemed AND {key}"
+                    )
+                };
+                assert_eq!(n(&mut c, &open_as("requester_alt_key IS NULL")).await, 1);
+                apply_switch_alt(&mut c, &switch(uid, alt_b, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(&mut c, &open_as(&format!("requester_alt_key = '{alt_a}'"))).await,
+                    1,
+                    "left on the board as A's"
+                );
+                assert_ne!(member_id_for_tests(&mut c, uid, alt_a).await, uid);
             }
 
             /// Owner decision 2026-11-23: "There should be no such things as being

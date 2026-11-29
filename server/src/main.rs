@@ -316,6 +316,8 @@ async fn main() -> Result<()> {
             // The developer lock table, in case the binary lands before the
             // hand-applied migration: every ranking query names it.
             dev_alt_lock::ensure_table(&db_pool).await;
+            // Guild exchange requests are keyed by alt (#667); same reason.
+            guild::ensure_exchange_alt_column(&db_pool).await;
 
             // Refuse to serve guilds against a schema without their tables: a
             // hand restart or an `arena.sh sync` must never run this binary
