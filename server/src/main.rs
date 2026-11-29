@@ -30,6 +30,7 @@ const DB_POOL_MAX: u32 = 10;
 
 mod abyss;
 mod admin;
+mod ai_mimic_alt;
 mod alt_roll;
 mod analytics;
 mod analytics_events;
@@ -840,6 +841,7 @@ async fn main() -> Result<()> {
                     .service(testchar::list_test_characters)
                     .service(admin::set_ai_mimic)
                     .service(admin::list_ai_mimics)
+                    .service(ai_mimic_alt::set_arena_alt_ai_mimic)
                     .service(admin::get_arena_ranking_config)
                     .service(community_hunt::get_community_hunt_progress)
                     .service(admin::put_arena_ranking_config)
