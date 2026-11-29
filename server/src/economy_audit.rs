@@ -1035,8 +1035,16 @@ fn sample_treasury(ctx: &Ctx, tier: i64, level: u64, daily: bool) -> Sample {
         } else {
             chest_key(i, tier, level)
         };
-        if let Some(r) = chests::roll_loot(&ctx.sd.chest_loots, tier, level, &key, &HashSet::new())
-        {
+        // Opened by a character of the chest's level, as the handler opens it
+        // (its gear capped at the opener's level, #675).
+        if let Some(r) = chests::roll_loot_for_opener(
+            &ctx.sd.chest_loots,
+            tier,
+            level,
+            &key,
+            &HashSet::new(),
+            i64::try_from(level).unwrap_or(i64::MAX),
+        ) {
             out.rewards.push(r);
         }
     }
@@ -1082,7 +1090,7 @@ fn audit_chests(ctx: &Ctx) -> Vec<Subject> {
         samples.push((
             format!("chest:treasury:{key}"),
             name.to_string(),
-            "chests::roll_loot (POST /chests/{id}/collect)".into(),
+            "chests::roll_loot_for_opener (POST /chests/{id}/collect)".into(),
             tier >= 1,
             per,
         ));
@@ -1099,7 +1107,7 @@ fn audit_chests(ctx: &Ctx) -> Vec<Subject> {
         samples.push((
             format!("chest:daily:{key}"),
             name.to_string(),
-            "daily_reward::collect_reward_for -> chests::roll_loot".into(),
+            "daily_reward::collect_reward_for -> chests::roll_loot_for_opener".into(),
             true,
             per,
         ));
@@ -2322,3 +2330,7 @@ fn economy_audit_flags_unreachable_merchant_potions() {
 
 #[cfg(test)]
 mod report_398;
+
+/// No source pays a character below 45 gear above its level (#675).
+#[cfg(test)]
+mod report_675;

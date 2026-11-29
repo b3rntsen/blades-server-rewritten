@@ -196,6 +196,27 @@ fn draw<'a>(samples: &[&'a ChestLootSample], seed: u64) -> &'a ChestLootSample {
 /// opening. Every part is something retail paid for this tier at this level;
 /// nothing is invented, and the payout stays in the neighbourhood's range.
 pub fn compose_loot(pool: &[ChestLootSample], level: u64, nonce: u64) -> Option<RewardGrant> {
+    compose_loot_capped(pool, level, nonce, None)
+}
+
+/// [`compose_loot`], with no item slot paying gear whose `requiredLevel` is above
+/// `gear_cap` ([`crate::features::loot_level::gear_cap`] of the OPENER, #675).
+///
+/// Retail fix (#675). The neighbourhood is the chest's level's, and a chest can be
+/// opened by a character below it (a chest minted for a higher level, an imported
+/// treasury, a Wooden chest's 12 nearest openings spanning 30 levels): retail's 792
+/// treasury chest gear items were none more than two levels above the opener. A
+/// slot whose drawn piece is over the cap draws again among the neighbourhood's
+/// pieces for that slot that fit, then among the whole tier's nearest that fit;
+/// with none (no tier pays a level-1 piece in every slot), the slot is left
+/// empty. A slot whose piece fits is exactly the uncapped draw.
+pub fn compose_loot_capped(
+    pool: &[ChestLootSample],
+    level: u64,
+    nonce: u64,
+    gear_cap: Option<u64>,
+) -> Option<RewardGrant> {
+    use crate::features::loot_level::gear_fits;
     use crate::features::store_bundles::mix;
 
     let near = neighbourhood(pool, level);
@@ -232,9 +253,29 @@ pub fn compose_loot(pool: &[ChestLootSample], level: u64, nonce: u64) -> Option<
             .filter(|s| s.reward.items.len() > slot)
             .collect();
         let slot_seed = mix(seed ^ 0xA076_1D64_78BD_642F_u64.wrapping_mul(slot as u64 + 1));
-        grant
-            .items
-            .push(draw(&filled, slot_seed).reward.items[slot].clone());
+        let fits =
+            |s: &&ChestLootSample| gear_fits(&s.reward.items[slot].item.item_template_id, gear_cap);
+        let drawn = draw(&filled, slot_seed);
+        let piece = if fits(&drawn) {
+            Some(drawn)
+        } else {
+            let refit = mix(slot_seed ^ 0x0675_C4E5_7CA9_0675);
+            let near_fit: Vec<&ChestLootSample> = filled.iter().copied().filter(fits).collect();
+            if near_fit.is_empty() {
+                let tier_fit: Vec<&ChestLootSample> = pool
+                    .iter()
+                    .filter(|s| s.reward.items.len() > slot)
+                    .filter(fits)
+                    .collect();
+                let tier_fit = nearest(tier_fit, level);
+                (!tier_fit.is_empty()).then(|| draw(&tier_fit, refit))
+            } else {
+                Some(draw(&near_fit, refit))
+            }
+        };
+        if let Some(piece) = piece {
+            grant.items.push(piece.reward.items[slot].clone());
+        }
     }
     Some(grant)
 }
@@ -430,6 +471,39 @@ pub fn roll_loot(
     chest_key: &str,
     owned: &HashSet<Uuid>,
 ) -> Option<RewardGrant> {
+    roll_loot_with_cap(tables, tier, level, chest_key, owned, None)
+}
+
+/// [`roll_loot`] for a chest opened by a character of `opener_level`: a tier 1-3
+/// chest pays no gear above that character's level ([`compose_loot_capped`] at
+/// [`crate::features::loot_level::gear_cap`], #675), as the Elder and Legendary
+/// chests already pick their gear tier at the level they are rolled for.
+pub fn roll_loot_for_opener(
+    tables: &ChestLootTables,
+    tier: i64,
+    level: u64,
+    chest_key: &str,
+    owned: &HashSet<Uuid>,
+    opener_level: i64,
+) -> Option<RewardGrant> {
+    roll_loot_with_cap(
+        tables,
+        tier,
+        level,
+        chest_key,
+        owned,
+        crate::features::loot_level::gear_cap(opener_level),
+    )
+}
+
+fn roll_loot_with_cap(
+    tables: &ChestLootTables,
+    tier: i64,
+    level: u64,
+    chest_key: &str,
+    owned: &HashSet<Uuid>,
+    gear_cap: Option<u64>,
+) -> Option<RewardGrant> {
     if tier == TUTORIAL_FIRST_CHEST {
         let pool = tutorial_chest_loot();
         if !pool.is_empty() {
@@ -451,7 +525,7 @@ pub fn roll_loot(
     )
     .or_else(|| {
         let (pool, _) = tables.pool_for(tier)?;
-        let mut grant = compose_loot(pool, level, nonce)?;
+        let mut grant = compose_loot_capped(pool, level, nonce, gear_cap)?;
         if tier == 1 {
             widen_wooden_metals(tables, &mut grant, level, nonce);
         }
@@ -2105,5 +2179,95 @@ mod tests {
         let before = kept.clone();
         restock_stackables(&[&a], &mut kept, 7);
         assert_eq!(kept, before);
+    }
+}
+
+/// Report #675: a tier 1-3 treasury chest pays no gear above its OPENER's level.
+#[cfg(test)]
+mod report_675_opener_cap_tests {
+    use super::*;
+    use crate::features::loot_level::{gear_cap, required_level};
+
+    fn committed() -> ChestLootTables {
+        serde_json::from_str(include_str!("../../../deploy/static/chest_loots.json"))
+            .expect("deploy/static/chest_loots.json parses")
+    }
+
+    /// Over-level gear, artifacts aside: a Gold chest's artifact slot follows the
+    /// artifacts' own level windows (owner-approved, #378), not the gear cap.
+    fn over(grant: &RewardGrant, level: i64) -> Vec<(Uuid, u64)> {
+        grant
+            .items
+            .iter()
+            .filter(|i| !crate::features::store_bundles::is_artifact(&i.item.item_template_id))
+            .filter_map(|i| {
+                let t = i.item.item_template_id;
+                Some((t, required_level(&t)?))
+            })
+            .filter(|(_, r)| *r as i64 > level)
+            .collect()
+    }
+
+    /// THE PROPERTY, with its control: a chest minted ten levels above its opener
+    /// (and one at the opener's own level) pays nothing above the opener's level at
+    /// any level 1-44, over 2,000 keys per tier; the same chests rolled uncapped do.
+    #[test]
+    fn tier_1_to_3_chests_pay_no_gear_above_the_opener() {
+        let t = committed();
+        let empty = HashSet::new();
+        for tier in 1..=3i64 {
+            let (mut items, mut uncapped_over) = (0usize, 0usize);
+            for key in 0..2000u64 {
+                let opener = 1 + (key % 44) as i64;
+                let chest_key = format!("675:{tier}:{key}");
+                for chest_level in [opener as u64, opener as u64 + 10] {
+                    let capped =
+                        roll_loot_for_opener(&t, tier, chest_level, &chest_key, &empty, opener)
+                            .expect("rolls");
+                    items += capped.items.len();
+                    let bad = over(&capped, opener);
+                    assert!(
+                        bad.is_empty(),
+                        "tier {tier} opener {opener} chest {chest_level}: {bad:?}"
+                    );
+                    let uncapped = roll_loot(&t, tier, chest_level, &chest_key, &empty).unwrap();
+                    uncapped_over += over(&uncapped, opener).len();
+                }
+            }
+            assert!(items > 1000, "tier {tier}: vacuous, {items} items");
+            assert!(
+                uncapped_over > 0,
+                "tier {tier}: the control never paid over-level gear"
+            );
+        }
+    }
+
+    /// A chest whose drawn pieces already fit is exactly the uncapped chest, and
+    /// from 45 nothing is capped.
+    #[test]
+    fn a_fitting_chest_is_the_uncapped_chest() {
+        let t = committed();
+        let empty = HashSet::new();
+        assert_eq!(gear_cap(45), None);
+        for tier in 1..=3i64 {
+            for key in 0..300u64 {
+                let chest_key = format!("675-same:{tier}:{key}");
+                let uncapped = roll_loot(&t, tier, 20, &chest_key, &empty).unwrap();
+                let at_100 = roll_loot_for_opener(&t, tier, 20, &chest_key, &empty, 100).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&uncapped).unwrap(),
+                    serde_json::to_value(&at_100).unwrap()
+                );
+                if over(&uncapped, 30).is_empty() {
+                    let capped =
+                        roll_loot_for_opener(&t, tier, 20, &chest_key, &empty, 30).unwrap();
+                    assert_eq!(
+                        serde_json::to_value(&uncapped).unwrap(),
+                        serde_json::to_value(&capped).unwrap(),
+                        "tier {tier} key {key}"
+                    );
+                }
+            }
+        }
     }
 }

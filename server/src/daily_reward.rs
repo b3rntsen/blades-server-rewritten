@@ -174,9 +174,15 @@ pub(crate) fn collect_reward_for(
             "daily:{reward_uid}:{roll_key}:{idx}:{}:{}",
             chest.tier, chest.level
         );
-        if let Some(mut loot) =
-            chests::roll_loot(chest_loots, chest.tier as i64, chest.level, &key, owned)
-        {
+        // No tier 1-3 gear above the collector's level (#675).
+        if let Some(mut loot) = chests::roll_loot_for_opener(
+            chest_loots,
+            chest.tier as i64,
+            chest.level,
+            &key,
+            owned,
+            character_level,
+        ) {
             // A Silver, Gold, Elder or Legendary chest's soul gems at 45-100
             // (owner-approved deviation from retail, #421, #429).
             blades_lib::features::chest_soul_gems::pay_chest_soul_gems(

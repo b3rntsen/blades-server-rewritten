@@ -92,11 +92,12 @@ fn job_dungeon(
     job: &Value,
     level: u16,
 ) -> Option<DungeonGeneratedData> {
-    jobs_gen::generated_data_for_job(
+    jobs_gen::generated_data_for_job_capped(
         gd,
         job,
         &crate::quest::shipped_scaling(),
         jobs_gen::loot_shift_for(pools, job, level),
+        blades_lib::features::loot_level::gear_cap(i64::from(level)),
     )
 }
 
@@ -306,7 +307,14 @@ fn digests(levels: std::ops::RangeInclusive<i64>) -> Vec<(&'static str, u64)> {
                 let key = format!("k:{tier}:{l}:{n}");
                 digest_of(
                     &mut h,
-                    &chests::roll_loot(&ctx.sd.chest_loots, tier, l as u64, &key, &HashSet::new()),
+                    &chests::roll_loot_for_opener(
+                        &ctx.sd.chest_loots,
+                        tier,
+                        l as u64,
+                        &key,
+                        &HashSet::new(),
+                        l,
+                    ),
                 );
             }
         }
@@ -368,17 +376,27 @@ const PINNED_BELOW_45: [(&str, u64); 9] = [
     // 0x38d2_54b3_fb43_9c3e). Rewards and dungeon data are untouched.
     // #564 re-pins quests (2026-11-19): the DS02 "Scorched Earth", BQ203 and BQ204
     // key-holders now carry the DoorKey retail gave them (was 0xdec4_7c84_7bae_6360).
-    ("quests", 0xb4cf_a26d_1bfa_389a),
-    ("event_dungeons", 0xa38a_4214_0438_3fdf),
+    // #675 re-pins quests, event_dungeons, jobs, store and treasury (2026-11-29): no
+    // source pays a character below 45 gear above its level. Only a draw that paid
+    // over-level gear moved: an enemy result is swapped for a fitting gear result
+    // of its table, a chest or store slot for a fitting piece; everything else is
+    // the same draw (the cap is not part of any seed). This file's job and
+    // treasury digests now go through the capped production paths
+    // (`generated_data_for_job_capped`, `roll_loot_for_opener`). Were quests
+    // 0xb4cf_a26d_1bfa_389a, event_dungeons 0xa38a_4214_0438_3fdf, jobs
+    // 0xc175_8e7b_a846_24ee, store 0x46d6_4f30_3642_1ea7, treasury
+    // 0xa1c5_590f_12ec_5edf.
+    ("quests", 0x1f91_ed35_899a_90d0),
+    ("event_dungeons", 0x1943_4ca0_aae4_9fed),
     // #431 re-pins jobs in the 2026-11-10 batch: a Duel's champion is +8 over the
     // job and capped at 70 (was 0x1455_a9aa_6819_838d with a 4-8 delta).
     // #641 re-pins jobs (2026-11-27): a Duel's title and description now name the
     // champion in `duelBossId`. Diffed pre/post over levels 1-44: only those two
     // `dynamicElements[0]` names moved, in all 132 Duels; no other field of any job
     // or job dungeon changed (was 0xeba3_7100_b29b_cbc6).
-    ("jobs", 0xc175_8e7b_a846_24ee),
-    ("store", 0x46d6_4f30_3642_1ea7),
-    ("treasury", 0xa1c5_590f_12ec_5edf),
+    ("jobs", 0xa4f4_fc83_ac72_98db),
+    ("store", 0xb538_1df3_c4e2_a821),
+    ("treasury", 0xf60a_ff91_f27a_019f),
 ];
 
 /// HauDrauf #432: "... except in events with fixed rewards". An event's milestones

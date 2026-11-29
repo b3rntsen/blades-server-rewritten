@@ -531,6 +531,11 @@ struct LootSeedContext {
     /// paid as level 100 (#398), zero otherwise. Never part of the seed, so a shift
     /// changes which band a draw reads and nothing else.
     loot_shift: i64,
+    /// The highest gear `requiredLevel` an enemy may drop: the character's level
+    /// below 45, `None` (no cap) from 45 and for an unknown character
+    /// ([`crate::features::loot_level::gear_cap`], #675). Like `loot_shift`, never
+    /// part of the seed: it only replaces an over-level gear draw.
+    gear_cap: Option<u64>,
 }
 
 fn default_seed_context(dungeon_uuid: &Uuid) -> LootSeedContext {
@@ -540,6 +545,7 @@ fn default_seed_context(dungeon_uuid: &Uuid) -> LootSeedContext {
         abyss: false,
         bonus_level: None,
         loot_shift: 0,
+        gear_cap: None,
     }
 }
 
@@ -550,6 +556,7 @@ fn seeded_context(dungeon_uuid: &Uuid, run_seed: u64) -> LootSeedContext {
         abyss: false,
         bonus_level: None,
         loot_shift: 0,
+        gear_cap: None,
     }
 }
 
@@ -984,6 +991,104 @@ fn enemy_table_results<'a>(
     nearest.and_then(|(_, b)| b["results"].as_array())
 }
 
+/// Whether every gear piece a corpus result pays fits under `cap`
+/// ([`crate::features::loot_level::gear_fits`]).
+fn result_gear_fits(result: &serde_json::Value, cap: Option<u64>) -> bool {
+    result["loot"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .all(|raw| {
+            raw["itemTemplateId"]
+                .as_str()
+                .and_then(|t| Uuid::parse_str(t).ok())
+                .is_none_or(|t| crate::features::loot_level::gear_fits(&t, cap))
+        })
+}
+
+fn result_pays_gear(result: &serde_json::Value) -> bool {
+    result["loot"]["items"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+}
+
+/// `drawn`, unless it pays gear above the character's level (`cap`,
+/// [`crate::features::loot_level::gear_cap`]): then another result of the table
+/// that pays gear and all of it at or below the cap, by retail's weights -- from
+/// the same band first, else from the band nearest the enemy's level that has
+/// one. With none anywhere, `drawn` with its gear stripped (the `bool`), so its
+/// gold and stackables still drop.
+///
+/// Retail fix (#675). Retail never dropped gear above the character's level (1,135
+/// enemy-drop gear items, none over), but our tables band by ENEMY level and
+/// the bands are wide: the job boss's `c97b64de` spans 12-87, so a level-10
+/// character's boss could drop a Daedric or Dragonplate Shield. Replacing only the
+/// over-level draw with another gear draw keeps the share of corpses that drop
+/// gear exactly retail's; a draw without gear is never touched.
+fn within_gear_cap<'a>(
+    seed: u64,
+    entry: Option<&'a serde_json::Value>,
+    results: &[&'a serde_json::Value],
+    drawn: &'a serde_json::Value,
+    enemy_level: i64,
+    cap: Option<u64>,
+) -> (&'a serde_json::Value, bool) {
+    if cap.is_none() || result_gear_fits(drawn, cap) {
+        return (drawn, false);
+    }
+    let fitting =
+        |rs: &mut dyn Iterator<Item = &'a serde_json::Value>| -> Vec<&'a serde_json::Value> {
+            rs.filter(|r| result_pays_gear(r) && result_gear_fits(r, cap))
+                .collect()
+        };
+    let mut rng = LootRng(seed);
+    // `draw_weighted` borrows its slice; these hold the table's own references.
+    let mut pick = |options: &[&'a serde_json::Value]| -> Option<&'a serde_json::Value> {
+        let total: u64 = options.iter().filter_map(|o| o["n"].as_u64()).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut roll = rng.next() % total;
+        for o in options {
+            let n = o["n"].as_u64().unwrap_or(0);
+            if roll < n {
+                return Some(*o);
+            }
+            roll -= n;
+        }
+        None
+    };
+    if let Some(r) = pick(&fitting(&mut results.iter().copied())) {
+        return (r, false);
+    }
+    // The other bands, nearest the enemy's level first (on a tie, the lower one).
+    let mut bands: Vec<(i64, i64, &'a serde_json::Value)> = entry
+        .filter(|e| e["levelKeyed"].as_bool() == Some(true))
+        .and_then(|e| e["byLevel"].as_array())
+        .into_iter()
+        .flatten()
+        .map(|band| {
+            let lo = band["minEnemyLevel"].as_i64().unwrap_or(i64::MIN);
+            let hi = band["maxEnemyLevel"].as_i64().unwrap_or(i64::MAX);
+            let distance = if enemy_level < lo {
+                lo.saturating_sub(enemy_level)
+            } else {
+                enemy_level.saturating_sub(hi).max(0)
+            };
+            (distance, lo, band)
+        })
+        .collect();
+    bands.sort_by_key(|(distance, lo, _)| (*distance, *lo));
+    for (_, _, band) in bands {
+        if let Some(r) = pick(&fitting(
+            &mut band["results"].as_array().into_iter().flatten(),
+        )) {
+            return (r, false);
+        }
+    }
+    (drawn, true)
+}
+
 /// One enemy's `lootTableLoot`, rolled the way retail rolled it.
 ///
 /// Two draws, because the two corpora answer two different questions. First
@@ -1060,17 +1165,17 @@ fn roll_enemy_loot_with_context(
             .abyss
             .then(|| abyss_enemy_loot()["tables"].get(table_id.to_string()))
             .flatten();
-        let results: Option<Vec<&serde_json::Value>> =
-            match abyss_table.or_else(|| enemy_loot()["tables"].get(table_id.to_string())) {
-                Some(entry) => enemy_table_results(entry, enemy_level).map(|r| r.iter().collect()),
-                // A table left out of the ENEMY corpus as too thin to model. The
-                // floor-loot corpus may still know it: 8858f284 is the DoorKey table,
-                // 25 enemy observations (too few to keep) but 269 of 269 DoorKeys on
-                // the pots it also hangs on. Sending it empty meant the key-holder
-                // in EQ13 (101b2285) and the three in SQ205_B never dropped their key,
-                // and the door behind them never opened (report #236).
-                None => interactable_table_results(&table_id, enemy_level),
-            };
+        let entry = abyss_table.or_else(|| enemy_loot()["tables"].get(table_id.to_string()));
+        let results: Option<Vec<&serde_json::Value>> = match entry {
+            Some(entry) => enemy_table_results(entry, enemy_level).map(|r| r.iter().collect()),
+            // A table left out of the ENEMY corpus as too thin to model. The
+            // floor-loot corpus may still know it: 8858f284 is the DoorKey table,
+            // 25 enemy observations (too few to keep) but 269 of 269 DoorKeys on
+            // the pots it also hangs on. Sending it empty meant the key-holder
+            // in EQ13 (101b2285) and the three in SQ205_B never dropped their key,
+            // and the door behind them never opened (report #236).
+            None => interactable_table_results(&table_id, enemy_level),
+        };
         let mut result = LootTableResult::default();
         // Known to neither corpus: retail keyed it on this enemy, so the key is
         // still sent, empty -- dropping the key would be a shape retail never sent.
@@ -1078,6 +1183,11 @@ fn roll_enemy_loot_with_context(
             if let Some(drawn) = draw_weighted(&mut rng, &results)
                 .map(|d| without_low_tier_potion(&mut rng, &results, d, enemy_level))
             {
+                // Its own stream, read off the corpse's without advancing it, so
+                // a draw the cap leaves alone is exactly what it was (#675).
+                let cap_seed = mix64(rng.0 ^ (table_id.as_u128() as u64) ^ 0x0675_6EA2_CA95_0675);
+                let (drawn, strip_gear) =
+                    within_gear_cap(cap_seed, entry, &results, drawn, enemy_level, ctx.gear_cap);
                 let loot = &drawn["loot"];
                 if let Some(stacks) = loot["stackableItems"].as_object() {
                     for (id, qty) in stacks {
@@ -1093,7 +1203,12 @@ fn roll_enemy_loot_with_context(
                         }
                     }
                 }
-                for raw in loot["items"].as_array().into_iter().flatten() {
+                for raw in loot["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|_| !strip_gear)
+                {
                     // The corpus stores a gear instance in retail's own wire
                     // shape, so `Item` deserializes it directly. A malformed
                     // one is skipped, never fatal: a partial corpus must not
@@ -1786,6 +1901,21 @@ pub fn generate_for_dungeon_with_loot_shift(
     levels: EnemyLevels,
     loot_shift: i64,
 ) -> Option<DungeonGeneratedData> {
+    generate_for_dungeon_with_gear_cap(game_data, dungeon_uuid, run_seed, levels, loot_shift, None)
+}
+
+/// [`generate_for_dungeon_with_loot_shift`], with no enemy dropping gear whose
+/// `requiredLevel` is above `gear_cap` ([`crate::features::loot_level::gear_cap`]
+/// of the character the dungeon is for, #675). `None`: uncapped. The cap is not
+/// part of the seed, so every draw it does not replace is exactly the uncapped one.
+pub fn generate_for_dungeon_with_gear_cap(
+    game_data: &GameData,
+    dungeon_uuid: &Uuid,
+    run_seed: Option<u64>,
+    levels: EnemyLevels,
+    loot_shift: i64,
+    gear_cap: Option<u64>,
+) -> Option<DungeonGeneratedData> {
     let ctx = match run_seed {
         Some(seed) => seeded_context(dungeon_uuid, seed),
         None => default_seed_context(dungeon_uuid),
@@ -1793,7 +1923,11 @@ pub fn generate_for_dungeon_with_loot_shift(
     generate_for_dungeon_inner(
         game_data,
         dungeon_uuid,
-        LootSeedContext { loot_shift, ..ctx },
+        LootSeedContext {
+            loot_shift,
+            gear_cap,
+            ..ctx
+        },
         levels,
     )
 }
@@ -4511,6 +4645,274 @@ mod spawner_count_tests {
             for enemies in spawners {
                 assert!(enemies[1..].iter().all(|e| e.spawn_group_loot.is_empty()));
             }
+        }
+    }
+}
+
+/// Report #675 (HauDrauf): a level-20 character looted a level-39 Daedric Shield.
+/// Retail never dropped gear above the CHARACTER's level; ours read wide enemy-level
+/// bands with no cap. These pin the cap ([`crate::features::loot_level::gear_cap`]).
+#[cfg(test)]
+mod report_675_gear_cap_tests {
+    use super::*;
+    use crate::features::loot_level::{gear_cap, required_level};
+
+    /// `JobSpawnGroupsReference`, the dungeon every town job is generated from.
+    const JOB_REFERENCE: Uuid = Uuid::from_u128(0x93202b6a_f74e_49d4_ab70_bd46cc2f9892);
+    /// The job boss's spawn group.
+    const JOB_BOSS: Uuid = Uuid::from_u128(0x690d51c4_46c3_4546_bf82_e267289aca02);
+    /// Daedric Shield, Daedric Light Shield (39) and Dragonplate Shield (45).
+    const DAEDRIC_SHIELDS: [Uuid; 2] = [
+        Uuid::from_u128(0xfc5ef036_e045_4920_b95f_b32067b00163),
+        Uuid::from_u128(0xfd3bd675_feb7_4656_a66c_a27fe15232c2),
+    ];
+    const DRAGONPLATE_SHIELD: Uuid = Uuid::from_u128(0xded7cfb8_5e4c_419a_8acb_792fb5b6c646);
+
+    fn game_data() -> GameData {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static/parsed.json");
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read parsed.json"))
+            .expect("parse game data")
+    }
+
+    fn seed(i: u64) -> u64 {
+        mix64(i.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x675)
+    }
+
+    /// Every gear template an enemy or container in `data` drops.
+    fn dropped_gear(data: &DungeonGeneratedData) -> Vec<Uuid> {
+        let mut out = Vec::new();
+        let mut take = |loot: &LootTableResult| {
+            out.extend(loot.item.0.values().map(|i| i.item_template_id));
+        };
+        for enemy in data.enemy_generated_data.values().flatten().flatten() {
+            take(&enemy.spawn_group_loot);
+            enemy.loot_table_loot.values().for_each(&mut take);
+        }
+        for item in data.item_generated_data.values().flatten() {
+            item.loot_table_loot.values().for_each(&mut take);
+        }
+        out
+    }
+
+    fn over_level(data: &DungeonGeneratedData, level: i64) -> Vec<(Uuid, u64)> {
+        dropped_gear(data)
+            .into_iter()
+            .filter_map(|t| Some((t, required_level(&t)?)))
+            .filter(|(_, r)| *r as i64 > level)
+            .collect()
+    }
+
+    fn job_dungeon(
+        gd: &GameData,
+        run: u64,
+        enemy_level: i64,
+        cap: Option<u64>,
+    ) -> DungeonGeneratedData {
+        generate_for_dungeon_with_gear_cap(
+            gd,
+            &JOB_REFERENCE,
+            Some(seed(run)),
+            EnemyLevels::Flat {
+                level: enemy_level.max(1),
+                given_xp: 100,
+            },
+            0,
+            cap,
+        )
+        .expect("job reference dungeon")
+    }
+
+    /// The boss's corpse loot, as the job generator rolls it.
+    fn boss_loot(run: u64, enemy_level: i64, cap: Option<u64>) -> HashMap<Uuid, LootTableResult> {
+        let ctx = LootSeedContext {
+            gear_cap: cap,
+            ..seeded_context(&JOB_REFERENCE, seed(run))
+        };
+        roll_enemy_loot_with_context(ctx, &JOB_BOSS, 0, 0, enemy_level)
+    }
+
+    fn templates(loot: &HashMap<Uuid, LootTableResult>) -> Vec<Uuid> {
+        loot.values()
+            .flat_map(|l| l.item.0.values().map(|i| i.item_template_id))
+            .collect()
+    }
+
+    /// Every gear template any enemy table pays has a required level, so the cap
+    /// can judge every drop (an unknown template would pass uncapped).
+    #[test]
+    fn every_enemy_gear_template_has_a_required_level() {
+        crate::features::loot_level::assert_required_levels_parse();
+        let raw = enemy_loot().to_string();
+        let mut missing = Vec::new();
+        for (i, _) in raw.match_indices("\"itemTemplateId\":\"") {
+            let t = &raw[i + 18..i + 54];
+            let id = Uuid::parse_str(t).expect("template id");
+            if required_level(&id).is_none() {
+                missing.push(id);
+            }
+        }
+        assert!(missing.is_empty(), "no required level: {missing:?}");
+    }
+
+    /// THE PROPERTY. A job (the reference dungeon, enemies -3..+8 levels around the
+    /// character as the job board rolls them) never drops gear above the
+    /// character's level, at any level 1-44, over 500 runs each.
+    #[test]
+    fn a_job_never_drops_gear_above_the_character_level() {
+        let gd = game_data();
+        let mut gear = 0usize;
+        for level in 1..=44i64 {
+            for run in 0..500u64 {
+                let enemy_level = level - 3 + (run % 12) as i64;
+                let data = job_dungeon(&gd, run, enemy_level, gear_cap(level));
+                gear += dropped_gear(&data).len();
+                let over = over_level(&data, level);
+                assert!(over.is_empty(), "level {level}, run {run}: {over:?}");
+            }
+        }
+        assert!(gear > 10_000, "vacuous: only {gear} gear drops");
+    }
+
+    /// The same for story quest dungeons, at the quest's own scaled enemy level.
+    #[test]
+    fn a_story_quest_never_drops_gear_above_the_character_level() {
+        let gd = game_data();
+        let scaling: crate::static_data::QuestLevelScaling = {
+            let p = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../deploy/static/quests_daily.json"
+            );
+            let json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(p).expect("read")).expect("json");
+            serde_json::from_value(json["levelScaling"].clone()).expect("levelScaling")
+        };
+        let mut quests: Vec<Uuid> = gd
+            .quests
+            .iter()
+            .filter(|(_, q)| {
+                q.dungeon_info
+                    .as_ref()
+                    .is_some_and(|d| !d.dungeon_uuid.is_nil())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        quests.sort_unstable();
+        let step = (quests.len() / 12).max(1);
+        let quests: Vec<Uuid> = quests.into_iter().step_by(step).collect();
+        let mut gear = 0usize;
+        for quest in &quests {
+            for level in 1..=44i64 {
+                for run in 0..12u64 {
+                    let (_, data) = crate::util::quest::generate_quest_data_for_run(
+                        &gd,
+                        *quest,
+                        level,
+                        &scaling,
+                        Some(seed(run)),
+                    )
+                    .expect("quest");
+                    let Some(data) = data else { continue };
+                    gear += dropped_gear(&data).len();
+                    let over = over_level(&data, level);
+                    assert!(
+                        over.is_empty(),
+                        "quest {quest} level {level} run {run}: {over:?}"
+                    );
+                }
+            }
+        }
+        assert!(gear > 500, "vacuous: only {gear} gear drops");
+    }
+
+    /// THE CONTROL. Without the cap the job boss at enemy level 10 does drop the
+    /// Daedric and Dragonplate shields the report is about, so the property above
+    /// is not passing for want of such drops.
+    #[test]
+    fn uncapped_a_level_10_job_boss_drops_daedric_and_dragonplate_shields() {
+        let (mut daedric, mut dragonplate, mut capped_over) = (0, 0, 0);
+        for run in 0..4000u64 {
+            let uncapped = templates(&boss_loot(run, 10, None));
+            daedric += uncapped
+                .iter()
+                .filter(|t| DAEDRIC_SHIELDS.contains(t))
+                .count();
+            dragonplate += uncapped
+                .iter()
+                .filter(|t| **t == DRAGONPLATE_SHIELD)
+                .count();
+            capped_over += templates(&boss_loot(run, 10, gear_cap(10)))
+                .iter()
+                .filter(|t| required_level(t).is_some_and(|r| r > 10))
+                .count();
+        }
+        assert!(
+            daedric > 0 && dragonplate > 0,
+            "daedric {daedric}, dragonplate {dragonplate}"
+        );
+        assert_eq!(capped_over, 0);
+    }
+
+    /// The cap swaps an over-level piece for one that fits; it does not take gear
+    /// away. The share of boss corpses that drop gear stays the uncapped share at
+    /// every level, within two points, and a draw without gear is untouched.
+    #[test]
+    fn the_cap_keeps_the_boss_gear_drop_rate() {
+        for level in [1i64, 5, 10, 15, 20, 25, 30, 35, 40, 44] {
+            let runs = 3000u64;
+            let (mut with, mut without) = (0u64, 0u64);
+            for run in 0..runs {
+                let capped = boss_loot(run, level, gear_cap(level));
+                let uncapped = boss_loot(run, level, None);
+                with += u64::from(!templates(&capped).is_empty());
+                without += u64::from(!templates(&uncapped).is_empty());
+                if templates(&uncapped)
+                    .iter()
+                    .all(|t| required_level(t).is_none_or(|r| r as i64 <= level))
+                {
+                    assert_eq!(
+                        serde_json::to_value(&capped).unwrap(),
+                        serde_json::to_value(&uncapped).unwrap(),
+                        "level {level} run {run}: a fitting draw moved"
+                    );
+                }
+            }
+            let (a, b) = (with as f64 / runs as f64, without as f64 / runs as f64);
+            assert!(b > 0.0, "level {level}: the boss never drops gear");
+            assert!(
+                (a - b).abs() <= 0.02,
+                "level {level}: capped {a:.3} vs uncapped {b:.3}"
+            );
+        }
+    }
+
+    /// The report's fixture: a level-1 character's job boss never drops a
+    /// Dragonplate Shield (nor anything above level 1).
+    #[test]
+    fn a_level_1_job_boss_never_drops_a_dragonplate_shield() {
+        for run in 0..3000u64 {
+            for enemy_level in 1..=4 {
+                let got = templates(&boss_loot(run, enemy_level, gear_cap(1)));
+                assert!(!got.contains(&DRAGONPLATE_SHIELD), "run {run}");
+                assert!(
+                    got.iter().all(|t| required_level(t).is_none_or(|r| r <= 1)),
+                    "run {run}: {got:?}"
+                );
+            }
+        }
+    }
+
+    /// From 45 there is no cap: the roll is exactly the uncapped one.
+    #[test]
+    fn from_45_the_roll_is_uncapped() {
+        assert_eq!(gear_cap(45), None);
+        assert_eq!(gear_cap(100), None);
+        assert_eq!(gear_cap(44), Some(44));
+        let gd = game_data();
+        for run in 0..20 {
+            assert_eq!(
+                serde_json::to_value(job_dungeon(&gd, run, 60, gear_cap(45))).unwrap(),
+                serde_json::to_value(job_dungeon(&gd, run, 60, None)).unwrap()
+            );
         }
     }
 }
