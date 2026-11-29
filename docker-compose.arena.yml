@@ -253,7 +253,7 @@ services:
       # — an RFC1918 address they cannot route to, with no error anywhere.
       ARENA_ADVERTISE_HOST_PUBLIC: ${ARENA_ADVERTISE_HOST_PUBLIC:-}
       ARENA_UDP_PORT: ${ARENA_UDP_PORT:-7777}
-      ARENA_MAX_MATCHES: ${ARENA_MAX_MATCHES:-16}
+      ARENA_MAX_MATCHES: ${ARENA_MAX_MATCHES:-64}
       # Seconds a lone matchmaking ticket waits for a human opponent before falling
       # back to a solo match vs a bot. Tunable without a rebuild (recreate to apply).
       ARENA_SOLO_FALLBACK_SECS: ${ARENA_SOLO_FALLBACK_SECS:-20}
@@ -373,7 +373,11 @@ services:
     # The box has ~1.7 GB available. Applied live to the root-owned
     # /etc/newblades/docker-compose.arena.yml the same day; this keeps the repo
     # copy, which re-installs it, from reverting that.
-    mem_limit: 512m
+    # 768m since 2026-11-29: ARENA_MAX_MATCHES went 16 -> 64 (owner: 4x players).
+    # Baseline ~190 MiB (resident + swapped); worst-case estimate ~5 MiB per live
+    # match puts 64 matches near 512m, so the cap moved with the match cap. It is
+    # a ceiling, not a reservation: memory is only used as matches are.
+    mem_limit: 768m
     # Logs must OUTLIVE THE CONTAINER.
     #
     # The default json-file driver stores logs in the container's own directory,
