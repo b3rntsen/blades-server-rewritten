@@ -133,6 +133,17 @@ pub struct ArenaConfig {
     /// `busy_fallback_secs` and `recent_fallback_secs` are unchanged for everyone
     /// else. Empty (the default) ⇒ no behaviour change at all.
     pub immediate_bot_users: Vec<Uuid>,
+    /// Arena `users.id` UUIDs that only ever fight the AI (env `ARENA_AI_ONLY_USERS`,
+    /// comma-separated, default empty): test accounts such as the client6 gate.
+    ///
+    /// Such a ticket is resolved against a bot the moment it is enqueued. It never
+    /// enters the human queue, so no real player can be paired with it and it can be
+    /// paired with no real player. It is also not an "arrival" for the humans-first
+    /// gate or the recent tier, so a test run cannot hold a real player's AI back.
+    /// On 2026-11-24 two client6 gate tickets on prod were paired with real players
+    /// (one a level-86 Fight-AI-off player who had queued silently 11 minutes before).
+    /// Unlike `immediate_bot_users` (zero wait, but still pairable), this is a wall.
+    pub ai_only_users: Vec<Uuid>,
     /// Earliest a bot may be handed out, in seconds after queueing (env
     /// `ARENA_BOT_DELAY_MIN_SECS`, default 4). See `bot_delay_max_secs`.
     pub bot_delay_min_secs: u64,
@@ -243,6 +254,15 @@ impl ArenaConfig {
             // Harness exemption roster (comma-separated user_id UUIDs). Empty by
             // default → no change to matchmaking timing for anyone.
             immediate_bot_users: env::var("ARENA_IMMEDIATE_BOT_USERS")
+                .ok()
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|p| Uuid::parse_str(p.trim()).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            // Test accounts that only ever meet the AI. Empty by default.
+            ai_only_users: env::var("ARENA_AI_ONLY_USERS")
                 .ok()
                 .map(|s| {
                     s.split(',')

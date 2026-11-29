@@ -1981,6 +1981,7 @@ mod human_priority_tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -2865,6 +2866,7 @@ mod bot_pick_tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -4364,6 +4366,49 @@ fn is_immediate_bot_user(config: &ArenaConfig, user_id: Uuid) -> bool {
     config.immediate_bot_users.contains(&user_id)
 }
 
+/// Is `user_id` a test account that only ever fights the AI
+/// (`ArenaConfig::ai_only_users`, env `ARENA_AI_ONLY_USERS`)? Such a ticket never
+/// meets a human, in either direction: see [`humans_in_queue`].
+fn is_ai_only_user(config: &ArenaConfig, user_id: Uuid) -> bool {
+    config.ai_only_users.contains(&user_id)
+}
+
+/// Indices of the tickets in `waiting` that may be paired with a human: every one
+/// except an AI-only test account's ([`is_ai_only_user`]). Every human-pairing path
+/// (the pairing round, last call, and the "is anyone else waiting" count) goes
+/// through this, so an AI-only ticket can neither be picked nor pick.
+fn humans_in_queue(config: &ArenaConfig, waiting: &[(TicketRequest, Instant)]) -> Vec<usize> {
+    (0..waiting.len())
+        .filter(|&i| !is_ai_only_user(config, waiting[i].0.user_id))
+        .collect()
+}
+
+/// Hand an AI-only test account's ticket its bot now. Not recorded in `match_users`,
+/// so the humans-first gate never treats a test run as another human matching.
+async fn resolve_ai_only(
+    req: TicketRequest,
+    registry: &MatchRegistry,
+    config: &ArenaConfig,
+    db: &Option<DbPool>,
+    active_tickets: &ActiveTickets,
+) {
+    let (user_id, ticket_id) = (req.user_id, req.ticket_id);
+    if req.rms.is_gone().await {
+        active_tickets.remove_queued(user_id, ticket_id);
+        info!("matchmaker: AI-only ticket {ticket_id} abandoned (RMS gone) — dropped");
+        return;
+    }
+    info!(
+        "matchmaker: ticket {ticket_id} (user {user_id}) is AI-only (ARENA_AI_ONLY_USERS) — \
+         vs bot now, never a human"
+    );
+    if let Some(game_session_id) = resolve(registry, config, db, &[req], 1).await {
+        active_tickets.mark_matched(user_id, ticket_id, game_session_id);
+    } else {
+        active_tickets.remove(user_id, ticket_id);
+    }
+}
+
 /// When a ticket that started waiting at `since` may fall back to a bot.
 ///
 /// The seam that READS the arena's state. Split from [`fallback_delay`] so a test can
@@ -4601,14 +4646,25 @@ async fn matchmaker_loop(
             // Everyone in `waiting` this ticket could actually be paired with: not
             // itself, not its own account, and not held by a #496 cooldown (a held
             // ticket's `since` is the cooldown's end, in the future).
-            let waiting_others = waiting
-                .iter()
-                .filter(|(t, s)| t.ticket_id != tid && Some(t.user_id) != oldest_user && *s <= now)
-                .count();
+            // An AI-only ticket (left over from a deploy drain) has nobody to wait for,
+            // and is nobody a human may wait for.
+            let oldest_ai_only = oldest_user.is_some_and(|u| is_ai_only_user(&config, u));
+            let waiting_others = if oldest_ai_only {
+                0
+            } else {
+                humans_in_queue(&config, &waiting)
+                    .into_iter()
+                    .map(|i| &waiting[i])
+                    .filter(|(t, s)| {
+                        t.ticket_id != tid && Some(t.user_id) != oldest_user && *s <= now
+                    })
+                    .count()
+            };
             let others_live = registry.live_human_count();
-            let immediate = oldest_user
-                .map(|u| is_immediate_bot_user(&config, u))
-                .unwrap_or(false);
+            let immediate = oldest_ai_only
+                || oldest_user
+                    .map(|u| is_immediate_bot_user(&config, u))
+                    .unwrap_or(false);
             let (floor, tier) = fallback_deadline(
                 &config,
                 &registry,
@@ -4636,14 +4692,18 @@ async fn matchmaker_loop(
                 &registry,
                 oldest_user.expect("waiting"),
             );
-            let gate = humans_matching_until(
-                &config,
-                oldest_active,
-                others_fighting,
-                others_seen,
-                since,
-                now,
-            );
+            let gate = if oldest_ai_only {
+                None
+            } else {
+                humans_matching_until(
+                    &config,
+                    oldest_active,
+                    others_fighting,
+                    others_seen,
+                    since,
+                    now,
+                )
+            };
             if gate.is_some() != gated.contains(&tid) {
                 if gate.is_some() {
                     gated.insert(tid);
@@ -4664,9 +4724,10 @@ async fn matchmaker_loop(
             } else {
                 floor
             };
-            let oldest_fights_ai = oldest_ticket
-                .map(|(t, _)| ticket_fights_ai(t, crate::arena::arena_event::now_secs()))
-                .unwrap_or(true);
+            let oldest_fights_ai = oldest_ai_only
+                || oldest_ticket
+                    .map(|(t, _)| ticket_fights_ai(t, crate::arena::arena_event::now_secs()))
+                    .unwrap_or(true);
             // A Fight-AI-off ticket alone never reaches the deadline branch, where a gone
             // client is noticed — so notice it here, or a player who closed the app keeps
             // a ticket (and its reservation) that a later search would be handed.
@@ -4695,6 +4756,10 @@ async fn matchmaker_loop(
                     .expect("waiting is non-empty");
                 let (lone, since) = waiting.remove(idx);
                 let waited = since.elapsed();
+                if is_ai_only_user(&config, lone.user_id) {
+                    resolve_ai_only(lone, &registry, &config, &db, &active_tickets).await;
+                    continue;
+                }
                 // Don't spin up a bot match for a client that's already gone.
                 if lone.rms.is_gone().await {
                     info!(
@@ -4724,14 +4789,15 @@ async fn matchmaker_loop(
                 }
                 waiting = live_tickets;
 
-                let shape: Vec<(Option<Skill>, Instant, Uuid)> = waiting
+                let humans = humans_in_queue(&config, &waiting);
+                let shape: Vec<(Option<Skill>, Instant, Uuid)> = humans
                     .iter()
-                    .map(|(t, s)| (t.skill, *s, t.user_id))
+                    .map(|&i| (waiting[i].0.skill, waiting[i].1, waiting[i].0.user_id))
                     .collect();
                 if let Some(idx) =
                     last_call_partner(&shape, lone.skill, lone.user_id, Instant::now())
                 {
-                    let (partner, partner_since) = waiting.remove(idx);
+                    let (partner, partner_since) = waiting.remove(humans[idx]);
                     info!(
                         "matchmaker: last call for ticket {} after {:.1}s — pairing with HUMAN {} out of bracket (they waited {:.1}s) rather than a bot",
                         lone.ticket_id,
@@ -4891,8 +4957,15 @@ async fn matchmaker_loop(
         }
         // #496: a player in the pre-fight-cancel cooldown is not someone the others
         // should hold the queue open for — they cannot be paired until it ends.
-        let hold = active_tickets.cooldown_until(req.user_id, Instant::now());
-        if hold.is_none() {
+        // An AI-only test account is not a human anyone should wait for, and it is
+        // never paired with one, so it has no pre-fight-cancel cooldown either.
+        let ai_only = is_ai_only_user(&config, req.user_id);
+        let hold = if ai_only {
+            None
+        } else {
+            active_tickets.cooldown_until(req.user_id, Instant::now())
+        };
+        if hold.is_none() && !ai_only {
             arrivals.push((req.user_id, Instant::now()));
         }
         record_match_queued(&db, req.ticket_id, req.user_id).await;
@@ -4920,6 +4993,12 @@ async fn matchmaker_loop(
 
         if draining {
             waiting.push((req, Instant::now()));
+            continue;
+        }
+
+        // AI-only test account: its bot now. It never enters the pairing round below.
+        if ai_only {
+            resolve_ai_only(req, &registry, &config, &db, &active_tickets).await;
             continue;
         }
 
@@ -5132,6 +5211,35 @@ async fn run_pairing_round(
     match_users: &mut std::collections::HashMap<Uuid, Vec<Uuid>>,
 ) -> Vec<Uuid> {
     let now = Instant::now();
+    // AI-only test accounts sit out every pairing round (they get a bot instead).
+    let (ai_only, humans): (Vec<_>, Vec<_>) = std::mem::take(waiting)
+        .into_iter()
+        .partition(|(t, _)| is_ai_only_user(config, t.user_id));
+    *waiting = humans;
+    let paired = pair_humans(
+        waiting,
+        registry,
+        config,
+        db,
+        active_tickets,
+        match_users,
+        now,
+    )
+    .await;
+    waiting.extend(ai_only);
+    paired
+}
+
+/// [`run_pairing_round`] over a queue holding only tickets that may meet a human.
+async fn pair_humans(
+    waiting: &mut Vec<(TicketRequest, Instant)>,
+    registry: &MatchRegistry,
+    config: &ArenaConfig,
+    db: &Option<DbPool>,
+    active_tickets: &ActiveTickets,
+    match_users: &mut std::collections::HashMap<Uuid, Vec<Uuid>>,
+    now: Instant,
+) -> Vec<Uuid> {
     let shape: Vec<(Option<Skill>, Instant, Uuid)> = waiting
         .iter()
         .map(|(t, s)| (t.skill, *s, t.user_id))
@@ -5930,6 +6038,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -6051,6 +6160,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -6156,6 +6266,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -6274,6 +6385,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: roster,
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 600,
             recent_fallback_secs: 600,
             recent_window_secs: 300,
@@ -6362,6 +6474,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -6441,6 +6554,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -6550,6 +6664,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 6,
             recent_window_secs: 300,
@@ -6647,6 +6762,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -6725,6 +6841,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 600,
             recent_fallback_secs: 600,
             recent_window_secs: 300,
@@ -6795,6 +6912,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -6905,6 +7023,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 600,
             recent_fallback_secs: 600,
             recent_window_secs: 300,
@@ -7099,6 +7218,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -7185,6 +7305,7 @@ mod tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -7811,6 +7932,7 @@ mod no_show_375 {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             recent_fallback_secs: 30,
             recent_window_secs: 300,
@@ -8170,6 +8292,7 @@ mod pre_fight_quits_496 {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 230,
             // The "someone queued lately" tier is not under test here; 0 keeps the
             // timings about the feature itself.
@@ -8439,6 +8562,7 @@ mod humans_first_tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             // Every ordinary tier is short, so any hold seen here is the gate's.
             busy_fallback_secs: 1,
             recent_fallback_secs: 1,
@@ -9101,6 +9225,7 @@ mod fight_ai_off_tests {
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             humans_first_cooldown_secs: humans_first_cooldown,
             humans_first_max_wait_secs: valve,
             ..ArenaConfig::from_env()
@@ -9334,6 +9459,195 @@ mod fight_ai_off_tests {
     }
 }
 
+/// AI-only test accounts (`ArenaConfig::ai_only_users`, env `ARENA_AI_ONLY_USERS`):
+/// on 2026-11-24 client6 gate tickets on prod were paired with real players twice.
+/// These pin the wall in both directions, through the real matchmaker actor.
+#[cfg(test)]
+mod ai_only_tests {
+    use super::*;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    fn config(ai_only: Vec<Uuid>, solo_fallback_secs: u64) -> ArenaConfig {
+        ArenaConfig {
+            public_advertise_host: None,
+            advertise_host: "127.0.0.1".into(),
+            udp_port: 7777,
+            max_concurrent_matches: 4,
+            max_queued_players: 64,
+            full_grace_secs: 15,
+            solo_fallback_secs,
+            debug_ghost_user_id: None,
+            bot_user_ids: Vec::new(),
+            immediate_bot_users: Vec::new(),
+            ai_only_users: ai_only,
+            busy_fallback_secs: 230,
+            // Long, so a human that is wrongly put in the recent tier visibly waits.
+            recent_fallback_secs: 30,
+            recent_window_secs: 300,
+            bot_delay_min_secs: 0,
+            bot_delay_max_secs: 0,
+            prefight_cancel_cooldown_secs: 0,
+            // On: an AI-only arrival must not count as "humans are matching".
+            humans_first_cooldown_secs: 60,
+            humans_first_max_wait_secs: 0,
+            humans_first_active_cooldown_secs: 60,
+            humans_first_active_max_wait_secs: 0,
+            active_min_h2h: 0,
+            active_window_days: 28,
+            reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
+        }
+    }
+
+    fn ticket(
+        user_id: Uuid,
+        fights_ai: bool,
+    ) -> (TicketRequest, UnboundedReceiver<MatchmakingMessage>) {
+        let (tx, rx) = unbounded_channel();
+        let t = TicketRequest {
+            via_vpn: true,
+            expected_udp_ip: None,
+            ticket_id: Uuid::new_v4(),
+            user_id,
+            character_id: None,
+            rms: RmsHandle::Direct(tx),
+            active: false,
+            skill: Some(Skill {
+                level: 50,
+                trophies: 400,
+            }),
+            fights_ai,
+        };
+        (t, rx)
+    }
+
+    /// (resolved, Succeeded seen). Without a DB the bot loadout is the unrenderable
+    /// starter, so a bot match ends in `Failed` from the bot guard; either frame means
+    /// the ticket was resolved, which is what these tests time.
+    fn outcome(rx: &mut UnboundedReceiver<MatchmakingMessage>) -> (bool, bool) {
+        let (mut resolved, mut succeeded) = (false, false);
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                MatchmakingMessage::Succeeded { .. } => {
+                    resolved = true;
+                    succeeded = true;
+                }
+                MatchmakingMessage::Failed { .. } => resolved = true,
+                _ => {}
+            }
+        }
+        (resolved, succeeded)
+    }
+
+    fn spawn(config: ArenaConfig) -> (UnboundedSender<MatchmakerCommand>, Arc<MatchRegistry>) {
+        let registry = MatchRegistry::new(4);
+        let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
+        tokio::spawn(matchmaker_loop(
+            rx,
+            config,
+            registry.clone(),
+            Arc::new(ActiveTickets::default()),
+            None,
+        ));
+        (tx, registry)
+    }
+
+    #[test]
+    fn humans_in_queue_leaves_out_only_ai_only_accounts() {
+        let test_account = Uuid::new_v4();
+        let cfg = config(vec![test_account], 4);
+        let human = Uuid::new_v4();
+        let q: Vec<(TicketRequest, Instant)> = [human, test_account, Uuid::new_v4()]
+            .into_iter()
+            .map(|u| (ticket(u, true).0, Instant::now()))
+            .collect();
+        assert_eq!(humans_in_queue(&cfg, &q), vec![0, 2]);
+        assert!(is_ai_only_user(&cfg, test_account));
+        assert!(!is_ai_only_user(&cfg, human));
+        // Empty roster (every deployment today): nobody is left out.
+        assert_eq!(humans_in_queue(&config(Vec::new(), 4), &q), vec![0, 1, 2]);
+    }
+
+    /// The 11-24 incident: a real player (Fight AI off) is already waiting silently
+    /// when the test account queues. The test account gets its bot; the human is not
+    /// touched. Before the wall the two were paired at once.
+    #[tokio::test]
+    async fn an_ai_only_account_is_never_paired_with_a_waiting_human() {
+        let test_account = Uuid::new_v4();
+        let (tx, _reg) = spawn(config(vec![test_account], 4));
+        let (human, mut human_rx) = ticket(Uuid::new_v4(), false);
+        tx.send(MatchmakerCommand::Enqueue(human)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (test, mut test_rx) = ticket(test_account, true);
+        tx.send(MatchmakerCommand::Enqueue(test)).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let (test_resolved, _) = outcome(&mut test_rx);
+        let (human_resolved, _) = outcome(&mut human_rx);
+        assert!(
+            test_resolved,
+            "the AI-only account is resolved (vs bot) at once"
+        );
+        assert!(
+            !human_resolved,
+            "the waiting human must not be matched with (or failed by) the test account"
+        );
+    }
+
+    /// The other direction, through the one path where an AI-only ticket can sit in
+    /// the queue (held by a deploy drain): a human queued beside it is not paired
+    /// with it when the queue reopens.
+    #[tokio::test]
+    async fn a_human_is_never_paired_with_a_queued_ai_only_account() {
+        let test_account = Uuid::new_v4();
+        let (tx, _reg) = spawn(config(vec![test_account], 4));
+        let (ack, ack_rx) = tokio::sync::oneshot::channel();
+        tx.send(MatchmakerCommand::Drain { ack }).unwrap();
+        ack_rx.await.unwrap();
+        let (test, mut test_rx) = ticket(test_account, true);
+        let (human, mut human_rx) = ticket(Uuid::new_v4(), false);
+        tx.send(MatchmakerCommand::Enqueue(test)).unwrap();
+        tx.send(MatchmakerCommand::Enqueue(human)).unwrap();
+        let (ack, ack_rx) = tokio::sync::oneshot::channel();
+        tx.send(MatchmakerCommand::Resume { ack }).unwrap();
+        ack_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let (test_resolved, _) = outcome(&mut test_rx);
+        let (human_resolved, _) = outcome(&mut human_rx);
+        assert!(
+            test_resolved,
+            "the drained AI-only ticket is resolved (vs bot) after resume"
+        );
+        assert!(
+            !human_resolved,
+            "the human must not be paired with the AI-only ticket that shared its queue"
+        );
+    }
+
+    /// A test run must not hold a real player back either: an AI-only arrival is not
+    /// "another human queueing" for the recent tier or the humans-first gate, so the
+    /// human still gets the plain solo fallback (1 s here) instead of 30-60 s.
+    #[tokio::test]
+    async fn an_ai_only_arrival_does_not_delay_a_real_players_ai() {
+        let test_account = Uuid::new_v4();
+        let (tx, _reg) = spawn(config(vec![test_account], 1));
+        let (test, _test_rx) = ticket(test_account, true);
+        tx.send(MatchmakerCommand::Enqueue(test)).unwrap();
+        // Past the 1 s solo fallback, so the test account has left the queue either
+        // way and the human cannot simply be paired with it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (human, mut human_rx) = ticket(Uuid::new_v4(), true);
+        tx.send(MatchmakerCommand::Enqueue(human)).unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+
+        let (human_resolved, _) = outcome(&mut human_rx);
+        assert!(
+            human_resolved,
+            "the real player was held for a human because a test account had queued"
+        );
+    }
+}
+
 /// A full arena (every `ARENA_MAX_MATCHES` slot taken) answers the player instead of
 /// leaving the ticket searching forever ([`capacity`]).
 #[cfg(test)]
@@ -9355,6 +9669,7 @@ mod arena_full_tests {
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
             busy_fallback_secs: 0,
             recent_fallback_secs: 0,
             recent_window_secs: 300,
