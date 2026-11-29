@@ -2033,6 +2033,11 @@ pub struct Fighter {
     /// is still holding. Retail raises such a guard the moment the stagger ends
     /// (report #357; see [`Self::reconcile_stagger`]).
     pub guard_held: bool,
+    /// An attack-side touch (a gmid-46 press with `blockZone != true`) is down and has
+    /// not been released yet. A pressless `blockZone=false` release lowers a raised
+    /// guard only when no such touch is outstanding — otherwise it may be the attack
+    /// thumb lifting while the block button stays held (#659 review).
+    pub attack_touch_down: bool,
     /// Something that locks the guard out began — a weapon maneuver (a shield bash,
     /// Power Attack, a dodge…) or a paralysis — while the guard button may still be
     /// down, so the held guard goes back up when the lock ends — see
@@ -2598,6 +2603,7 @@ impl Fighter {
             last_client_charge: None,
             last_input_block_zone: None,
             guard_held: false,
+            attack_touch_down: false,
             guard_resume_pending: false,
             guard_gate_pending: false,
             attack_resume_pending: false,
@@ -5027,6 +5033,7 @@ impl MatchCombat {
             f.last_client_charge = None;
             f.last_input_block_zone = None;
             f.guard_held = false;
+            f.attack_touch_down = false;
             f.guard_resume_pending = false;
             f.guard_gate_pending = false;
             f.attack_resume_pending = false;

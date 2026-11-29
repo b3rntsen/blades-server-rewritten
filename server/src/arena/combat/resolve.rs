@@ -1020,8 +1020,17 @@ pub fn on_c2s_input(
     // release the client labels outside the block zone (the #113 misread), which
     // would otherwise leave the flag set with no 8 s leak cap behind it — and an
     // attack press supersedes it, exactly as a live attack press cancels a guard.
+    // Tracker #659: whether an attack-side touch was down BEFORE this frame. A
+    // pressless off-zone release lowers a guard below only when none was — otherwise
+    // it may be the attack thumb lifting while the block button is still held (a
+    // charge cancelled by swipe-down / gmid 31 / a maneuver, then block pressed).
+    let mut attack_touch_was_down = false;
     if let Some(act) = parse_input_activate(user_data) {
         let f = &mut combat.fighters[sender];
+        attack_touch_was_down = f.attack_touch_down;
+        if act.block_zone != Some(true) {
+            f.attack_touch_down = act.held;
+        }
         // Report #652: the attack RELEASE that commits a charge the guard was pressed
         // during does not let go of that guard — the block button is still down, and
         // retail raises it when the swing's Recovery gate opens.
@@ -1284,6 +1293,32 @@ pub fn on_c2s_input(
         if combat.fighters[sender].charge_press_at.is_none()
             && combat.fighters[sender].actor_state() != ActorStateType::Charging
         {
+            // Tracker #659: a release with no press while the guard is UP is the
+            // block button being let go with the thumb slid off it (onto a spell
+            // button) — the client tags such a release `blockZone=false`. Retail
+            // lowered the guard on every one (5 of 5 in arena_udp_frames, pointer X
+            // 0.116-0.169 after a block press): three with the 39 right after the
+            // release, two as release → cast → 39 → ability, e.g. "quick block, then
+            // Resist Elements". Keeping the guard here refused that cast from
+            // Blocking. Lower it exactly as a blockZone=true release does — still
+            // never a swing (#113) — but leave a shield bash's own guard up (#549),
+            // and never when an attack touch is still outstanding: then this is the
+            // attack thumb lifting and the block button is still down.
+            let f = &mut combat.fighters[sender];
+            // A deferred guard (#652) never rises after a release, whatever its tag.
+            f.guard_gate_pending = false;
+            if f.actor_state() == ActorStateType::Blocking
+                && !f.is_ability_guard()
+                && !attack_touch_was_down
+            {
+                f.blocking_until = None;
+                f.reconcile_block(now);
+                info!(
+                    "combat block: gsid={} slot={sender} actor={} event=offzone_release",
+                    combat.game_session_id, combat.fighters[sender].loadout.display_name,
+                );
+                return Vec::new();
+            }
             debug!(
                 "combat: slot {sender} op46 UP with no recorded press — ignoring                  (block release misread as a swing)"
             );
@@ -25546,5 +25581,285 @@ mod block_log_tests {
         let simulated = crate::arena::gear_calc::quiet(|| exchange(t0));
         assert_eq!(block_log_capture::take(), Vec::<String>::new());
         assert_eq!(simulated, live);
+    }
+}
+
+/// Tracker #659: "quick block, then Resist Elements". A block release the client
+/// tags `blockZone=false` (the thumb slid off the block button onto a spell button
+/// before lifting) used to be dropped as "UP with no recorded press", so the guard
+/// stayed up and the cast was refused `NotAvailable state=Blocking`. Retail lowered
+/// the guard on every such release (5 of 5 in arena_udp_frames).
+#[cfg(test)]
+mod report_659_tests {
+    use super::super::state::{AbilityTag, ActorStateType, BlockPhase, EquippedAbility};
+    use super::phase4_tests::{make_act_frame, make_cancel_charge_frame, make_pos_frame_with_flags};
+    use super::tests::make_live_combat;
+    use super::*;
+
+    const STAGGERING_BASH: &str = "9b915ec3-c63b-4b62-b417-4c5436d45fc1";
+
+    type Wire = Vec<(usize, Vec<u8>)>;
+
+    fn c2s(c: &mut MatchCombat, frame: &[u8], at: Instant) -> Wire {
+        let mut out = on_c2s_input(c, 0, frame, at);
+        out.extend(drain_state_changes(c, at));
+        out
+    }
+
+    fn count(out: &[(usize, Vec<u8>)], gmid: u8) -> usize {
+        out.iter()
+            .filter(|(_, f)| messages::user_message_gmid(f) == Some(gmid.into()))
+            .count()
+    }
+
+    fn ms(t0: Instant, n: u64) -> Instant {
+        t0 + Duration::from_millis(n)
+    }
+
+    fn equip_resist_elements(c: &mut MatchCombat) -> Vec<u8> {
+        let uuid = super::super::gamedata::ids::RESIST_ELEMENTS;
+        let f = &mut c.fighters[0];
+        f.loadout.abilities.push(EquippedAbility {
+            instance_uuid: uuid.to_string(),
+            level: 1,
+            tag: AbilityTag::ResistElements,
+        });
+        f.max_magicka = 5_000;
+        f.magicka = 5_000;
+        messages::request_execute_ability(f.net_object_id, uuid)
+    }
+
+    fn sender_hits(c: &MatchCombat) -> usize {
+        c.pending_hits.iter().filter(|h| h.sender == 0).count()
+    }
+
+    #[test]
+    fn a_slid_off_block_release_lowers_the_guard_and_the_spell_casts() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let resist = equip_resist_elements(&mut c);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 100));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking);
+        let _ = block_log_capture::take();
+
+        let out = c2s(&mut c, &make_act_frame(false, 0.0, false), ms(t0, 250));
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::Idle,
+            "guard DOWN"
+        );
+        // The same 39s (one per viewer) a blockZone=true release sends.
+        let reference = {
+            let mut r = make_live_combat(t0);
+            let _ = c2s(&mut r, &make_act_frame(true, 0.0, true), ms(t0, 100));
+            c2s(&mut r, &make_act_frame(false, 0.0, true), ms(t0, 250))
+        };
+        assert!(
+            count(&reference, 39) >= 1,
+            "precondition: a normal release sends a 39"
+        );
+        assert_eq!(
+            count(&out, 39),
+            count(&reference, 39),
+            "the guard-down 39 goes out"
+        );
+        assert_eq!(sender_hits(&c), 0, "a release is never a swing (#113)");
+        assert!(
+            block_log_capture::take()
+                .iter()
+                .any(|l| l.contains("event=release") && l.contains("reason=released")),
+            "logged as a release (GuardEnd::Released)"
+        );
+
+        let out = c2s(&mut c, &resist, ms(t0, 300));
+        assert!(
+            count(&out, 38) >= 1,
+            "Resist Elements casts right after the release, not NotAvailable"
+        );
+    }
+
+    /// The control: without the release, the same cast is refused from Blocking —
+    /// so the test above discriminates.
+    #[test]
+    fn control_resist_elements_is_refused_while_the_guard_is_up() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let resist = equip_resist_elements(&mut c);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 100));
+        let out = c2s(&mut c, &resist, ms(t0, 300));
+        assert_eq!(count(&out, 38), 0, "refused from Blocking");
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking);
+    }
+
+    #[test]
+    fn a_slid_off_release_keeps_a_shield_bash_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), t0);
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking);
+        let bash_at = ms(t0, 300);
+        c.fighters[0].loadout.abilities.push(EquippedAbility {
+            instance_uuid: STAGGERING_BASH.to_string(),
+            level: 1,
+            tag: AbilityTag::Maneuver,
+        });
+        let frame = messages::request_execute_ability(c.fighters[0].net_object_id, STAGGERING_BASH);
+        let ea = input::parse_execute_ability(&frame).expect("op37 parses");
+        let _ = resolve_ability_cast(&mut c, 0, 1, &frame, &ea, bash_at);
+        assert!(c.fighters[0].is_ability_guard(), "precondition: bash guard");
+        let _ = on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), ms(t0, 400));
+        assert_eq!(
+            c.fighters[0].block_phase(ms(t0, 750)),
+            Some(BlockPhase::Optimal),
+            "the bash still guards for its window after the release (#549)"
+        );
+    }
+
+    #[test]
+    fn an_attack_press_out_of_a_guard_still_swings_exactly_once() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), ms(t0, 200));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Charging);
+        let _ = c2s(&mut c, &make_act_frame(false, 0.4, false), ms(t0, 600));
+        assert_eq!(sender_hits(&c), 1, "one swing");
+    }
+
+    #[test]
+    fn a_release_with_no_press_and_no_guard_is_still_nothing() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let out = c2s(&mut c, &make_act_frame(false, 0.0, false), ms(t0, 100));
+        assert_eq!(sender_hits(&c), 0, "no phantom swing (#113)");
+        assert_eq!(count(&out, 39), 0, "no guard to lower");
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+    }
+
+    /// #741/#652: a block pressed early in the player's own Recovery waits for the
+    /// gate. A slid-off release while it waits must cancel it — the guard never
+    /// rises unheld.
+    #[test]
+    fn a_slid_off_release_cancels_a_deferred_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        c.fighters[0].loadout.weapon.weight = Some(super::super::tables::Weight::Heavy);
+        let t = ms(t0, 500);
+        let _ = c2s(
+            &mut c,
+            &make_act_frame(true, 0.0, false),
+            t - Duration::from_millis(450),
+        );
+        let _ = c2s(&mut c, &make_act_frame(false, 0.45, false), t);
+        assert_eq!(sender_hits(&c), 1, "precondition: swing");
+        let _ = c2s(
+            &mut c,
+            &make_act_frame(true, 0.0, true),
+            t + Duration::from_millis(20),
+        );
+        assert!(
+            c.fighters[0].guard_gate_pending,
+            "precondition: guard deferred"
+        );
+
+        let _ = c2s(
+            &mut c,
+            &make_act_frame(false, 0.0, false),
+            t + Duration::from_millis(60),
+        );
+        assert!(
+            !c.fighters[0].guard_gate_pending,
+            "the release cancels the wait"
+        );
+        assert_eq!(sender_hits(&c), 1, "and is not a second swing");
+        let mut tt = t + Duration::from_millis(60);
+        for _ in 0..300 {
+            tt += Duration::from_millis(10);
+            let mut out = on_tick(&mut c, tt, false);
+            out.extend(drain_state_changes(&mut c, tt));
+            assert_ne!(
+                c.fighters[0].actor_state(),
+                ActorStateType::Blocking,
+                "at {tt:?}"
+            );
+            assert_eq!(count(&out, 41), 0, "no guard-up op41 at {tt:?}");
+        }
+    }
+
+    // ---- The review's regressions: the attack thumb lifting while block is held ----
+    //
+    // Each cancels a charge server-side while the attack finger stays down, raises
+    // the guard with the other thumb, then lifts the attack thumb (a pressless
+    // blockZone=false release). The block button is still held: the guard stays.
+
+    fn assert_guard_survives_attack_lift(c: &mut MatchCombat, at: Instant) {
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking, "precondition");
+        let out = c2s(c, &make_act_frame(false, 0.5, false), at);
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::Blocking,
+            "the block thumb is still down"
+        );
+        assert_eq!(count(&out, 39), 0, "no guard-down 39");
+        assert_eq!(sender_hits(c), 0, "and no swing");
+    }
+
+    #[test]
+    fn gmid31_cancel_then_block_then_attack_lift_keeps_the_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
+        let _ = c2s(&mut c, &make_cancel_charge_frame(), ms(t0, 300));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 400));
+        assert_guard_survives_attack_lift(&mut c, ms(t0, 500));
+    }
+
+    #[test]
+    fn swipe_down_cancel_then_block_then_attack_lift_keeps_the_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
+        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.70, 0.59, 0.2, 200), ms(t0, 200));
+        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.72, 0.30, 0.3, 1223), ms(t0, 300));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle, "precondition: cancelled");
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 400));
+        assert_guard_survives_attack_lift(&mut c, ms(t0, 520));
+    }
+
+    /// #652 order: block pressed during the charge (deferred), the swipe-down cancel
+    /// opens the gate and the guard rises, then the attack thumb lifts.
+    #[test]
+    fn block_during_charge_then_cancel_then_attack_lift_keeps_the_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 100));
+        assert!(c.fighters[0].guard_gate_pending, "precondition: deferred");
+        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.70, 0.59, 0.2, 200), ms(t0, 200));
+        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.72, 0.30, 0.3, 1223), ms(t0, 300));
+        let mut tt = ms(t0, 300);
+        for _ in 0..5 {
+            tt += Duration::from_millis(20);
+            let _ = on_tick(&mut c, tt, false);
+            let _ = drain_state_changes(&mut c, tt);
+        }
+        assert_guard_survives_attack_lift(&mut c, ms(t0, 500));
+    }
+
+    /// After the attack thumb has lifted, the block thumb's own slid-off release
+    /// still lowers the guard (the flag does not stick).
+    #[test]
+    fn after_the_attack_lift_a_slid_off_block_release_lowers_the_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
+        let _ = c2s(&mut c, &make_cancel_charge_frame(), ms(t0, 300));
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 400));
+        assert_guard_survives_attack_lift(&mut c, ms(t0, 500));
+        let out = c2s(&mut c, &make_act_frame(false, 0.0, false), ms(t0, 700));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+        assert!(count(&out, 39) >= 1);
+        assert_eq!(sender_hits(&c), 0);
     }
 }
