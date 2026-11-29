@@ -91,6 +91,7 @@ pub(crate) const MONTHLY_MATCHES_SQL: &str = "\
          WHERE r.recorded_at >= $1 AND r.recorded_at < $2 \
            AND NOT EXISTS (SELECT 1 FROM dev_alt_lock_accounts dl \
                             WHERE dl.child_character_id IN (r.character_id, r.opponent_character_id)) \
+           AND NOT EXISTS (SELECT 1 FROM arena_ai_copy_users ai WHERE ai.user_id = c.user_id) \
      ) \
      SELECT r.recorded_at, r.character_id, r.alt_key, r.is_h2h, r.win, \
             COALESCE(CASE WHEN r.alt_key = r.live_alt THEN r.live_name ELSE ( \
@@ -587,7 +588,7 @@ mod tests {
                  is_h2h BOOLEAN NOT NULL DEFAULT false, source_alt_uuid UUID, \
                  opponent_character_id UUID)"
                     .into(),
-                "CREATE TABLE characters (id UUID PRIMARY KEY, character JSONB NOT NULL, source_alt_uuid UUID)"
+                "CREATE TABLE characters (id UUID PRIMARY KEY, character JSONB NOT NULL, source_alt_uuid UUID, user_id UUID)"
                     .into(),
                 "CREATE TABLE character_versions (id UUID PRIMARY KEY, character_id UUID NOT NULL, \
                  source_alt_uuid UUID, character JSONB NOT NULL, saved_at BIGINT NOT NULL)"
