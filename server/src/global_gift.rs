@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::{
     BladeApiError, ServerGlobal,
-    arena::{arena_fight_gift, season_rewards, season_store},
+    arena::{arena_fight_gift, arena_gift_bundle, season_rewards, season_store},
     models::{CharacterDbEntryEconomy, CharacterDbEntryServerState},
     session::SessionLookedUpMaybe,
     util::get_only_single_character_and_check_permission,
@@ -274,7 +274,7 @@ fn view_under_rule_with(
 /// A claimed gift, or the every-25th weapon (no rule), is the gift as it is.
 /// `economy` is needed only for an unclaimed event gift; without it the gift
 /// is shown whole, as before.
-pub(crate) fn arena_gift_view(
+fn arena_gift_view(
     gift: &arena_fight_gift::FightGiftRow,
     economy: Option<&CharacterDbEntryEconomy>,
     globals: &ServerGlobal,
@@ -304,7 +304,7 @@ fn arena_gift_view_with(
 
 /// The economy row an arena gift view needs, read only when one of `gifts` is
 /// an unclaimed event gift.
-pub(crate) async fn economy_for_arena_gifts(
+async fn economy_for_arena_gifts(
     conn: &mut diesel_async::AsyncPgConnection,
     character_id: Uuid,
     gifts: &[arena_fight_gift::FightGiftRow],
@@ -317,6 +317,154 @@ pub(crate) async fn economy_for_arena_gifts(
     } else {
         None
     }
+}
+
+/// The pending arena gifts of the alt playing now as one claim of them would
+/// pay them right now (tracker #658), computed on a copy of the character.
+/// `None` only when the character row cannot be read.
+pub(crate) async fn arena_bundle_preview(
+    conn: &mut diesel_async::AsyncPgConnection,
+    character_id: Uuid,
+    pending: Vec<arena_fight_gift::FightGiftRow>,
+    globals: &ServerGlobal,
+) -> Option<arena_gift_bundle::Walk> {
+    let entry = economy_entry(conn, character_id).await?;
+    Some(arena_gift_bundle::preview(
+        pending,
+        &entry,
+        &globals.game_data.items_template,
+        &globals.repair_data,
+    ))
+}
+
+/// The arena-gift bundle `gift_id` of this character (tracker #658), with its
+/// claim count: the pending bundle it names now (0), or a claimed one (1).
+/// `None` when `gift_id` is neither. A failed read is "neither", so every other
+/// kind of gift keeps working. Claimed bundles are looked for only when
+/// `maybe_claimed` (the id is in the character's claims, or that is unknown).
+async fn arena_bundle_view(
+    conn: &mut diesel_async::AsyncPgConnection,
+    character_id: Uuid,
+    gift_id: Uuid,
+    maybe_claimed: bool,
+    globals: &ServerGlobal,
+) -> Option<(GiftDef, u64)> {
+    let pending = arena_fight_gift::pending_for_live_alt(conn, character_id)
+        .await
+        .ok()?;
+    if pending.len() > 1 {
+        let walk = arena_bundle_preview(conn, character_id, pending, globals).await?;
+        if walk.rows.len() > 1 && walk.advertised_id() == Some(gift_id) {
+            return Some((walk.gift_def(gift_id), 0));
+        }
+    }
+    if !maybe_claimed {
+        return None;
+    }
+    let granted = arena_fight_gift::granted_in_bundles(conn, character_id)
+        .await
+        .ok()?;
+    let alt = live_alt(conn, character_id).await.ok()?;
+    let granted: Vec<_> = granted
+        .into_iter()
+        .filter(|g| season_store::award_belongs_to_alt(g.source_alt_uuid, alt))
+        .collect();
+    arena_gift_bundle::claimed_bundle(&granted, gift_id).map(|def| (def, 1))
+}
+
+/// Claim the arena-gift bundle `gift_id` (tracker #658), inside the caller's
+/// transaction: grant every row it names, pay them together, and record the
+/// claim under the bundle's id and each row's.
+///
+/// The rows are locked before the character, as the single claim locks its
+/// row, and re-read: a row claimed meanwhile — singly, or by a racing claim of
+/// this same bundle — has dropped out, so the set no longer hashes to
+/// `gift_id` and nothing is paid. A bundle already claimed answers as a
+/// claimed gift does.
+async fn claim_arena_bundle(
+    conn: &mut diesel_async::AsyncPgConnection,
+    character_id: Uuid,
+    user_id: Uuid,
+    gift_id: Uuid,
+    items: &std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem>,
+    repair_data: &blades_lib::features::repair::RepairData,
+    now: i64,
+) -> Result<GiftClaimResponse, BladeApiError> {
+    let pending = arena_fight_gift::pending_for_live_alt_locked(conn, character_id)
+        .await
+        .map_err(gift_store_err)?;
+    let mut entry = {
+        use crate::schema::characters;
+        characters::table
+            .filter(characters::id.eq(character_id))
+            .filter(characters::user_id.eq(user_id))
+            .select(CharacterDbEntryEconomy::as_select())
+            .for_no_key_update()
+            .first(conn)
+            .await
+            .map_err(|_| BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))?
+    };
+    if entry.server_state.0.gift_claims.contains_key(&gift_id) {
+        return Err(map_gift_err(GiftError::LimitReached));
+    }
+    // Read with the character row locked, so it cannot change.
+    let alt = live_alt(conn, character_id).await?;
+    let pending: Vec<_> = pending
+        .into_iter()
+        .filter(|g| season_store::award_belongs_to_alt(g.source_alt_uuid, alt))
+        .collect();
+    let mut tracker = InventoryChangeTracker::default();
+    let walk = arena_gift_bundle::walk(
+        pending,
+        &mut entry,
+        items,
+        repair_data,
+        Uuid::new_v4,
+        &mut tracker,
+    );
+    if walk.rows.len() < 2 || arena_gift_bundle::bundle_id(&walk.row_ids()) != gift_id {
+        // Not (or no longer) this bundle. The walk only touched the row in
+        // memory; returning an error rolls the transaction back.
+        return Err(map_gift_err(GiftError::NotFound));
+    }
+    for row in &walk.rows {
+        if !arena_fight_gift::mark_granted(conn, row.id, now)
+            .await
+            .map_err(gift_store_err)?
+        {
+            return Err(BladeApiError::new(StatusCode::CONFLICT, GIFT_SERVICE_ID, 5));
+        }
+        entry.server_state.0.gift_claims.insert(row.id, 1);
+    }
+    entry.server_state.0.gift_claims.insert(gift_id, 1);
+    if !walk.reward.stackable_items.is_empty() || !walk.reward.items.is_empty() {
+        entry.inventory.0.backpack_version += 1;
+    }
+    let inventory = entry.inventory.0.generate_client_update(&tracker);
+    let wallet = entry.wallet.0.clone();
+    {
+        use crate::schema::characters;
+        diesel::update(characters::table.filter(characters::id.eq(entry.id)))
+            .set(entry)
+            .execute(conn)
+            .await?;
+    }
+    log::info!(
+        "arena gift bundle: {gift_id} ({} gifts: {:?}) claimed by character {character_id}; \
+         {} piece(s) of gear held back for later",
+        walk.rows.len(),
+        walk.row_ids(),
+        walk.held_back
+    );
+    Ok(GiftClaimResponse {
+        reward: walk.reward,
+        global_gift: ClaimedGiftInfo {
+            global_gift_id: gift_id,
+            claim_count: 1,
+        },
+        inventory,
+        wallet,
+    })
 }
 
 /// Take the owed gear that is due and fits off the character's file, as a
@@ -572,6 +720,28 @@ pub async fn get_global_gift(
                 global_gift_override: def.for_client(),
             },
         }));
+    }
+
+    // Every pending arena gift as one (tracker #658): the bundle the feed
+    // advertises now, or one already claimed. Its list is what its claim pays.
+    if gift_id != gift_capacity::DEFERRED_GEAR_GIFT_ID {
+        if let Some((def, claim_count)) = arena_bundle_view(
+            &mut conn,
+            character_id,
+            gift_id,
+            entry.server_state.0.gift_claims.contains_key(&gift_id),
+            &app_state,
+        )
+        .await
+        {
+            return Ok(Json(GiftViewResponse {
+                global_gift: GiftView {
+                    global_gift_id: gift_id,
+                    claim_count,
+                    global_gift_override: def.for_client(),
+                },
+            }));
+        }
     }
 
     // The deferred-gear payout (tracker #499): one fixed id, its contents this
@@ -1027,6 +1197,35 @@ pub async fn claim_global_gift(
                         inventory,
                         wallet,
                     }))
+                }
+                .scope_boxed()
+            })
+            .await;
+    }
+
+    // Every pending arena gift as one (tracker #658). The unlocked view only
+    // routes; the rows and the character are re-read under lock inside the
+    // transaction, and the set must still be this bundle.
+    if gift_id != gift_capacity::DEFERRED_GEAR_GIFT_ID
+        && arena_bundle_view(&mut conn, character_id, gift_id, true, &app_state)
+            .await
+            .is_some()
+    {
+        let globals = app_state.get_ref().clone();
+        return conn
+            .transaction(move |mut conn| {
+                async move {
+                    claim_arena_bundle(
+                        &mut conn,
+                        character_id,
+                        user_id,
+                        gift_id,
+                        &globals.game_data.items_template,
+                        &globals.repair_data,
+                        now_secs(),
+                    )
+                    .await
+                    .map(Json)
                 }
                 .scope_boxed()
             })
@@ -1691,5 +1890,669 @@ mod deferred_gear_tests {
         let monthly = fight_gift_row(25, serde_json::to_value(&line).unwrap());
         let view = arena_gift_view_with(&monthly, Some(&entry(400, 0)), &types, &repair()).unwrap();
         assert_eq!(gear_count(&view), 1);
+    }
+
+    // ---- tracker #658: every pending arena gift as one -------------------
+
+    fn row_with_id(
+        id: u128,
+        milestone: i64,
+        item: serde_json::Value,
+    ) -> arena_fight_gift::FightGiftRow {
+        arena_fight_gift::FightGiftRow {
+            id: Uuid::from_u128(id),
+            ..fight_gift_row(milestone, item)
+        }
+    }
+
+    /// The participation gift (2 Beacons + 8 armour pieces) and two event
+    /// weapons of the 2026-11-28 Happy Hour.
+    /// In the feed's order (`ORDER BY milestone`): newest weapon first.
+    fn happy_hour_rows() -> Vec<arena_fight_gift::FightGiftRow> {
+        use crate::arena::arena_event::HAPPY_HOUR_2026_11_28 as E;
+        let mut rows = vec![
+            row_with_id(
+                0xa,
+                E.milestone(0),
+                serde_json::to_value(E.participation_gift()).unwrap(),
+            ),
+            row_with_id(
+                0xb,
+                E.milestone(1),
+                serde_json::to_value(E.weapon_gift(Uuid::from_u128(2), 1)).unwrap(),
+            ),
+            row_with_id(
+                0xc,
+                E.milestone(2),
+                serde_json::to_value(E.weapon_gift(Uuid::from_u128(2), 2)).unwrap(),
+            ),
+        ];
+        rows.sort_by_key(|r| r.milestone);
+        rows
+    }
+
+    fn types_of(
+        rows: &[arena_fight_gift::FightGiftRow],
+    ) -> std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem> {
+        rows.iter()
+            .flat_map(|r| item_types(&r.gift_def().unwrap()))
+            .collect()
+    }
+
+    /// Room for everything: one gift under the bundle id, listing the union of
+    /// the rows — and the claim (the same walk on the real row) pays exactly
+    /// that list.
+    #[test]
+    fn pending_rows_are_one_gift_listing_their_union() {
+        use crate::arena::arena_event::BEACON_DECORATION;
+        let rows = happy_hour_rows();
+        let types = types_of(&rows);
+        let e = entry(0, 0);
+        let walk = arena_gift_bundle::preview(rows.clone(), &e, &types, &repair());
+        assert_eq!(
+            walk.row_ids(),
+            vec![
+                Uuid::from_u128(0xc),
+                Uuid::from_u128(0xb),
+                Uuid::from_u128(0xa)
+            ]
+        );
+        let id = walk.advertised_id().unwrap();
+        assert_eq!(id, arena_gift_bundle::bundle_id(&walk.row_ids()));
+        let def = walk.gift_def(id);
+        assert_eq!(def.claim_count_limit, 1);
+        assert_eq!(gear_count(&def), 10, "8 armour pieces + 2 weapons");
+        assert_eq!(
+            def.items
+                .iter()
+                .find(|l| l.item_template_id == BEACON_DECORATION)
+                .map(|l| l.quantity),
+            Some(2)
+        );
+        // A preview changes nothing.
+        assert_eq!(e.inventory.0.backpack.items.0.len(), 0);
+        assert!(e.server_state.0.deferred_gift_gear.is_empty());
+
+        let mut real = entry(0, 0);
+        let paid = arena_gift_bundle::walk(
+            rows,
+            &mut real,
+            &types,
+            &repair(),
+            counter(),
+            &mut InventoryChangeTracker::default(),
+        );
+        assert_eq!(paid.reward.items.len() as u64, gear_count(&def));
+        assert_eq!(real.inventory.0.backpack.items.0.len(), 10);
+        assert_eq!(
+            paid.reward.stackable_items.get(&BEACON_DECORATION),
+            Some(&2)
+        );
+    }
+
+    /// A nearly full backpack: the whole union is held to the event's 95 %
+    /// rule (114 of 120). The weapons, first in the feed's order, take the 2
+    /// free slots; the participation gift still pays its Beacons and files all
+    /// 8 armour pieces for the deferred payout.
+    #[test]
+    fn the_backpack_rule_holds_for_the_whole_bundle() {
+        let rows = happy_hour_rows();
+        let types = types_of(&rows);
+        let walk = arena_gift_bundle::preview(rows.clone(), &entry(112, 0), &types, &repair());
+        assert_eq!(walk.rows.len(), 3);
+        assert_eq!(gear_count(&walk.gift_def(Uuid::nil())), 2);
+
+        let mut real = entry(112, 0);
+        let paid = arena_gift_bundle::walk(
+            rows.clone(),
+            &mut real,
+            &types,
+            &repair(),
+            counter(),
+            &mut InventoryChangeTracker::default(),
+        );
+        assert_eq!(paid.reward.items.len(), 2);
+        assert_eq!(paid.held_back, 8);
+        assert_eq!(real.inventory.0.backpack.items.0.len(), 114);
+        let owed = &real.server_state.0.deferred_gift_gear;
+        assert_eq!(owed.iter().map(|d| d.quantity).sum::<u64>(), 8);
+        assert!(owed.iter().all(|d| d.gift_id == Uuid::from_u128(0xa)));
+
+        // One slot: the newest weapon joins, the other is left out and nothing
+        // of it is filed.
+        let mut real = entry(113, 0);
+        let paid = arena_gift_bundle::walk(
+            rows.clone(),
+            &mut real,
+            &types,
+            &repair(),
+            counter(),
+            &mut InventoryChangeTracker::default(),
+        );
+        assert_eq!(
+            paid.row_ids(),
+            vec![Uuid::from_u128(0xc), Uuid::from_u128(0xa)]
+        );
+        assert!(
+            real.server_state
+                .0
+                .deferred_gift_gear
+                .iter()
+                .all(|d| d.gift_id == Uuid::from_u128(0xa))
+        );
+
+        // No room at all: only the participation gift (its Beacons), under
+        // its own id — a lone gift keeps the banner it always had.
+        let walk = arena_gift_bundle::preview(rows, &entry(200, 0), &types, &repair());
+        assert_eq!(walk.row_ids(), vec![Uuid::from_u128(0xa)]);
+        assert_eq!(walk.advertised_id(), Some(Uuid::from_u128(0xa)));
+        assert_eq!(gear_count(&walk.gift_def(Uuid::nil())), 0);
+    }
+
+    /// The every-25th-fight weapon carries no rule: it joins the bundle however
+    /// full the backpack, as it was paid alone.
+    #[test]
+    fn the_monthly_weapon_joins_the_bundle() {
+        use crate::arena::arena_event::HAPPY_HOUR_2026_11_28 as E;
+        let line = serde_json::to_value(E.weapon_gift(Uuid::from_u128(2), 1)).unwrap();
+        let mut rows = happy_hour_rows();
+        rows.push(row_with_id(0xd, 25, line));
+        let types = types_of(&rows);
+        let walk = arena_gift_bundle::preview(rows, &entry(400, 0), &types, &repair());
+        assert_eq!(
+            walk.row_ids(),
+            vec![Uuid::from_u128(0xa), Uuid::from_u128(0xd)]
+        );
+        assert_eq!(
+            walk.reward.items.len(),
+            1,
+            "the monthly weapon; the armour is all filed"
+        );
+    }
+
+    /// Only a set of rows that hand something over is a gift: none, no banner.
+    #[test]
+    fn rows_with_nothing_to_hand_over_are_no_gift() {
+        let rows: Vec<_> = happy_hour_rows()
+            .into_iter()
+            .filter(|r| r.id != Uuid::from_u128(0xa))
+            .collect();
+        let types = types_of(&rows);
+        let walk = arena_gift_bundle::preview(rows, &entry(114, 0), &types, &repair());
+        assert!(walk.rows.is_empty());
+        assert_eq!(walk.advertised_id(), None);
+    }
+}
+
+/// The bundle claim against a real Postgres (tracker #658): the row locks, the
+/// `granted_at IS NULL` guard and the one-timestamp grant are SQL, so they are
+/// proved on SQL. Skips without `TEST_DATABASE_URL`.
+#[cfg(test)]
+mod arena_bundle_db_tests {
+    use super::*;
+    use crate::arena::arena_event::{BEACON_DECORATION, HAPPY_HOUR_2026_11_28 as E};
+    use actix_web::ResponseError;
+    use blades_lib::server_state::ServerState;
+    use blades_lib::user_data::{
+        Backpack, CompleteCharacter, CompleteInventory, Item, ItemPropertiesAll, Loadout, Treasury,
+    };
+    use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
+
+    const CHAR: Uuid = Uuid::from_u128(0xc4a7);
+    const USER: Uuid = Uuid::from_u128(0x05e7);
+    const ARMOR: Uuid = Uuid::from_u128(0x1063c3f9_1bbf_4962_b80d_fb9832075c1c);
+    const NOW: i64 = 1_795_900_000;
+
+    fn repair() -> blades_lib::features::repair::RepairData {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(dir.join(name)).expect(name)).expect(name)
+        };
+        blades_lib::features::repair::RepairData::from_json(
+            &read("item_durability.json"),
+            &read("repair_costs.json"),
+        )
+    }
+
+    /// Every template the Happy Hour gifts as gear, the Beacon as a decoration.
+    fn types() -> std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem> {
+        let mut lines = E.participation_gift();
+        for k in 1..=4 {
+            lines.push(E.weapon_gift(USER, k));
+        }
+        lines
+            .iter()
+            .map(|l| {
+                let kind = if l.item_template_id == BEACON_DECORATION {
+                    1
+                } else {
+                    3
+                };
+                (
+                    l.item_template_id,
+                    blades_lib::game_data::GameDataItem {
+                        name: String::new(),
+                        r#type: kind,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The schema the claim touches, in a fresh schema of its own: the real
+    /// arena-gift migration, and the character columns it reads and writes.
+    async fn schema(conn: &mut AsyncPgConnection, name: &str, local: bool) {
+        let set = if local { "SET LOCAL" } else { "SET" };
+        let mut stmts: Vec<String> = vec![
+            format!("CREATE SCHEMA {name}"),
+            format!("{set} search_path TO {name}"),
+            "CREATE TABLE users (id UUID PRIMARY KEY)".into(),
+            "CREATE TABLE characters (id UUID PRIMARY KEY, user_id UUID NOT NULL, \
+             character JSONB NOT NULL, wallet JSONB NOT NULL, inventory JSONB NOT NULL, \
+             server_state JSONB NOT NULL, source_alt_uuid UUID)"
+                .into(),
+        ];
+        const UP: &str =
+            include_str!("../../migrations/2026-10-16-000000-0000_add_arena_fight_gifts/up.sql");
+        let sql: String = UP
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        stmts.extend(
+            sql.split(';')
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+        );
+        for stmt in stmts {
+            diesel::sql_query(stmt).execute(conn).await.unwrap();
+        }
+    }
+
+    /// A tier-8 backpack (capacity 120, 114 at 95 %) holding `gear` items.
+    async fn character(conn: &mut AsyncPgConnection, gear: u64) {
+        let mut inventory = CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: Loadout::default(),
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 7,
+            treasury_version: 0,
+        };
+        for n in 0..gear {
+            inventory.backpack.items.0.insert(
+                Uuid::from_u128(0x5000 + u128::from(n)),
+                Item {
+                    item_template_id: ARMOR,
+                    grade: None,
+                    tempering_level: 0,
+                    durability: 325.0,
+                    properties: ItemPropertiesAll::default(),
+                    arcane_tier: None,
+                },
+            );
+        }
+        let character = CompleteCharacter {
+            inventory_level: 8,
+            ..CompleteCharacter::default()
+        };
+        diesel::sql_query("INSERT INTO users (id) VALUES ($1)")
+            .bind::<diesel::sql_types::Uuid, _>(USER)
+            .execute(conn)
+            .await
+            .unwrap();
+        diesel::sql_query(
+            "INSERT INTO characters (id, user_id, character, wallet, inventory, server_state) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(CHAR)
+        .bind::<diesel::sql_types::Uuid, _>(USER)
+        .bind::<diesel::sql_types::Jsonb, _>(serde_json::to_value(character).unwrap())
+        .bind::<diesel::sql_types::Jsonb, _>(
+            serde_json::to_value(CompleteWallet::default()).unwrap(),
+        )
+        .bind::<diesel::sql_types::Jsonb, _>(serde_json::to_value(inventory).unwrap())
+        .bind::<diesel::sql_types::Jsonb, _>(serde_json::to_value(ServerState::default()).unwrap())
+        .execute(conn)
+        .await
+        .unwrap();
+    }
+
+    /// Mint event gift `seq` (0 = participation, k = weapon k) as pending.
+    async fn mint(conn: &mut AsyncPgConnection, seq: i64) -> Uuid {
+        let id = Uuid::from_u128(0x6000 + seq as u128);
+        let item = if seq == 0 {
+            serde_json::to_value(E.participation_gift()).unwrap()
+        } else {
+            serde_json::to_value(E.weapon_gift(USER, seq)).unwrap()
+        };
+        diesel::sql_query(
+            "INSERT INTO arena_fight_gifts (id, user_id, character_id, milestone, item, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(id)
+        .bind::<diesel::sql_types::Uuid, _>(USER)
+        .bind::<diesel::sql_types::Uuid, _>(CHAR)
+        .bind::<diesel::sql_types::BigInt, _>(E.milestone(seq))
+        .bind::<diesel::sql_types::Jsonb, _>(item)
+        .bind::<diesel::sql_types::BigInt, _>(NOW - 100)
+        .execute(conn)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn economy(conn: &mut AsyncPgConnection) -> CharacterDbEntryEconomy {
+        economy_entry(conn, CHAR).await.unwrap()
+    }
+
+    async fn granted_at(conn: &mut AsyncPgConnection) -> Vec<Option<i64>> {
+        #[derive(diesel::QueryableByName)]
+        struct G {
+            #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+            granted_at: Option<i64>,
+        }
+        diesel::sql_query("SELECT granted_at FROM arena_fight_gifts ORDER BY milestone")
+            .load::<G>(conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|g| g.granted_at)
+            .collect()
+    }
+
+    /// What the feed advertises for this character now.
+    async fn advertised(conn: &mut AsyncPgConnection) -> Option<Uuid> {
+        let pending = arena_fight_gift::pending_for_live_alt(conn, CHAR)
+            .await
+            .unwrap();
+        let entry = economy(conn).await;
+        arena_gift_bundle::preview(pending, &entry, &types(), &repair()).advertised_id()
+    }
+
+    async fn claim(
+        conn: &mut AsyncPgConnection,
+        gift_id: Uuid,
+    ) -> Result<GiftClaimResponse, BladeApiError> {
+        claim_arena_bundle(conn, CHAR, USER, gift_id, &types(), &repair(), NOW).await
+    }
+
+    async fn fixture(gear: u64) -> Option<AsyncPgConnection> {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset; skipping");
+            return None;
+        };
+        let mut conn = AsyncPgConnection::establish(&url)
+            .await
+            .expect("TEST_DATABASE_URL unreachable");
+        conn.begin_test_transaction().await.unwrap();
+        schema(&mut conn, &format!("t{}", Uuid::new_v4().simple()), true).await;
+        character(&mut conn, gear).await;
+        Some(conn)
+    }
+
+    /// Two pending gifts are one gift under the bundle id; its claim grants
+    /// both under one timestamp, pays both, and is recorded under the bundle
+    /// id (and each row's). A second claim pays nothing.
+    #[tokio::test]
+    async fn one_claim_grants_every_row_of_the_bundle_once() {
+        let Some(mut conn) = fixture(0).await else {
+            return;
+        };
+        let a = mint(&mut conn, 0).await;
+        let b = mint(&mut conn, 1).await;
+        let id = advertised(&mut conn).await.unwrap();
+        assert_eq!(id, arena_gift_bundle::bundle_id(&[a, b]));
+
+        let paid = claim(&mut conn, id)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(paid.global_gift.global_gift_id, id);
+        assert_eq!(paid.reward.items.len(), 9, "8 armour pieces and the weapon");
+        assert_eq!(
+            paid.reward.stackable_items.get(&BEACON_DECORATION),
+            Some(&2)
+        );
+        assert_eq!(granted_at(&mut conn).await, vec![Some(NOW), Some(NOW)]);
+        let e = economy(&mut conn).await;
+        assert_eq!(e.inventory.0.backpack.items.0.len(), 9);
+        assert_eq!(e.inventory.0.backpack_version, 8);
+        for g in [id, a, b] {
+            assert_eq!(e.server_state.0.gift_claims.get(&g), Some(&1), "{g}");
+        }
+        assert_eq!(
+            advertised(&mut conn).await,
+            None,
+            "nothing left to advertise"
+        );
+
+        // Claimed: the view stays (claim count 1), a second claim is refused.
+        let granted = arena_fight_gift::granted_in_bundles(&mut conn, CHAR)
+            .await
+            .unwrap();
+        let view = arena_gift_bundle::claimed_bundle(&granted, id).unwrap();
+        assert_eq!(view.items.iter().map(|l| l.quantity).sum::<u64>(), 11);
+        let again = claim(&mut conn, id).await.err().unwrap();
+        assert_eq!(again.status_code(), StatusCode::CONFLICT);
+        assert_eq!(
+            economy(&mut conn).await.inventory.0.backpack.items.0.len(),
+            9,
+            "paid once"
+        );
+    }
+
+    /// A new row is a new gift: the old id no longer names the pending set, so
+    /// a client holding it is refused and nothing is paid.
+    #[tokio::test]
+    async fn a_third_row_changes_the_id() {
+        let Some(mut conn) = fixture(0).await else {
+            return;
+        };
+        let a = mint(&mut conn, 0).await;
+        let b = mint(&mut conn, 1).await;
+        let old = advertised(&mut conn).await.unwrap();
+        let c = mint(&mut conn, 2).await;
+        let new = advertised(&mut conn).await.unwrap();
+        assert_ne!(old, new);
+        assert_eq!(new, arena_gift_bundle::bundle_id(&[a, b, c]));
+        let refused = claim(&mut conn, old).await.err().unwrap();
+        assert_eq!(refused.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(granted_at(&mut conn).await, vec![None, None, None]);
+        claim(&mut conn, new).await.unwrap();
+        assert_eq!(granted_at(&mut conn).await, vec![Some(NOW); 3]);
+    }
+
+    /// A nearly full backpack: the claim pays what the event's 95 % rule
+    /// allows across the whole bundle and files the rest for the deferred
+    /// payout. Rows come newest weapon first (the feed's milestone order), so
+    /// the weapons take the free slots and the participation armour — always
+    /// in, for its Beacons — is what is filed.
+    #[tokio::test]
+    async fn a_full_backpack_defers_the_remainder() {
+        let Some(mut conn) = fixture(105).await else {
+            return;
+        };
+        let a = mint(&mut conn, 0).await;
+        let b = mint(&mut conn, 1).await;
+        let c = mint(&mut conn, 2).await;
+        let id = advertised(&mut conn).await.unwrap();
+        assert_eq!(id, arena_gift_bundle::bundle_id(&[a, b, c]));
+        let paid = claim(&mut conn, id).await.unwrap();
+        assert_eq!(
+            paid.reward.items.len(),
+            9,
+            "two weapons and 7 armour pieces, to 114"
+        );
+        assert_eq!(granted_at(&mut conn).await, vec![Some(NOW); 3]);
+        let e = economy(&mut conn).await;
+        assert_eq!(e.inventory.0.backpack.items.0.len(), 114);
+        let owed = &e.server_state.0.deferred_gift_gear;
+        assert_eq!(owed.iter().map(|d| d.quantity).sum::<u64>(), 1);
+        assert!(owed.iter().all(|d| d.gift_id == a));
+        assert_eq!(advertised(&mut conn).await, None);
+    }
+
+    /// A weapon with no room at all is left out of the bundle and stays
+    /// pending, offered again once there is room.
+    #[tokio::test]
+    async fn a_weapon_with_no_room_stays_pending() {
+        let Some(mut conn) = fixture(113).await else {
+            return;
+        };
+        let a = mint(&mut conn, 0).await;
+        let _b = mint(&mut conn, 1).await;
+        let c = mint(&mut conn, 2).await;
+        let id = advertised(&mut conn).await.unwrap();
+        assert_eq!(
+            id,
+            arena_gift_bundle::bundle_id(&[a, c]),
+            "one slot: the newest weapon"
+        );
+        claim(&mut conn, id).await.unwrap();
+        // Ordered by milestone: weapon 2, weapon 1, participation.
+        assert_eq!(
+            granted_at(&mut conn).await,
+            vec![Some(NOW), None, Some(NOW)]
+        );
+        let e = economy(&mut conn).await;
+        assert_eq!(
+            e.server_state
+                .0
+                .deferred_gift_gear
+                .iter()
+                .map(|d| d.quantity)
+                .sum::<u64>(),
+            8
+        );
+        assert_eq!(advertised(&mut conn).await, None, "no room: not offered");
+    }
+
+    /// Fewer free slots than the bundle's gear: the event armour fills the
+    /// backpack to 95 % and files the rest for the deferred payout, under its
+    /// own row; the every-25th-fight weapon (no rule) is paid regardless.
+    #[tokio::test]
+    async fn overflow_gear_is_filed_for_the_deferred_payout() {
+        let Some(mut conn) = fixture(112).await else {
+            return;
+        };
+        let a = mint(&mut conn, 0).await;
+        let m = Uuid::from_u128(0x6025);
+        diesel::sql_query(
+            "INSERT INTO arena_fight_gifts (id, user_id, character_id, milestone, item, created_at) \
+             VALUES ($1, $2, $3, 25, $4, $5)",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(m)
+        .bind::<diesel::sql_types::Uuid, _>(USER)
+        .bind::<diesel::sql_types::Uuid, _>(CHAR)
+        .bind::<diesel::sql_types::Jsonb, _>(serde_json::to_value(E.weapon_gift(USER, 1)).unwrap())
+        .bind::<diesel::sql_types::BigInt, _>(NOW - 100)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let id = advertised(&mut conn).await.unwrap();
+        assert_eq!(id, arena_gift_bundle::bundle_id(&[a, m]));
+        let paid = claim(&mut conn, id).await.unwrap();
+        assert_eq!(
+            paid.reward.items.len(),
+            3,
+            "2 armour pieces (to 114) and the weapon"
+        );
+        assert_eq!(
+            paid.reward.stackable_items.get(&BEACON_DECORATION),
+            Some(&2)
+        );
+        let e = economy(&mut conn).await;
+        assert_eq!(e.inventory.0.backpack.items.0.len(), 115);
+        let owed = &e.server_state.0.deferred_gift_gear;
+        assert_eq!(owed.iter().map(|d| d.quantity).sum::<u64>(), 6);
+        assert!(
+            owed.iter()
+                .all(|d| d.gift_id == a && d.payable_from_secs == E.closes_at_secs)
+        );
+        assert_eq!(granted_at(&mut conn).await, vec![Some(NOW), Some(NOW)]);
+    }
+
+    /// A row claimed singly (the legacy banner a client still caches) while a
+    /// bundle naming it is out: the single claim stands, the bundle is refused
+    /// without paying, and the row left over is offered under its own id.
+    #[tokio::test]
+    async fn a_row_claimed_singly_meanwhile_is_not_paid_twice() {
+        let Some(mut conn) = fixture(0).await else {
+            return;
+        };
+        let a = mint(&mut conn, 0).await;
+        let b = mint(&mut conn, 1).await;
+        let id = advertised(&mut conn).await.unwrap();
+        assert!(
+            arena_fight_gift::mark_granted(&mut conn, a, NOW - 5)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            claim(&mut conn, id).await.err().unwrap().status_code(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            economy(&mut conn).await.inventory.0.backpack.items.0.len(),
+            0
+        );
+        assert_eq!(
+            advertised(&mut conn).await,
+            Some(b),
+            "the lone row keeps its own id"
+        );
+        // A single grant is no bundle.
+        let granted = arena_fight_gift::granted_in_bundles(&mut conn, CHAR)
+            .await
+            .unwrap();
+        assert!(granted.is_empty());
+    }
+
+    /// Two claims of the same bundle at once, on two connections: the second
+    /// waits on the row locks and, once the first commits, pays nothing.
+    #[tokio::test]
+    async fn racing_claims_pay_once() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset; skipping");
+            return;
+        };
+        let name = format!("t{}", Uuid::new_v4().simple());
+        let mut first = AsyncPgConnection::establish(&url).await.unwrap();
+        schema(&mut first, &name, false).await;
+        character(&mut first, 0).await;
+        let a = mint(&mut first, 0).await;
+        let b = mint(&mut first, 1).await;
+        let id = arena_gift_bundle::bundle_id(&[a, b]);
+        let mut second = AsyncPgConnection::establish(&url).await.unwrap();
+        second
+            .batch_execute(&format!("SET search_path TO {name}"))
+            .await
+            .unwrap();
+
+        first.batch_execute("BEGIN").await.unwrap();
+        claim(&mut first, id).await.unwrap();
+        let racer = tokio::spawn(async move {
+            second.batch_execute("BEGIN").await.unwrap();
+            let result = claim(&mut second, id).await.map(|r| r.reward.items.len());
+            second.batch_execute("COMMIT").await.unwrap();
+            result.map_err(|e| e.status_code())
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !racer.is_finished(),
+            "the second claim waits on the row locks"
+        );
+        first.batch_execute("COMMIT").await.unwrap();
+        let second_result = racer.await.unwrap();
+
+        let paid = economy(&mut first).await.inventory.0.backpack.items.0.len();
+        let rows = granted_at(&mut first).await;
+        first
+            .batch_execute(&format!("DROP SCHEMA {name} CASCADE"))
+            .await
+            .unwrap();
+        assert_eq!(second_result, Err(StatusCode::CONFLICT));
+        assert_eq!(paid, 9, "paid once");
+        assert_eq!(rows, vec![Some(NOW), Some(NOW)]);
     }
 }
