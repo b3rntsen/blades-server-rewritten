@@ -4,10 +4,10 @@
 -- request from alt B closed alt A's, alt B collected what was donated to alt A,
 -- and alt B's client listed alt A's request as its own.
 --
--- requester_alt_key is the alt that posted the request
--- (COALESCE(characters.source_alt_uuid, characters.id) at creation, the key the
--- guild seats and `alt_member_ids` use). NULL = a request from before this
--- column: it keeps today's behaviour and belongs to whichever alt is played.
+-- requester_alt_key is the alt that posted the request (characters.source_alt_uuid
+-- at creation; for an unlabelled row it is filled when that alt is next left,
+-- with the key guild seats and `alt_member_ids` use). NULL = the alt being
+-- played, which is also how every request from before this column reads.
 --
 -- Idempotent: the server also runs this file at startup
 -- (guild::ensure_exchange_alt_column), so a binary that lands before the

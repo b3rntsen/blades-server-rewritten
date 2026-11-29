@@ -8889,6 +8889,30 @@ mod tests {
                 assert_eq!(collect(&mut c, cid).await, vec![], "paid once");
             }
 
+            /// A request posted while the row had no alt label stays the played
+            /// alt's when the row gets its label without a switch (an import of
+            /// the same character arriving with its alt id): it is not filed
+            /// under the bare row id, which nothing would answer to afterwards.
+            #[tokio::test]
+            async fn a_request_from_an_unlabelled_row_survives_the_label_arriving() {
+                use crate::guild::{collect_for_tests, post_exchange_for_tests};
+                let mut c = db!();
+                let (cid, uid) = seed_character_on_alt(&mut c, "Aran", 40, 0, None).await;
+                guilds(&mut c).await;
+                let item = Uuid::new_v4();
+                let id = post_exchange_for_tests(&mut c, "ga", uid, cid, item).await;
+                sql(
+                    &mut c,
+                    &format!(
+                        "UPDATE guild_exchanges SET donation_sum = 5 WHERE id = '{id}'; \
+                         UPDATE characters SET source_alt_uuid = '{}' WHERE id = '{cid}'",
+                        Uuid::new_v4()
+                    ),
+                )
+                .await;
+                assert_eq!(collect_for_tests(&mut c, cid).await, vec![(item, 5)]);
+            }
+
             /// A version that parked its requests before #667 still brings them
             /// back, and they are filed under that alt when it is next left.
             #[tokio::test]

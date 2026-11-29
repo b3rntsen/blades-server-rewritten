@@ -3788,10 +3788,11 @@ struct GuildExchangeRow {
     redeemed_amount: i64,
     /// The alt that posted the request (tracker #667): the account's one
     /// `characters` row is shared by every alt, so `requester_character_id`
-    /// alone cannot tell them apart. `COALESCE(source_alt_uuid, id)` of the row
-    /// at creation — the key guild seats and `alt_member_ids` use. NULL for a
-    /// request from before the column: it belongs to whichever alt is played,
-    /// exactly as every request did before ([`AltScope`]).
+    /// alone cannot tell them apart. The row's `source_alt_uuid` at creation —
+    /// the key guild seats and `alt_member_ids` use. NULL (an unlabelled row,
+    /// or a request from before the column): the alt being played, exactly as
+    /// every request read before ([`AltScope`]); `park_alt_seat` fills it in
+    /// when that alt is left.
     requester_alt_key: Option<Uuid>,
 }
 
@@ -3872,15 +3873,42 @@ async fn current_requesters(
         .collect())
 }
 
-/// The alt the character row is playing (`COALESCE(source_alt_uuid, id)`).
-async fn played_alt_key(
+/// The label of the alt the character row is playing (`source_alt_uuid`),
+/// what a new request is filed under. `None` for an unlabelled row: such a
+/// request stays "the played alt's" (NULL) until the alt is left, when
+/// `park_alt_seat` files it under the key the alt goes by from then on — a
+/// row id stored now would strand the request once the row gets a label
+/// without a switch (an import of the same character with its alt id).
+async fn alt_label(
     conn: &mut AsyncPgConnection,
     character_id: Uuid,
 ) -> Result<Option<Uuid>, BladeApiError> {
-    Ok(current_requesters(conn, &[character_id])
-        .await?
-        .get(&character_id)
-        .map(|&(_, alt)| alt))
+    use crate::schema::characters::dsl as c;
+    Ok(c::characters
+        .filter(c::id.eq(character_id))
+        .select(c::source_alt_uuid)
+        .first::<Option<Uuid>>(conn)
+        .await
+        .optional()?
+        .flatten())
+}
+
+/// The alt the character row is playing (`COALESCE(source_alt_uuid, id)`),
+/// read under a row lock so a concurrent switch cannot change it between the
+/// read and the payout.
+async fn played_alt_key_locked(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+) -> Result<Option<Uuid>, BladeApiError> {
+    use crate::schema::characters::dsl as c;
+    Ok(c::characters
+        .filter(c::id.eq(character_id))
+        .select((c::id, c::source_alt_uuid))
+        .for_no_key_update()
+        .first::<(Uuid, Option<Uuid>)>(conn)
+        .await
+        .optional()?
+        .map(|(id, alt)| alt.unwrap_or(id)))
 }
 
 /// Load economy entry for the session character (must be owned by the session user).
@@ -4801,7 +4829,6 @@ pub async fn create_exchange(
     };
     let (requested_amount, max_donation_amount) = request_amounts(item_template_id, town_level)
         .ok_or_else(|| BladeApiError::new(StatusCode::BAD_REQUEST, GUILD_SERVICE_ID, 15))?;
-    let played = played_alt_key(&mut conn, character_id).await?;
     let ts = now_secs();
     let row = GuildExchangeRow {
         id: Uuid::new_v4().to_string(),
@@ -4816,12 +4843,13 @@ pub async fn create_exchange(
         creation_time: ts,
         redeemed: false,
         redeemed_amount: 0,
-        requester_alt_key: played,
+        requester_alt_key: None, // set by `post_request`
     };
     let row = conn
         .transaction(move |conn| {
+            let mut row = row;
             async move {
-                post_request(conn, &row).await?;
+                post_request(conn, &mut row).await?;
                 let mut entry = load_economy(conn, character_id, user_id).await?;
                 entry.character.0.last_guild_exchange_request_time = ts.max(0) as u64;
                 write_economy(conn, entry).await?;
@@ -4836,19 +4864,18 @@ pub async fn create_exchange(
 }
 
 /// Put a request on the board, closing the posting alt's previous one.
+/// The request is filed under the played alt's label, read under the row
+/// lock so a concurrent switch cannot file it under the alt that comes next.
 async fn post_request(
     conn: &mut AsyncPgConnection,
-    row: &GuildExchangeRow,
+    row: &mut GuildExchangeRow,
 ) -> Result<(), BladeApiError> {
-    close_open_requests(
-        conn,
-        row.requester_character_id,
-        AltScope::played(row.requester_alt_key),
-    )
-    .await?;
+    let played = played_alt_key_locked(conn, row.requester_character_id).await?;
+    row.requester_alt_key = alt_label(conn, row.requester_character_id).await?;
+    close_open_requests(conn, row.requester_character_id, AltScope::played(played)).await?;
     use crate::schema::guild_exchanges;
     diesel::insert_into(guild_exchanges::table)
-        .values(row)
+        .values(&*row)
         .execute(conn)
         .await?;
     Ok(())
@@ -4877,9 +4904,10 @@ pub(crate) async fn post_exchange_for_tests(
         creation_time: now_secs(),
         redeemed: false,
         redeemed_amount: 0,
-        requester_alt_key: played_alt_key(conn, character_id).await.unwrap(),
+        requester_alt_key: None,
     };
-    post_request(conn, &row).await.unwrap();
+    let mut row = row;
+    post_request(conn, &mut row).await.unwrap();
     row.id
 }
 
@@ -4936,7 +4964,7 @@ pub(crate) async fn collect_for_tests(
     conn: &mut AsyncPgConnection,
     character_id: Uuid,
 ) -> Vec<(Uuid, i64)> {
-    let played = played_alt_key(conn, character_id).await.unwrap();
+    let played = played_alt_key_locked(conn, character_id).await.unwrap();
     collect_unpaid_donations(conn, character_id, AltScope::played(played))
         .await
         .unwrap()
@@ -5413,7 +5441,7 @@ pub async fn redeem_exchange(
 
     conn.transaction(move |conn| {
         async move {
-            let played = played_alt_key(conn, character_id).await?;
+            let played = played_alt_key_locked(conn, character_id).await?;
             let payouts =
                 collect_unpaid_donations(conn, character_id, AltScope::played(played)).await?;
 
