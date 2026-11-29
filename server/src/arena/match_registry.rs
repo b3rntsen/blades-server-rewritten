@@ -778,20 +778,25 @@ impl MatchRegistry {
         target: Uuid,
         now: Instant,
     ) -> Option<Uuid> {
-        // Barred when its ENet CONNECT arrived: holds for that peer's lifetime.
-        let barred_at_connect = self.connect_bar.lock().unwrap().get(&addr).copied();
-        if let Some(bar) = barred_at_connect.filter(|bar| *bar != target) {
-            return Some(bar);
-        }
+        let barred_at_connect = self
+            .connect_bar
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .copied()
+            .filter(|bar| *bar != target);
         let mut owners = self.addr_owner.lock().unwrap();
-        let entry = owners.get_mut(&addr)?;
-        let (owner, at) = *entry;
-        let stale = owner != target && still_bars(matches, owner, at, now);
-        if stale {
-            // A socket that keeps dialling in as a stale one stays barred.
+        let entry = owners.get_mut(&addr);
+        let by_owner = entry.as_ref().and_then(|&&mut (owner, at)| {
+            (owner != target && still_bars(matches, owner, at, now)).then_some(owner)
+        });
+        let refused = by_owner.or(barred_at_connect);
+        if let (Some(_), Some(entry)) = (refused, entry) {
+            // A socket that keeps dialling in as a stale one stays barred, whichever
+            // rule refused it this time.
             entry.1 = now;
         }
-        stale.then_some(owner)
+        refused
     }
 
     /// Test seam: pretend `addr` left its match `by` earlier than recorded (#681).
@@ -3913,8 +3918,10 @@ mod tests {
         assert!(reg.recheck_reconnects().is_empty());
         assert!(reg.is_active(&live));
 
-        // Once that ENet peer is gone, a NEW connect on the port is judged afresh.
+        // The connect bar dies with that ENet peer; the refusal above refreshed the
+        // address bar, so only once THAT lapses is a new connect on the port free.
         reg.forget_connect(&previous);
+        reg.age_addr_owner_for_test(previous, STALE_SOCKET_TTL);
         assert!(reg.note_connect(previous, S681_DATA).is_some());
     }
 
@@ -3976,5 +3983,23 @@ mod tests {
             );
             assert!(reg.is_active(&live));
         }
+    }
+
+    /// A zombie refused by its CONNECT-time bar, that then reconnects as a new ENet
+    /// peer, is judged by the address bar; every refusal must have refreshed it.
+    #[test]
+    fn a_zombie_refused_by_its_connect_bar_keeps_the_address_barred() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (previous, live, next) = s681_previous_then_next(&reg);
+        let account = Uuid::new_v4();
+        reg.set_slot_accounts(next, &[Some(account)]);
+        assert!(reg.note_connect(previous, S681_DATA).is_none());
+        reg.age_addr_owner_for_test(previous, STALE_SOCKET_TTL - Duration::from_secs(1));
+        reg.note_account_ip(account, "10.1.2.3".parse().unwrap());
+        assert!(reg.recheck_reconnects().is_empty());
+        reg.age_addr_owner_for_test(previous, Duration::from_secs(2));
+        reg.forget_connect(&previous);
+        assert!(reg.note_connect(previous, S681_DATA).is_none());
+        assert!(reg.is_active(&live));
     }
 }
