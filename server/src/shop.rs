@@ -827,6 +827,10 @@ pub async fn buy_from_shop(
 // `server_state.shops` is ever written, and only when the visit rolled a new
 // catalog. The owner's row is loaded first (owner, then visitor) so a buy in each
 // other's towns at the same instant cannot deadlock on row locks.
+//
+// The owner may be a guildmate's alt that is not being played (report #661):
+// it has no row, only versions, and nothing is written to it — its catalog is
+// computed the same for every visit instead (see [`parked_live_window`]).
 
 /// The `social` envelope retail wraps a visited shop in.
 #[derive(Serialize)]
@@ -860,17 +864,35 @@ struct SocialBuyResponse {
     town: Option<Value>,
 }
 
-/// Load another player's character row. Unlike [`load_owned`] the caller is NOT
-/// the owner, so there is no `user_id` ownership filter — the pair in the URL is
+/// Whose merchant a visitor walked into.
+enum VisitedOwner {
+    /// A character being played: its row, locked (owner before visitor).
+    Live(CharacterDbEntryShop),
+    /// A guildmate's alt that is not being played (report #661). Every alt keeps
+    /// its guild seat while parked (owner decision d125), so the roster lists it
+    /// under its member id — the id the client then sends as BOTH the user and
+    /// the character id — and its town is visited as its newest version (see
+    /// `social::get_social_town`). It has no `characters` row, and a visit never
+    /// writes to its versions.
+    Parked {
+        member_id: Uuid,
+        town: Option<Value>,
+        shops: HashMap<Uuid, MerchantWindow>,
+    },
+}
+
+/// Load the owner of a visited merchant. Unlike [`load_owned`] the caller is NOT
+/// the owner, so there is no session ownership filter — the pair in the URL is
 /// the filter, which is also what stops a visitor naming a character that is not
-/// the user they claim to be visiting.
-async fn load_other(
+/// the user they claim to be visiting. A pair that is no live character but a
+/// parked alt's member id (`user == character`) is that alt.
+async fn load_visited_owner(
     conn: &mut diesel_async::AsyncPgConnection,
     character_id: Uuid,
     user_id: Uuid,
-) -> Result<CharacterDbEntryShop, BladeApiError> {
+) -> Result<VisitedOwner, BladeApiError> {
     use crate::schema::characters;
-    characters::table
+    let live = characters::table
         .filter(characters::id.eq(character_id))
         .filter(characters::user_id.eq(user_id))
         .select(CharacterDbEntryShop::as_select())
@@ -878,8 +900,29 @@ async fn load_other(
         .load(conn)
         .await?
         .into_iter()
-        .next()
-        .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))
+        .next();
+    if let Some(row) = live {
+        return Ok(VisitedOwner::Live(row));
+    }
+    if character_id == user_id {
+        if let Some(v) = crate::social::shop_version_of_member(conn, user_id).await? {
+            let shops = serde_json::from_value::<ServerState>(v.server_state)
+                .map(|s| s.shops)
+                .unwrap_or_else(|e| {
+                    log::warn!(
+                        "[shop] parked alt {user_id}: server_state unreadable ({e}); \
+                         its merchants roll afresh"
+                    );
+                    HashMap::new()
+                });
+            return Ok(VisitedOwner::Parked {
+                member_id: user_id,
+                town: v.town,
+                shops,
+            });
+        }
+    }
+    Err(BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))
 }
 
 /// Where a visitor's window on `owner_character_id`'s merchant `shop_id` is kept in
@@ -919,6 +962,85 @@ fn owners_live_window<'a>(
         prune_stale_shops(shops, now);
     }
     (&shops[&shop_id], !live)
+}
+
+/// The catalog a parked alt's merchant `shop_id` offers right now (report #661).
+///
+/// The alt's own window, if the one it was parked with is still live. Otherwise
+/// the catalog its building rolls for the current window — computed, never
+/// stored: the window starts on a multiple of the merchant's own refresh period
+/// and its catalog id is derived from (alt, shop, start), and the roll is a
+/// function of shop, building and start alone, so every visitor (and every
+/// request of one visit, which keeps the visitor's ledger on it) gets the same
+/// catalog, as #364 requires, without anything being written to the alt.
+///
+/// `roll(start)` is [`window_for`] with no previous window, rolling at `start`.
+fn parked_live_window(
+    member_id: Uuid,
+    shops: &HashMap<Uuid, MerchantWindow>,
+    shop_id: Uuid,
+    now: i64,
+    roll: impl Fn(i64) -> MerchantWindow,
+) -> MerchantWindow {
+    if let Some(own) = shops.get(&shop_id).filter(|w| w.is_live(now)) {
+        let mut w = own.clone();
+        w.expire_buybacks(now);
+        return w;
+    }
+    // The building's refresh period: a roll at 0 expires exactly one period in.
+    let probe = roll(0);
+    let period = (probe.expiration_ms - probe.start_ms).max(1_000);
+    let start = now - now.rem_euclid(period);
+    let mut w = roll(start);
+    w.catalog_id = parked_catalog_id(member_id, shop_id, start);
+    w
+}
+
+/// A catalog id that is the same for every computation of one parked merchant's
+/// window, and different for every other merchant, alt or window.
+fn parked_catalog_id(member_id: Uuid, shop_id: Uuid, start_ms: i64) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"newblades/parked-alt-catalog");
+    h.update(member_id.as_bytes());
+    h.update(shop_id.as_bytes());
+    h.update(start_ms.to_be_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::new_v8(bytes)
+}
+
+/// The catalog a visitor sees at `owner`'s merchant, and whether it was rolled
+/// onto a live owner's row (which the caller must then persist). A parked owner
+/// is only ever read.
+fn visited_catalog(
+    globals: &ServerGlobal,
+    owner: &mut VisitedOwner,
+    shop_id: Uuid,
+    now: i64,
+) -> (MerchantWindow, bool) {
+    match owner {
+        VisitedOwner::Live(row) => {
+            let (shared, rolled) = owners_live_window(row, shop_id, now, |b, prev| {
+                window_for(globals, shop_id, b, prev, now, false)
+            });
+            (shared.clone(), rolled)
+        }
+        VisitedOwner::Parked {
+            member_id,
+            town,
+            shops,
+        } => {
+            let building = town
+                .as_ref()
+                .and_then(|t| find_building_type_level(t, shop_id));
+            let w = parked_live_window(*member_id, shops, shop_id, now, |start| {
+                window_for(globals, shop_id, building, None, start, false)
+            });
+            (w, false)
+        }
+    }
 }
 
 /// The window `visitor` trades against at `owner_character_id`'s merchant: the
@@ -1004,15 +1126,15 @@ pub async fn open_social_shop(
             if owner_character_id == visitor_character_id {
                 return Err(BladeApiError::new(StatusCode::BAD_REQUEST, 20000, 5));
             }
-            let mut owner = load_other(&mut conn, owner_character_id, owner_user_id).await?;
+            let mut owner =
+                load_visited_owner(&mut conn, owner_character_id, owner_user_id).await?;
             let mut visitor = load_owned(&mut conn, visitor_character_id, user_id).await?;
-            let (shared, rolled) = owners_live_window(&mut owner, shop_id, now, |b, prev| {
-                window_for(&globals, shop_id, b, prev, now, false)
-            });
-            let window = visited_window_mut(owner_character_id, shared, &mut visitor, shop_id, now);
+            let (shared, rolled) = visited_catalog(&globals, &mut owner, shop_id, now);
+            let window =
+                visited_window_mut(owner_character_id, &shared, &mut visitor, shop_id, now);
             let wire = window_to_wire(shop_id, window);
-            if rolled {
-                write_server_state(&mut conn, owner.id, owner.server_state).await?;
+            if let (true, VisitedOwner::Live(row)) = (rolled, owner) {
+                write_server_state(&mut conn, row.id, row.server_state).await?;
             }
             write_back(&mut conn, visitor).await?;
 
@@ -1052,16 +1174,15 @@ pub async fn buy_from_social_shop(
             if owner_character_id == visitor_character_id {
                 return Err(BladeApiError::new(StatusCode::BAD_REQUEST, 20000, 5));
             }
-            let mut owner = load_other(&mut conn, owner_character_id, owner_user_id).await?;
+            let mut owner =
+                load_visited_owner(&mut conn, owner_character_id, owner_user_id).await?;
             let mut visitor = load_owned(&mut conn, visitor_character_id, user_id).await?;
 
-            let (shared, rolled) = owners_live_window(&mut owner, shop_id, now, |b, prev| {
-                window_for(&globals, shop_id, b, prev, now, false)
-            });
+            let (shared, rolled) = visited_catalog(&globals, &mut owner, shop_id, now);
             let mut window =
-                visited_window_mut(owner_character_id, shared, &mut visitor, shop_id, now).clone();
-            if rolled {
-                write_server_state(&mut conn, owner.id, owner.server_state).await?;
+                visited_window_mut(owner_character_id, &shared, &mut visitor, shop_id, now).clone();
+            if let (true, VisitedOwner::Live(row)) = (rolled, owner) {
+                write_server_state(&mut conn, row.id, row.server_state).await?;
             }
             let mut tracker = InventoryChangeTracker::default();
             // The prestige is the BUYER's: it goes into the visitor's own town.
@@ -1817,6 +1938,112 @@ mod tests {
         )
     }
 
+    // ── #661: a parked alt's merchants are visited as its newest version ──
+
+    /// `window_for`'s contract for a parked alt: a roll is a function of its
+    /// start alone (shop, building and start seed every part of the catalog in
+    /// production) — except the catalog id, which `window_for` mints fresh.
+    fn parked_roll(period: i64) -> impl Fn(i64) -> MerchantWindow {
+        move |start| MerchantWindow {
+            catalog_id: Uuid::new_v4(),
+            template_id: Uuid::from_u128(0x661),
+            start_ms: start,
+            expiration_ms: start + period,
+            bundles: vec![(RING, 1), (GEM, (start / 1_000) as u64 % 997 + 1)],
+            wallet_gold: 1_000,
+            ..Default::default()
+        }
+    }
+
+    /// THE BUG (#661): every visit to a parked guildmate alt's merchant must show
+    /// the same live catalog — to every visitor and to every request of one visit
+    /// — although nothing is stored on the alt.
+    #[test]
+    fn a_parked_alts_merchant_shows_one_live_catalog_per_window() {
+        let (alt, shop) = (Uuid::from_u128(0xa17), Uuid::from_u128(0x5409));
+        let period = 36_000_000;
+        let none = HashMap::new();
+        let now = 1_780_000_123_456;
+
+        let first = parked_live_window(alt, &none, shop, now, parked_roll(period));
+        assert!(first.is_live(now), "the catalog a visitor gets is live");
+        assert_eq!(first.start_ms % period, 0, "windows start on the period");
+        let again = parked_live_window(alt, &none, shop, now + 60_000, parked_roll(period));
+        assert_eq!(
+            catalog_of(&first),
+            catalog_of(&again),
+            "same window, same catalog"
+        );
+        let last_ms = first.expiration_ms - 1;
+        let late = parked_live_window(alt, &none, shop, last_ms, parked_roll(period));
+        assert_eq!(catalog_of(&first), catalog_of(&late));
+
+        let next = parked_live_window(alt, &none, shop, first.expiration_ms, parked_roll(period));
+        assert!(next.is_live(first.expiration_ms));
+        assert_ne!(
+            next.catalog_id, first.catalog_id,
+            "a new window is a new catalog"
+        );
+
+        let other_alt = parked_live_window(
+            Uuid::from_u128(0xb17),
+            &none,
+            shop,
+            now,
+            parked_roll(period),
+        );
+        let other_shop = parked_live_window(
+            alt,
+            &none,
+            Uuid::from_u128(0x540a),
+            now,
+            parked_roll(period),
+        );
+        assert_ne!(other_alt.catalog_id, first.catalog_id);
+        assert_ne!(other_shop.catalog_id, first.catalog_id);
+    }
+
+    /// A merchant whose window was still live when the alt was parked shows that
+    /// window, exactly as the alt left it.
+    #[test]
+    fn a_parked_alts_live_window_is_shown_as_it_was_left() {
+        let (alt, shop) = (Uuid::from_u128(0xa17), Uuid::from_u128(0x5409));
+        let now = 1_780_000_000_000;
+        let own = stocked_window(now - 3_600_000);
+        let shops = HashMap::from([(shop, own.clone())]);
+        let seen = parked_live_window(alt, &shops, shop, now, parked_roll(36_000_000));
+        assert_eq!(catalog_of(&seen), catalog_of(&own));
+
+        // Expired: the alt's old window is not resurrected.
+        let later = own.expiration_ms + 1;
+        let seen = parked_live_window(alt, &shops, shop, later, parked_roll(36_000_000));
+        assert_ne!(seen.catalog_id, own.catalog_id);
+        assert!(seen.is_live(later));
+    }
+
+    /// The purchase is the second request of a visit. The visitor's ledger is kept
+    /// only while the catalog id is the same, so a recomputed catalog that minted a
+    /// fresh id would let a visitor buy the same stock again and again.
+    #[test]
+    fn a_visitors_purchases_at_a_parked_alts_merchant_stick() {
+        let (alt, shop) = (Uuid::from_u128(0xa17), Uuid::from_u128(0x5409));
+        let none = HashMap::new();
+        let now = 1_780_000_000_000;
+        let mut visitor = shop_entry(Uuid::new_v4(), 4, 20);
+
+        let shared = parked_live_window(alt, &none, shop, now, parked_roll(36_000_000));
+        let window = visited_window_mut(alt, &shared, &mut visitor, shop, now);
+        assert_eq!(book_sale(window, RING, 1, 100, GOLD), 1);
+
+        let shared = parked_live_window(alt, &none, shop, now + 5_000, parked_roll(36_000_000));
+        let window = visited_window_mut(alt, &shared, &mut visitor, shop, now + 5_000);
+        assert_eq!(
+            window.sales.get(&RING).copied(),
+            Some(1),
+            "the ring stays sold"
+        );
+    }
+
     /// THE BUG (#364): two guildmates in the same town were shown different wares,
     /// so "town X has powerful soul gems" was useless advice. Retail showed every
     /// visitor the same catalog.
@@ -2494,5 +2721,120 @@ mod report353_merchant_prestige {
         let start = src.find("fn buy_bundles(").unwrap();
         let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
         assert!(body.contains("grant.town_xp.saturating_mul(qty)"));
+    }
+}
+
+/// #661 against Postgres: a parked alt's member id resolves to its newest
+/// version for the visited-merchant routes, and nothing else does.
+#[cfg(test)]
+mod report661_parked_owner_db {
+    use super::*;
+    use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+
+    async fn fixture() -> Option<AsyncPgConnection> {
+        let Some(url) = std::env::var("TEST_DATABASE_URL").ok() else {
+            eprintln!("SKIP: TEST_DATABASE_URL unset — #661 parked-alt merchant NOT verified");
+            return None;
+        };
+        let mut conn = AsyncPgConnection::establish(&url)
+            .await
+            .expect("TEST_DATABASE_URL is set but unreachable");
+        conn.begin_test_transaction().await.unwrap();
+        let schema = format!("t{}", Uuid::new_v4().simple());
+        for stmt in [
+            format!("CREATE SCHEMA {schema}"),
+            format!("SET LOCAL search_path TO {schema}"),
+            "CREATE TABLE characters (id UUID PRIMARY KEY, user_id UUID NOT NULL, \
+                 character JSONB NOT NULL, wallet JSONB NOT NULL DEFAULT '[]', \
+                 inventory JSONB NOT NULL, town JSONB, server_state JSONB NOT NULL DEFAULT '{}')"
+                .into(),
+            "CREATE TABLE character_versions (id UUID PRIMARY KEY, character_id UUID NOT NULL, \
+                 user_id UUID NOT NULL, source_alt_uuid UUID, name TEXT NOT NULL DEFAULT '', \
+                 level INTEGER NOT NULL DEFAULT 0, town JSONB, \
+                 server_state JSONB NOT NULL DEFAULT '{}', saved_at BIGINT NOT NULL)"
+                .into(),
+            crate::guild::ALT_IDS_TEST_DDL.into(),
+        ] {
+            diesel::sql_query(stmt).execute(&mut conn).await.unwrap();
+        }
+        Some(conn)
+    }
+
+    #[tokio::test]
+    async fn a_parked_alts_member_id_visits_as_its_newest_version() {
+        let Some(mut c) = fixture().await else { return };
+        let (account, live_char) = (Uuid::new_v4(), Uuid::new_v4());
+        let (alt, member) = (Uuid::new_v4(), Uuid::new_v4());
+        let shop = Uuid::new_v4();
+        use blades_lib::user_data::{
+            Backpack, CompleteCharacter, CompleteInventory, Loadout, Treasury,
+        };
+        let character = serde_json::to_value(CompleteCharacter::default()).unwrap();
+        let inventory = serde_json::to_value(CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: Loadout::default(),
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 0,
+            treasury_version: 0,
+        })
+        .unwrap();
+        let window = serde_json::to_value(MerchantWindow {
+            catalog_id: Uuid::new_v4(),
+            expiration_ms: i64::MAX,
+            ..Default::default()
+        })
+        .unwrap();
+        let stmts = [
+            format!(
+                "INSERT INTO characters (id, user_id, character, inventory) \
+                 VALUES ('{live_char}', '{account}', '{character}', '{inventory}')"
+            ),
+            // Ivan, parked twice: the newer version is the one visited.
+            format!(
+                "INSERT INTO character_versions (id, character_id, user_id, source_alt_uuid, \
+                     town, server_state, saved_at) VALUES \
+                 ('{}', '{live_char}', '{account}', '{alt}', '{{\"name\":\"old\"}}', '{{}}', 1), \
+                 ('{}', '{live_char}', '{account}', '{alt}', '{{\"name\":\"Ivantown\"}}', \
+                  '{{\"shops\":{{\"{shop}\":{window}}}}}', 2)",
+                Uuid::new_v4(),
+                Uuid::new_v4()
+            ),
+            format!(
+                "INSERT INTO alt_member_ids (member_id, user_id, alt_key, character_id) \
+                 VALUES ('{member}', '{account}', '{alt}', '{live_char}')"
+            ),
+        ];
+        for stmt in stmts {
+            diesel::sql_query(stmt).execute(&mut c).await.unwrap();
+        }
+
+        match load_visited_owner(&mut c, member, member).await.unwrap() {
+            VisitedOwner::Parked {
+                member_id,
+                town,
+                shops,
+            } => {
+                assert_eq!(member_id, member);
+                assert_eq!(town.unwrap()["name"], "Ivantown", "the newest version");
+                assert!(
+                    shops.contains_key(&shop),
+                    "with the windows it was parked with"
+                );
+            }
+            VisitedOwner::Live(_) => panic!("a member id is not a live character"),
+        }
+        assert!(matches!(
+            load_visited_owner(&mut c, live_char, account).await.unwrap(),
+            VisitedOwner::Live(ref row) if row.id == live_char
+        ));
+        for (character, user) in [
+            (member, account),
+            (Uuid::new_v4(), Uuid::new_v4()),
+            (account, account),
+        ] {
+            let err = load_visited_owner(&mut c, character, user).await.err();
+            assert!(err.is_some(), "({character}, {user}) must not resolve");
+        }
     }
 }
