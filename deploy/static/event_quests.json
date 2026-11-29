@@ -20152,35 +20152,35 @@
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
      }
     }
@@ -20198,7 +20198,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
       },
       "townXp": 0
@@ -20210,7 +20210,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 5400
       },
       "townXp": 0
@@ -20222,7 +20222,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 10800
       },
       "townXp": 0
@@ -20234,7 +20234,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 11,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 21,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 18900
       },
       "townXp": 0
@@ -20246,7 +20246,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 32,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 32400
       },
       "stackableItems": {
@@ -20266,7 +20266,8 @@
     "name": "EQ40 Season of the Witch",
     "questResolvedBy": "parsed.json quests[] \u2014 unique match on BOTH the objective uuid and the dungeon uuid of the APK's quests.json entry for this event",
     "copiedFrom": "5675e806-8842-4791-870f-d8558ba035ec",
-    "note": "This event was retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table \u2014 wire rewards, granting tiers and final reward \u2014 is copied verbatim from the retail template named in copiedFrom, which carries the modal Sigil ladder (14 of 39 events) and 700 XP a step. Only the quest, the objective and the calendar window are ours. Report #189."
+    "note": "This event was retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table \u2014 wire rewards, granting tiers and final reward \u2014 is copied verbatim from the retail template named in copiedFrom, which carries the modal Sigil ladder (14 of 39 events) and 700 XP a step. Only the quest, the objective and the calendar window are ours. Report #189.",
+    "sigilFamily": "Sigils follow the APK rarity (legendary, family 5 of script/extract_event_level_bands.py SIGIL_BANDS), not the copied template's: retail's ladder tracks rarity in all 39 captured events. Report #672."
    },
    "levelBands": [
     {
@@ -20275,35 +20276,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 2,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
        }
       }
@@ -20315,7 +20316,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-1 ladder; everything else from band 5"
+      "note": "family 5's band 1 was never captured; sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -20324,35 +20325,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
        }
       }
@@ -20364,7 +20365,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-2 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -20373,35 +20374,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 11,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 21,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 32,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
        }
       }
@@ -20413,7 +20414,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-3 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-3 ladder; everything else from band 5"
      }
     },
     {
@@ -20422,35 +20423,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 15,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 24,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 37,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
        }
       }
@@ -20462,7 +20463,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-4 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-4 ladder; everything else from band 5"
      }
     },
     {
@@ -20471,35 +20472,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
        }
       }
@@ -20526,35 +20527,35 @@
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
      }
     }
@@ -20572,7 +20573,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
       },
       "stackableItems": {
        "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
@@ -20586,7 +20587,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9
       },
       "stackableItems": {
        "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
@@ -20600,7 +20601,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16
       },
       "stackableItems": {
        "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
@@ -20614,7 +20615,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27
       },
       "stackableItems": {
        "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
@@ -20628,7 +20629,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 63000
       },
       "stackableItems": {
@@ -20648,7 +20649,8 @@
     "name": "EQ42 The Long Night",
     "questResolvedBy": "parsed.json quests[] \u2014 unique match on BOTH the objective uuid and the dungeon uuid of the APK's quests.json entry for this event",
     "copiedFrom": "7f0d1508-312b-4036-970f-ff5f4c342526",
-    "note": "This event was retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table \u2014 wire rewards, granting tiers and final reward \u2014 is copied verbatim from the retail template named in copiedFrom, which carries the modal Sigil ladder (14 of 39 events) and 700 XP a step. Only the quest, the objective and the calendar window are ours. Report #189."
+    "note": "This event was retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table \u2014 wire rewards, granting tiers and final reward \u2014 is copied verbatim from the retail template named in copiedFrom, which carries the modal Sigil ladder (14 of 39 events) and 700 XP a step. Only the quest, the objective and the calendar window are ours. Report #189.",
+    "sigilFamily": "Sigils follow the APK rarity (legendary, family 5 of script/extract_event_level_bands.py SIGIL_BANDS), not the copied template's: retail's ladder tracks rarity in all 39 captured events. Report #672."
    },
    "levelBands": [
     {
@@ -20657,35 +20659,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 2,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -20697,7 +20699,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-1 ladder; everything else from band 5"
+      "note": "family 5's band 1 was never captured; sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -20706,35 +20708,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -20746,7 +20748,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-2 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -20755,35 +20757,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 11,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 21,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 32,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -20795,7 +20797,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-3 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-3 ladder; everything else from band 5"
      }
     },
     {
@@ -20804,35 +20806,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 15,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 24,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 37,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -20844,7 +20846,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-4 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-4 ladder; everything else from band 5"
      }
     },
     {
@@ -20853,35 +20855,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -20908,35 +20910,35 @@
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
       "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
      }
     }
@@ -20954,7 +20956,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
       },
       "townXp": 0
@@ -20966,7 +20968,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 5400
       },
       "townXp": 0
@@ -20978,7 +20980,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 10800
       },
       "townXp": 0
@@ -20990,7 +20992,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 11,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 15,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 18900
       },
       "townXp": 0
@@ -21002,7 +21004,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 21,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 32400
       },
       "stackableItems": {
@@ -21022,7 +21024,8 @@
     "name": "EQ28 The Trickster",
     "questResolvedBy": "parsed.json quests[] \u2014 unique match on BOTH the objective uuid and the dungeon uuid of the APK's quests.json entry for this event",
     "copiedFrom": "5675e806-8842-4791-870f-d8558ba035ec",
-    "note": "Retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table is copied verbatim from the retail template named in copiedFrom. Only the quest, the objectives and the calendar slot are ours. Report #189."
+    "note": "Retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table is copied verbatim from the retail template named in copiedFrom. Only the quest, the objectives and the calendar slot are ours. Report #189.",
+    "sigilFamily": "Sigils follow the APK rarity (rare, family 3 of script/extract_event_level_bands.py SIGIL_BANDS), not the copied template's: retail's ladder tracks rarity in all 39 captured events. Report #672."
    },
    "levelBands": [
     {
@@ -21031,105 +21034,7 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 2,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
-       }
-      }
-     ],
-     "finalReward": {
-      "stackableItems": {
-       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 560
-      }
-     },
-     "_meta": {
-      "derived": true,
-      "note": "sigils from the family-1 band-1 ladder; everything else from band 5"
-     }
-    },
-    {
-     "minLevel": 16,
-     "rewards": [
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
         "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
-       }
-      }
-     ],
-     "finalReward": {
-      "stackableItems": {
-       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 560
-      }
-     },
-     "_meta": {
-      "derived": true,
-      "note": "sigils from the family-1 band-2 ladder; everything else from band 5"
-     }
-    },
-    {
-     "minLevel": 26,
-     "rewards": [
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
        }
       },
@@ -21150,7 +21055,56 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 11,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 15,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
+       }
+      }
+     ],
+     "finalReward": {
+      "stackableItems": {
+       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 560
+      }
+     },
+     "_meta": {
+      "derived": true,
+      "note": "sigils from the family-3 band-1 ladder; everything else from band 5"
+     }
+    },
+    {
+     "minLevel": 16,
+     "rewards": [
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
        }
       },
@@ -21169,72 +21123,23 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-3 ladder; everything else from band 5"
+      "note": "sigils from the family-3 band-2 ladder; everything else from band 5"
      }
     },
     {
-     "minLevel": 36,
+     "minLevel": 26,
      "rewards": [
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
-       }
-      }
-     ],
-     "finalReward": {
-      "stackableItems": {
-       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 560
-      }
-     },
-     "_meta": {
-      "derived": true,
-      "note": "sigils from the family-1 band-4 ladder; everything else from band 5"
-     }
-    },
-    {
-     "minLevel": 46,
-     "rewards": [
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
-        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
        }
       },
@@ -21248,14 +21153,112 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 15,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 21,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
+       }
+      }
+     ],
+     "finalReward": {
+      "stackableItems": {
+       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 560
+      }
+     },
+     "_meta": {
+      "derived": true,
+      "note": "sigils from the family-3 band-3 ladder; everything else from band 5"
+     }
+    },
+    {
+     "minLevel": 36,
+     "rewards": [
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 24,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
+       }
+      }
+     ],
+     "finalReward": {
+      "stackableItems": {
+       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 560
+      }
+     },
+     "_meta": {
+      "derived": true,
+      "note": "sigils from the family-3 band-4 ladder; everything else from band 5"
+     }
+    },
+    {
+     "minLevel": 46,
+     "rewards": [
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 3500
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 7000
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 14000
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
+        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 24500
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
         "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 42000
        }
       }
@@ -21286,35 +21289,35 @@
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
       "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
      }
     }
@@ -21332,7 +21335,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
       },
       "stackableItems": {
        "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
@@ -21346,7 +21349,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9
       },
       "stackableItems": {
        "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
@@ -21360,7 +21363,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16
       },
       "stackableItems": {
        "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
@@ -21374,7 +21377,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27
       },
       "stackableItems": {
        "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
@@ -21388,7 +21391,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 63000
       },
       "stackableItems": {
@@ -21408,7 +21411,8 @@
     "name": "EQ30 Spirit of the Hunt",
     "questResolvedBy": "parsed.json quests[] \u2014 unique match on BOTH the objective uuid and the dungeon uuid of the APK's quests.json entry for this event",
     "copiedFrom": "7f0d1508-312b-4036-970f-ff5f4c342526",
-    "note": "Retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table is copied verbatim from the retail template named in copiedFrom. Only the quest, the objectives and the calendar slot are ours. Report #189."
+    "note": "Retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table is copied verbatim from the retail template named in copiedFrom. Only the quest, the objectives and the calendar slot are ours. Report #189.",
+    "sigilFamily": "Sigils follow the APK rarity (legendary, family 5 of script/extract_event_level_bands.py SIGIL_BANDS), not the copied template's: retail's ladder tracks rarity in all 39 captured events. Report #672."
    },
    "levelBands": [
     {
@@ -21417,35 +21421,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 2,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -21457,7 +21461,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-1 ladder; everything else from band 5"
+      "note": "family 5's band 1 was never captured; sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -21466,35 +21470,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -21506,7 +21510,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-2 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -21515,35 +21519,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 11,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 21,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 32,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -21555,7 +21559,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-3 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-3 ladder; everything else from band 5"
      }
     },
     {
@@ -21564,35 +21568,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 15,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 24,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 37,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -21604,7 +21608,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-4 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-4 ladder; everything else from band 5"
      }
     },
     {
@@ -21613,35 +21617,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 16
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 32
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 56
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
         "d523932f-8c7f-4192-9112-5dbd60883c2b": 96
        }
       }
@@ -21672,35 +21676,35 @@
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 31
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 62
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 124
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 217
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
       "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 372
      }
     }
@@ -21718,7 +21722,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
       },
       "stackableItems": {
        "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 14
@@ -21732,7 +21736,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 2
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8
       },
       "stackableItems": {
        "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 28
@@ -21746,7 +21750,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12
       },
       "stackableItems": {
        "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 56
@@ -21760,7 +21764,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18
       },
       "stackableItems": {
        "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 98
@@ -21774,7 +21778,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26
       },
       "stackableItems": {
        "e7193116-d761-479b-8a20-5633737977f5": 250,
@@ -21794,7 +21798,8 @@
     "name": "EQ38 Attack of the Spell Casters",
     "questResolvedBy": "parsed.json quests[] \u2014 unique match on BOTH the objective uuid and the dungeon uuid of the APK's quests.json entry for this event",
     "copiedFrom": "9c9cf9d4-c8f1-4ae8-9868-0ce695e9509b",
-    "note": "Retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table is copied verbatim from the retail template named in copiedFrom. Only the quest, the objectives and the calendar slot are ours. Report #189."
+    "note": "Retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table is copied verbatim from the retail template named in copiedFrom. Only the quest, the objectives and the calendar slot are ours. Report #189.",
+    "sigilFamily": "Sigils follow the APK rarity (legendary, family 5 of script/extract_event_level_bands.py SIGIL_BANDS), not the copied template's: retail's ladder tracks rarity in all 39 captured events. Report #672."
    },
    "levelBands": [
     {
@@ -21803,35 +21808,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 31
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 2,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 62
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 124
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 217
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 372
        }
       }
@@ -21843,7 +21848,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-1 ladder; everything else from band 5"
+      "note": "family 5's band 1 was never captured; sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -21852,35 +21857,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 31
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 62
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 124
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 217
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 372
        }
       }
@@ -21892,7 +21897,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-2 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -21901,35 +21906,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 31
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 62
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 124
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 11,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 21,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 217
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 32,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 372
        }
       }
@@ -21941,7 +21946,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-3 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-3 ladder; everything else from band 5"
      }
     },
     {
@@ -21950,35 +21955,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 31
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 62
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 15,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 124
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 24,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 217
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 37,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 372
        }
       }
@@ -21990,7 +21995,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-4 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-4 ladder; everything else from band 5"
      }
     },
     {
@@ -21999,35 +22004,35 @@
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 31
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 62
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 124
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 217
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43,
         "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 372
        }
       }
@@ -22439,35 +22444,35 @@
      "characterXp": 700,
      "stackableItems": {
       "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 8,
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
       "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 16,
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4
-     }
-    },
-    {
-     "characterXp": 700,
-     "stackableItems": {
-      "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
+      "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16
+     }
+    },
+    {
+     "characterXp": 700,
+     "stackableItems": {
       "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 56,
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27
      }
     },
     {
      "characterXp": 700,
      "stackableItems": {
       "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 96,
-      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22
+      "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43
      }
     }
    ],
@@ -22484,7 +22489,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
       },
       "stackableItems": {
        "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 8
@@ -22498,7 +22503,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 2
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8
       },
       "stackableItems": {
        "b74a5c55-a687-4604-aa59-ba3ddfddcd2a": 16
@@ -22512,7 +22517,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12
       },
       "stackableItems": {
        "b74a5c55-a687-4604-aa59-ba3ddfddcd2a": 32
@@ -22526,7 +22531,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18
       },
       "stackableItems": {
        "b74a5c55-a687-4604-aa59-ba3ddfddcd2a": 56
@@ -22540,7 +22545,7 @@
      "reward": {
       "characterXp": 700,
       "currencies": {
-       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10,
+       "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26,
        "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2": 25000
       },
       "stackableItems": {
@@ -22560,7 +22565,8 @@
     "name": "EQ41 Feats of Strength",
     "questResolvedBy": "parsed.json quests[] \u2014 unique match on BOTH the objective uuid and the dungeon uuid of the APK's quests.json entry for this event",
     "copiedFrom": "838e49aa-6139-4938-84d3-e09e1da80ae8",
-    "note": "Retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table is copied verbatim from the retail template named in copiedFrom. Only the quest, the objectives and the calendar slot are ours. Report #189."
+    "note": "Retired before our capture corpus begins, so nothing about its payouts is capture-derived. The whole milestone table is copied verbatim from the retail template named in copiedFrom. Only the quest, the objectives and the calendar slot are ours. Report #189.",
+    "sigilFamily": "Sigils follow the APK rarity (legendary, family 5 of script/extract_event_level_bands.py SIGIL_BANDS), not the copied template's: retail's ladder tracks rarity in all 39 captured events. Report #672."
    },
    "levelBands": [
     {
@@ -22570,35 +22576,35 @@
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 8,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 16,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 2
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
         "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
+        "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 16,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
+        "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 56,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 96,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 10
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26
        }
       }
      ],
@@ -22609,7 +22615,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-1 ladder; everything else from band 5"
+      "note": "family 5's band 1 was never captured; sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -22619,35 +22625,35 @@
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 8,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 16,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 3
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 6
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 56,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 96,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 26
        }
       }
      ],
@@ -22658,7 +22664,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-2 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-2 ladder; everything else from band 5"
      }
     },
     {
@@ -22668,35 +22674,35 @@
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 8,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 16,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 7
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 56,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 11
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 21
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 96,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 32
        }
       }
      ],
@@ -22707,7 +22713,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-3 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-3 ladder; everything else from band 5"
      }
     },
     {
@@ -22717,35 +22723,35 @@
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 8,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 16,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 8
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 15
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 56,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 12
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 24
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 96,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 18
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 37
        }
       }
      ],
@@ -22756,7 +22762,7 @@
      },
      "_meta": {
       "derived": true,
-      "note": "sigils from the family-1 band-4 ladder; everything else from band 5"
+      "note": "sigils from the family-5 band-4 ladder; everything else from band 5"
      }
     },
     {
@@ -22766,35 +22772,35 @@
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 8,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 1
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 5
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 16,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 4
-       }
-      },
-      {
-       "characterXp": 700,
-       "stackableItems": {
-        "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
         "c64bcb53-41f4-41ba-892a-fe2cca423caa": 9
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
+        "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 32,
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 16
+       }
+      },
+      {
+       "characterXp": 700,
+       "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 56,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 14
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 27
        }
       },
       {
        "characterXp": 700,
        "stackableItems": {
         "34ddfe0e-5119-4e52-8eef-a77b6bc810a7": 96,
-        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 22
+        "c64bcb53-41f4-41ba-892a-fe2cca423caa": 43
        }
       }
      ],
