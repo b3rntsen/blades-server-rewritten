@@ -39,8 +39,11 @@
 //!
 //! Gear takes backpack slots, so the two armour gifts carry a backpack rule
 //! ([`crate::features::gift_capacity`], HauDrauf's rule): the claim grants only
-//! the pieces that keep the backpack at or below 95 % of its capacity, whole
-//! sets first, and the rest is paid from 25 December 00:00 UTC once it fits.
+//! the pieces that leave at least 3 backpack slots free, whole sets first, and
+//! the rest is paid from 25 December 00:00 UTC once it fits — again only down
+//! to 3 free slots. (The rule was "95 % of the capacity" until HauDrauf
+//! replaced it on tracker #499, 2026-11-29: players did not understand 95 %.
+//! [`ARMOR_GEAR_LIMIT`] is the one switch.)
 //!
 //! # The data
 //!
@@ -55,7 +58,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::economy::GEMS;
-use crate::features::gift_capacity::GearCapRule;
+use crate::features::gift_capacity::{GearCapRule, GearLimit};
 use crate::static_data::{GiftDef, GiftItem};
 
 static RAW: &str = include_str!("../december_2026_calendar.json");
@@ -71,8 +74,15 @@ pub const DEFERRED_ARMOR_FROM_SECS: i64 = DECEMBER_1_SECS + 24 * SECS_PER_DAY;
 /// How long every door stays claimable: its own UTC day, no longer.
 pub const DOOR_WINDOW_SECS: i64 = SECS_PER_DAY;
 
-/// The share of the backpack the gifted armour may fill (HauDrauf's rule).
-pub const ARMOR_FILL_PERCENT: u64 = 95;
+/// How far the gifted armour may fill the backpack (HauDrauf's rule): up to
+/// capacity minus 3 slots (tracker #499, 2026-11-29). The claim, the door's
+/// view and the later payout of this armour all read it.
+///
+/// REVERT to the earlier 95 % rule: `GearLimit::FillPercent(95)`.
+pub const ARMOR_GEAR_LIMIT: GearLimit = GearLimit::KeepFree(ARMOR_FREE_SLOTS);
+
+/// The backpack slots the December armour leaves free.
+pub const ARMOR_FREE_SLOTS: u64 = 3;
 
 /// The gift id of the door for `day` of December 2026. Fixed, so a claim made
 /// before a restart or a redeploy is still a claim after it.
@@ -256,7 +266,7 @@ pub fn gear_cap_rule(gift_id: Uuid) -> Option<GearCapRule> {
     door(gift_id)
         .filter(|d| d.armor_sets > 0)
         .map(|_| GearCapRule {
-            fill_percent: ARMOR_FILL_PERCENT,
+            limit: ARMOR_GEAR_LIMIT,
             payable_from_secs: DEFERRED_ARMOR_FROM_SECS,
         })
 }
@@ -1048,7 +1058,7 @@ mod tests {
         inv
     }
 
-    /// Only the two armour gifts carry the backpack rule; it is 95 % and pays
+    /// Only the two armour gifts carry the backpack rule; it keeps 3 slots free and pays
     /// out from 25 December 00:00 UTC. Registered with the gift machinery.
     #[test]
     fn only_the_armour_gifts_carry_the_backpack_rule() {
@@ -1058,7 +1068,7 @@ mod tests {
                 assert_eq!(
                     rule,
                     Some(GearCapRule {
-                        fill_percent: 95,
+                        limit: GearLimit::KeepFree(3),
                         payable_from_secs: utc(25, 0),
                     }),
                     "{} December",
@@ -1079,17 +1089,18 @@ mod tests {
         );
     }
 
-    /// THE WHOLE RULE, on 24 December's real gift. A backpack at 107 of 120
-    /// has room for seven pieces under 95 % (114): the claim hands over one
-    /// whole set and three pieces of the second, pays the decorations, the
-    /// pack and the 1,200 Gems in full, and files five pieces. Nothing is paid
-    /// on the 24th however much room appears; from 25 December 00:00 UTC it is
-    /// paid as it fits, and in the end every one of the twelve arrived once.
+    /// THE WHOLE RULE, on 24 December's real gift. A backpack at 110 of 120
+    /// has room for seven pieces while 3 slots stay free (117): the claim
+    /// hands over one whole set and three pieces of the second, pays the
+    /// decorations, the pack and the 1,200 Gems in full, and files five pieces.
+    /// Nothing is paid on the 24th however much room appears; from 25 December
+    /// 00:00 UTC it is paid as it fits — never past 3 free slots — and in the
+    /// end every one of the twelve arrived once.
     #[test]
-    fn the_24th_fills_to_95_percent_and_pays_the_rest_from_the_25th() {
+    fn the_24th_fills_to_3_free_slots_and_pays_the_rest_from_the_25th() {
         let gift_id = door_gift_id(24);
         let ch = character(8);
-        let mut inv = backpack_with(107);
+        let mut inv = backpack_with(110);
         let mut deferred = Vec::new();
 
         let mut reward = reward_of(24);
@@ -1146,8 +1157,8 @@ mod tests {
         take(&reward.items, &mut inv);
         assert_eq!(
             gift_capacity::backpack_used(&inv),
-            114,
-            "exactly 95 % of 120"
+            117,
+            "exactly 3 slots free of 120"
         );
 
         // The player sells twenty items on the evening of the 24th: still
@@ -1164,11 +1175,11 @@ mod tests {
         assert_eq!(gift_capacity::owed(&deferred), 5);
 
         // Room for three: three arrive, two stay on file.
-        let mut three = backpack_with(111);
+        let mut three = backpack_with(114);
         let first = gift_capacity::pay_deferred(&mut deferred, &ch, &three, utc(25, 9), &repair());
         assert_eq!(first.items.len(), 3);
         take(&first.items, &mut three);
-        assert_eq!(gift_capacity::backpack_used(&three), 114);
+        assert_eq!(gift_capacity::backpack_used(&three), 117);
         assert_eq!(gift_capacity::owed(&deferred), 2);
 
         // Weeks later, with room: the last two, and the file is closed.

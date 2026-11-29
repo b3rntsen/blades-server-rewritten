@@ -45,7 +45,7 @@
 //! fight's result card like the December Sigil does.
 
 use anyhow::Result;
-use blades_lib::features::gift_capacity::GearCapRule;
+use blades_lib::features::gift_capacity::{GearCapRule, GearLimit};
 use blades_lib::static_data::GiftItem;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
@@ -291,7 +291,7 @@ impl ArenaEvent {
     /// the window.
     pub fn gear_rule(&self) -> GearCapRule {
         GearCapRule {
-            fill_percent: self.gear_fill_percent,
+            limit: GearLimit::FillPercent(self.gear_fill_percent),
             payable_from_secs: self.closes_at_secs,
         }
     }
@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(
             E.gear_rule(),
             GearCapRule {
-                fill_percent: 95,
+                limit: GearLimit::FillPercent(95),
                 payable_from_secs: E.closes_at_secs
             }
         );
