@@ -11,7 +11,8 @@
 //!   * **A copy, never the live row.** The source is only ever read. The copy
 //!     goes to a separate one-character account (`mimicUserId`, which the
 //!     website derives deterministically per owner and alt) under a fresh
-//!     character id, so `is_self_match` can tell it from the original.
+//!     character id and no alt stamp. Like a captured character's copy, the
+//!     owner can therefore draw their own copy as an opponent.
 //!   * **The name carries "(AI)".** The copy's account is recorded in
 //!     `arena_ai_copy_users` before the row is written, exactly as an
 //!     `aiCopy` import is: the copy keeps the bare name (out of the
@@ -58,6 +59,10 @@ pub(crate) const MIMIC_NO_SUCH_ALT: u64 = 171;
 pub(crate) const MIMIC_ACCOUNT_NOT_A_COPY: u64 = 172;
 /// The alt is a developer's test character; it never fights as an AI.
 pub(crate) const MIMIC_TEST_ALT: u64 = 173;
+/// The alt has no appearance or nothing equipped, so the matchmaker would never
+/// draw it (`row_is_presentable`, tracker #409): listing it would show a
+/// checked box for an AI that never fights.
+pub(crate) const MIMIC_NOT_PRESENTABLE: u64 = 174;
 
 fn refuse(status: StatusCode, code: u64) -> BladeApiError {
     BladeApiError::new(status, IMPORT_SERVICE_ID, code)
@@ -87,6 +92,18 @@ pub struct ArenaAltAiMimicResponse {
 }
 
 type Payload = (Value, Value, Value, Value, Option<Value>);
+
+/// The matchmaker's bot-eligibility rule, read off the raw JSON: a non-empty
+/// `customization` (it renders) and at least one equipped item (it is armed).
+fn presentable(data: &Value, inventory: &Value) -> bool {
+    let non_empty = |v: Option<&Value>| v.and_then(Value::as_object).is_some_and(|o| !o.is_empty());
+    non_empty(data.get("customization"))
+        && non_empty(
+            inventory
+                .get("loadout")
+                .and_then(|l| l.get("equippedItems")),
+        )
+}
 
 /// The alt's newest state: the owner's live row when it holds that alt (newer
 /// than any kept version), else the newest kept version. Read-only.
@@ -121,7 +138,10 @@ async fn newest_state(
             character_versions::wallet,
             character_versions::town,
         ))
-        .order(character_versions::saved_at.desc())
+        .order((
+            character_versions::saved_at.desc(),
+            character_versions::id.desc(),
+        ))
         .first(conn)
         .await
         .optional()?;
@@ -178,6 +198,9 @@ pub(crate) async fn apply_arena_alt_ai_mimic(
     else {
         return Err(refuse(StatusCode::NOT_FOUND, MIMIC_NO_SUCH_ALT));
     };
+    if !presentable(&data, &inventory) {
+        return Err(refuse(StatusCode::CONFLICT, MIMIC_NOT_PRESENTABLE));
+    }
 
     if !user_exists {
         insert_into(users::table)
@@ -203,6 +226,9 @@ pub(crate) async fn apply_arena_alt_ai_mimic(
                     characters::inventory.eq(inventory),
                     characters::wallet.eq(wallet),
                     characters::town.eq(town),
+                    // An account first made by a captured `aiCopy` import is
+                    // stamped with the alt; the copy is not the owner's alt.
+                    characters::source_alt_uuid.eq(None::<Uuid>),
                 ))
                 .execute(conn)
                 .await?;
@@ -351,6 +377,9 @@ mod tests {
         };
     }
 
+    const DATA: &str = r#"{"customization":{"CharacterUID":"male-breton"}}"#;
+    const INVENTORY: &str = r#"{"loadout":{"equippedItems":{"slot-1":{"item":"sword"}}}}"#;
+
     async fn exec(conn: &mut AsyncPgConnection, sql: String) {
         conn.batch_execute(&sql).await.unwrap();
     }
@@ -363,8 +392,8 @@ mod tests {
             format!(
                 "INSERT INTO users VALUES ('{owner}', '{}', '{{}}');
                  INSERT INTO characters (id, user_id, character, data, inventory, wallet, town, source_alt_uuid)
-                 VALUES ('{cid}', '{owner}', '{{\"name\":\"{name}\",\"level\":48}}', '{{\"d\":1}}',
-                         '{{\"items\":[\"sword\"]}}', '{{\"gold\":500}}', '{{\"t\":1}}', '{live_alt}');",
+                 VALUES ('{cid}', '{owner}', '{{\"name\":\"{name}\",\"level\":48}}', '{DATA}',
+                         '{INVENTORY}', '{{\"gold\":500}}', '{{\"t\":1}}', '{live_alt}');",
                 Uuid::new_v4()
             ),
         )
@@ -386,7 +415,7 @@ mod tests {
                 "INSERT INTO character_versions (id, character_id, user_id, source_alt_uuid, name, level,
                     character, data, inventory, wallet, town, server_state, saved_at)
                  VALUES ('{}', '{}', '{owner}', '{alt}', '{name}', {level},
-                    '{{\"name\":\"{name}\",\"level\":{level}}}', '{{}}', '{{}}', '{{}}', NULL, '{{}}', {saved_at});",
+                    '{{\"name\":\"{name}\",\"level\":{level}}}', '{DATA}', '{INVENTORY}', '{{}}', NULL, '{{}}', {saved_at});",
                 Uuid::new_v4(),
                 Uuid::new_v4()
             ),
@@ -592,6 +621,43 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.error_code(), MIMIC_NO_SUCH_ALT);
+        assert!(row_of(&mut c, mimic).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unarmed_or_faceless_character_is_refused_not_listed() {
+        let mut c = db!();
+        let alt = Uuid::new_v4();
+        let (owner, live_id) = seed_owner(&mut c, "Adventurer", alt).await;
+        let mimic = Uuid::new_v4();
+        for set in [
+            "inventory = '{\"loadout\":{\"equippedItems\":{}}}'",
+            "data = '{}'",
+        ] {
+            exec(
+                &mut c,
+                format!("UPDATE characters SET {set} WHERE id = '{live_id}'"),
+            )
+            .await;
+            let e = apply_arena_alt_ai_mimic(&mut c, &[], &req(owner, alt, mimic, true))
+                .await
+                .unwrap_err();
+            assert_eq!(e.error_code(), MIMIC_NOT_PRESENTABLE);
+        }
+        assert!(row_of(&mut c, mimic).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_test_character_never_becomes_an_ai() {
+        let mut c = db!();
+        let alt = Uuid::new_v4();
+        let (owner, _) = seed_owner(&mut c, "Adventurer", alt).await;
+        exec(&mut c, format!("INSERT INTO test_characters (alt_uuid, user_id, marked_by) VALUES ('{alt}', '{owner}', 'test')")).await;
+        let mimic = Uuid::new_v4();
+        let e = apply_arena_alt_ai_mimic(&mut c, &[], &req(owner, alt, mimic, true))
+            .await
+            .unwrap_err();
+        assert_eq!(e.error_code(), MIMIC_TEST_ALT);
         assert!(row_of(&mut c, mimic).await.is_none());
     }
 }
