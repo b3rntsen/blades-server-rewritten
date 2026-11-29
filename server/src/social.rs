@@ -396,19 +396,52 @@ pub(crate) async fn versions_of_members(
     if member_ids.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(diesel::sql_query(
+    Ok(diesel::sql_query(format!(
         r#"SELECT DISTINCT ON (r.member_id)
                   r.member_id, v.name, v.level, v."character", v.data, v.town, v.inventory
-             FROM alt_member_ids r
+             {NEWEST_VERSION_OF_MEMBERS}"#
+    ))
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Uuid>, _>(member_ids)
+    .load(conn)
+    .await?)
+}
+
+/// How a member id (`$1`, an array) resolves to its alt's versions, newest
+/// first per member — shared by every read of a parked alt so the card, the
+/// town, the loadout and the merchants a visitor sees are the same version.
+const NEWEST_VERSION_OF_MEMBERS: &str = r#"FROM alt_member_ids r
              JOIN character_versions v
                ON (v.source_alt_uuid = r.alt_key OR v.id = r.alt_key)
               AND (v.user_id = r.user_id OR v.character_id = r.character_id)
             WHERE r.member_id = ANY($1)
-            ORDER BY r.member_id, (v.user_id = r.user_id) DESC, v.saved_at DESC, v.id DESC"#,
-    )
-    .bind::<diesel::sql_types::Array<diesel::sql_types::Uuid>, _>(member_ids)
-    .load(conn)
-    .await?)
+            ORDER BY r.member_id, (v.user_id = r.user_id) DESC, v.saved_at DESC, v.id DESC"#;
+
+/// What a visitor's merchant routes need of a parked alt: its town (which
+/// building a shop id is, and at what level) and its `server_state` (the
+/// merchant windows it had when it was parked).
+#[derive(diesel::QueryableByName)]
+pub(crate) struct AltShopVersion {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Jsonb>)]
+    pub(crate) town: Option<Value>,
+    #[diesel(sql_type = diesel::sql_types::Jsonb)]
+    pub(crate) server_state: Value,
+}
+
+/// The newest version of the alt behind `member_id`, as far as its merchants
+/// are concerned — `None` when the id is no alt's member id.
+pub(crate) async fn shop_version_of_member(
+    conn: &mut diesel_async::AsyncPgConnection,
+    member_id: Uuid,
+) -> Result<Option<AltShopVersion>, BladeApiError> {
+    Ok(diesel::sql_query(format!(
+        r#"SELECT DISTINCT ON (r.member_id) v.town, v.server_state
+             {NEWEST_VERSION_OF_MEMBERS}"#
+    ))
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Uuid>, _>(&[member_id][..])
+    .load::<AltShopVersion>(conn)
+    .await?
+    .into_iter()
+    .next())
 }
 
 #[derive(Deserialize)]
