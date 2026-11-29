@@ -138,5 +138,16 @@ PATH="$WORK:$PATH" sh "$WORK/migrate.sh" > "$WORK/out4" 2>&1
 check "no-op when up to date" "0" "$TOTAL"
 
 echo
+echo "5. Ledger has the three renamed migrations under their OLD names (prod)"
+echo "   (must record the new names too and apply nothing)"
+OLD_NAMES=$(echo "$ALL" | sed -E \
+  -e 's/^2026-11-15-000001-0000_arena_match_results_classic_delta$/2026-11-15-000000-0000_arena_match_results_classic_delta/' \
+  -e 's/^2026-11-23-000001-0000_device_binding_moves$/2026-11-23-000000-0000_device_binding_moves/' \
+  -e 's/^2026-11-24-000003-0000_december_2026_door_holders$/2026-11-24-000000-0000_december_2026_door_holders/')
+make_mock_psql yes "$(echo "$OLD_NAMES" | tr '\n' ' ')"
+PATH="$WORK:$PATH" sh "$WORK/migrate.sh" > "$WORK/out5" 2>&1
+check "renamed ones not re-run" "0" "$((TOTAL + 3))"
+
+echo
 if [[ $FAIL -gt 0 ]]; then echo "FAILED — $FAIL failure(s), $PASS passed"; exit 1; fi
 echo "passed — $PASS checks"

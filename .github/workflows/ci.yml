@@ -174,7 +174,7 @@ jobs:
             exit 1
           fi
           # A floor, not an exact count — see the note on the guard below.
-          n=$(grep -oE 'test result: ok\. [0-9]+ passed' <<<"$out" | grep -oE '[0-9]+' | tail -1)
+          n=$(grep -oE 'test result: ok\. [0-9]+ passed' <<<"$out" | grep -oE '[0-9]+' | awk '{s+=$1} END{print s+0}')
           if [ -z "$n" ] || [ "$n" -lt 16 ]; then
             echo "::error::expected at least 16 character-versioning tests, saw ${n:-none}"
             exit 1
@@ -198,7 +198,7 @@ jobs:
           # CI until someone bumped the number, which trains people to edit the
           # guard rather than read it. Raise the floor when you add coverage you
           # want protected.
-          n=$(grep -oE 'test result: ok\. [0-9]+ passed' <<<"$out" | grep -oE '[0-9]+' | tail -1)
+          n=$(grep -oE 'test result: ok\. [0-9]+ passed' <<<"$out" | grep -oE '[0-9]+' | awk '{s+=$1} END{print s+0}')
           if [ -z "$n" ] || [ "$n" -lt 16 ]; then
             echo "::error::expected at least 16 device-claim tests to run and pass, saw '${n:-none}'"
             exit 1
