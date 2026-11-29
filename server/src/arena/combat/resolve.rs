@@ -1080,10 +1080,12 @@ pub fn on_c2s_input(
         let acts_through = input::parse_execute_ability(user_data)
             .is_some_and(|ea| performable_while_staggered(&ea.ability_uuid));
         if !acts_through {
-            if matches!(parse_input_activate(user_data), Some(act) if !act.held) {
+            if let Some(act) = parse_input_activate(user_data).filter(|a| !a.held) {
                 info!(
-                    "combat attack_input: gsid={} input=player slot={sender} actor={} outcome=staggered",
+                    "combat attack_input: gsid={} input=player slot={sender} actor={} outcome=staggered block_zone={:?} client_charge={:?} staggered_ms={}",
                     combat.game_session_id, combat.fighters[sender].loadout.display_name,
+                    act.block_zone, act.client_charge,
+                    combat.fighters[sender].staggered_until.map_or(0, |t| t.saturating_duration_since(now).as_millis()),
                 );
             }
             debug!("combat: slot {sender} input ignored — staggered");
@@ -2179,6 +2181,16 @@ pub(super) fn resolve_ability_cast(
     // A MANEUVER animates off op58 instead. The split is exact in the corpus:
     // 100% of the 788 bash op38 echoes are followed by an op58 and none by an op53,
     // and 100% of the 1,330 spell echoes by an op53 and none by an op58.
+    // A Quick maneuver cast through a stagger ends it, and the op51 removes go out
+    // between the op38 echo and the op58 (#669; see `end_stagger_for_quick_maneuver`).
+    if tag == AbilityTag::Maneuver && super::interrupts::is_quick(&ea.ability_uuid) {
+        let ends_at = now
+            + match maneuver_timing {
+                Some(_) => interruptible_duration,
+                None => Duration::from_secs(1),
+            };
+        out.extend(end_stagger_for_quick_maneuver(combat, sender, now, ends_at));
+    }
     let state_frame = if tag == AbilityTag::Maneuver {
         // `actor_animation_for_maneuver` returns None for a maneuver the corpus
         // never showed. Emitting `ActorAnimation::None` would tell the client to
@@ -3364,6 +3376,47 @@ fn apply_shipped_effects(
 /// run with the rest at impact, as before; a maneuver runs them at the cast, because
 /// its hit now lands at the authored time (05-D5) and the dodge window runs from
 /// `BeginExecution` (04-DG1).
+/// A QUICK maneuver cast through a stagger ENDS the stagger (tracker #669).
+///
+/// Retail, 95 sessions / 351 Staggered windows: 47 of 49 Quick maneuvers cast inside
+/// a stagger ended it — Recovery Strikes 25/25, Adrenaline Dodge 9/10, Dodging Strike
+/// 6/6, Renewing Dodge 4/4, Focusing Dodge 2/2 — as op38 → op51 remove Staggered
+/// (carrying the time it had left) → op58 Maneuver (history `… 05 0b`) → op39 Idle at
+/// `OnManeuverEnded`. Quick SPELLS (Ward, Absorb, Wall of Fire) never end it (10/10),
+/// so the caller only reaches this for a maneuver.
+///
+/// We used to do this for the dodges only, and only after the op58. Recovery Strikes
+/// kept the stun server-side while its op58 and the client's own `OnManeuverEnded`
+/// took the client to Idle, so the player's next swings were refused as staggered:
+/// the "ghost swings after a stun".
+///
+/// The caller pushes the returned removes BEFORE its op58. The logical state moves
+/// to Maneuver without a transition of its own — op58 carries it — and back to Idle at
+/// `ends_at` (`ActorManeuverState$$OnExit`). Nothing else leaves this logical
+/// Maneuver, so without the schedule every later spell was refused `NotAvailable`
+/// until a strike moved the state (#491). No-op when the fighter is not staggered.
+fn end_stagger_for_quick_maneuver(
+    combat: &mut MatchCombat,
+    slot: usize,
+    now: Instant,
+    ends_at: Instant,
+) -> Vec<(usize, Vec<u8>)> {
+    let removes = combat.fighters[slot].end_stagger_for_maneuver(now, ends_at);
+    let mut out = Vec::new();
+    let Some(&(_, remaining)) = removes.last() else {
+        return out;
+    };
+    info!("combat: slot {slot} Quick maneuver ends its stagger ({remaining:.3}s left)");
+    let obj = combat.fighters[slot].net_object_id;
+    for (status, secs) in removes {
+        let frame = messages::change_combat_status_effect(obj, false, status, secs);
+        for viewer in 0..combat.fighters.len() {
+            out.push((viewer, frame.clone()));
+        }
+    }
+    out
+}
+
 fn apply_caster_begin_effects(
     combat: &mut MatchCombat,
     caster: usize,
@@ -3436,16 +3489,10 @@ fn apply_caster_begin_effects(
             .filter(|v| v.is_finite() && *v > 0.0);
             let expires =
                 now + Duration::from_secs_f32(maneuver_secs.or(dodge_secs).unwrap_or(1.0));
-            if combat.fighters[caster].is_staggered(now) {
-                combat.fighters[caster].staggered_until = None;
-                combat.fighters[caster].weakness_rating = 0.0;
-                combat.fighters[caster].set_actor_state(ActorStateType::Maneuver, now);
-                // ...and back out at `OnManeuverEnded` (`ActorManeuverState$$OnExit`).
-                // Nothing else leaves this logical Maneuver, so without it every later
-                // spell was refused `NotAvailable` until a strike moved the state (#491).
-                combat.fighters[caster].schedule_state(expires, ActorStateType::Idle);
-                out.extend(emit_status_removals(combat, now));
-            }
+            // A dodge cast through a stagger ends it. `resolve_ability_cast` already
+            // did this ahead of the op58 (retail's op38 → op51 → op58 order), so this
+            // is a no-op there; it covers callers that apply begin effects directly.
+            out.extend(end_stagger_for_quick_maneuver(combat, caster, now, expires));
             combat.fighters[caster].negation_pools.push(NegationPool {
                 source: DamageNegationSource::Dodge,
                 remaining: cap * eff,
@@ -17914,6 +17961,168 @@ mod shipped_effects_tests {
         );
     }
 
+    /// `(index, status, apply, secs)` of every op51 in `out`.
+    fn op51s_669(out: &[(usize, Vec<u8>)]) -> Vec<(usize, i64, bool, f32)> {
+        out.iter()
+            .enumerate()
+            .filter_map(|(i, (_, f))| {
+                if f.len() <= 2 || messages::user_message_gmid(f) != Some(51) {
+                    return None;
+                }
+                let nd = arena_proto::parse_netdata(&f[2..]);
+                let apply = matches!(nd.props.get(&4), Some(arena_proto::NetDataValue::Bool(true)));
+                let secs = match nd.props.get(&6) {
+                    Some(arena_proto::NetDataValue::Float(v)) => *v,
+                    _ => 0.0,
+                };
+                Some((i, nd.int(5)?, apply, secs))
+            })
+            .collect()
+    }
+
+    fn first_gmid_669(out: &[(usize, Vec<u8>)], gmid: u8) -> Option<usize> {
+        out.iter()
+            .position(|(_, f)| messages::user_message_gmid(f) == Some(gmid))
+    }
+
+    fn gmid_count_669(out: &[(usize, Vec<u8>)], gmid: u8) -> usize {
+        out.iter()
+            .filter(|(_, f)| messages::user_message_gmid(f) == Some(gmid))
+            .count()
+    }
+
+    const STAGGERED_669: i64 = StatusEffectType::Staggered as u16 as i64;
+    const WEAKNESS_669: i64 = StatusEffectType::StaggeredWeakness as u16 as i64;
+
+    /// Cast `name` 0.6 s into a 2.5 s stagger and pin retail's shape (tracker #669):
+    /// op38 → op51 remove Staggered (≈1.9 s left) → op58 (history `… 05 0b`), the
+    /// stagger gone server-side, no extra state frame, no second remove, an op39 Idle
+    /// at `OnManeuverEnded`, and a swing press accepted after it. Returns nothing; the
+    /// asserts carry `name`.
+    fn assert_quick_maneuver_ends_stagger(name: &str, with_weakness: bool) {
+        let now = Instant::now();
+        let mut c = combat2(now);
+        c.fighters[0].max_stamina = 5_000;
+        c.fighters[0].stamina = 5_000;
+        assert!(c.fighters[0].apply_stagger_for(now, 2.5));
+        if with_weakness {
+            c.fighters[0].weakness_rating = 50.0;
+        }
+        // The clients hold the stagger (and its weakness) from the apply.
+        let _ = emit_status_removals(&mut c, now);
+        let _ = c.fighters[0].take_state_changes();
+
+        let cast_at = now + Duration::from_millis(600);
+        let obj = c.fighters[0].net_object_id;
+        let uuid = uuid_of(name);
+        let frame = messages::request_execute_ability(obj, uuid);
+        let out = on_c2s_input(&mut c, 0, &frame, cast_at);
+
+        let i38 = first_gmid_669(&out, 38).unwrap_or_else(|| panic!("{name}: op38 echo"));
+        let i58 = first_gmid_669(&out, 58).unwrap_or_else(|| panic!("{name}: op58"));
+        let removes: Vec<_> = op51s_669(&out)
+            .into_iter()
+            .filter(|(_, st, apply, _)| {
+                !apply && (*st == STAGGERED_669 || *st == WEAKNESS_669)
+            })
+            .collect();
+        let stag: Vec<_> = removes.iter().filter(|r| r.1 == STAGGERED_669).collect();
+        assert_eq!(stag.len(), 2, "{name}: one Staggered remove per viewer, got {removes:?}");
+        for r in &stag {
+            assert!(
+                i38 < r.0 && r.0 < i58,
+                "{name}: order must be op38 ({i38}) → op51 remove ({}) → op58 ({i58})",
+                r.0
+            );
+            assert!(
+                (r.3 - 1.9).abs() < 0.01,
+                "{name}: the remove carries the time left (≈1.9 s), got {}",
+                r.3
+            );
+        }
+        let weak: Vec<_> = removes.iter().filter(|r| r.1 == WEAKNESS_669).collect();
+        if with_weakness {
+            assert_eq!(weak.len(), 2, "{name}: StaggeredWeakness removed too");
+            assert!(
+                weak.iter().all(|w| w.0 < stag[0].0),
+                "{name}: the weakness goes first"
+            );
+        } else {
+            assert!(weak.is_empty(), "{name}: no weakness to remove");
+        }
+
+        // op58's history ends Staggered, Maneuver — one Maneuver, no generic op39.
+        let nd = arena_proto::parse_netdata(&out[i58].1[2..]);
+        let blob = match nd.props.get(&7) {
+            Some(arena_proto::NetDataValue::ByteArray(b)) => b.clone(),
+            other => panic!("{name}: op58 propId 7 missing: {other:?}"),
+        };
+        assert_eq!(
+            &blob[blob.len() - 2..],
+            &[ActorStateType::Staggered as u8, ActorStateType::Maneuver as u8],
+            "{name}: history ring must end `05 0b`"
+        );
+        assert_eq!(gmid_count_669(&out, 39), 0, "{name}: no generic state frame at the cast");
+
+        assert!(!c.fighters[0].is_staggered(cast_at), "{name}: the stagger has ended");
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Maneuver);
+        let again = emit_status_removals(&mut c, cast_at + Duration::from_millis(20));
+        assert!(
+            op51s_669(&again).iter().all(|r| r.1 != STAGGERED_669),
+            "{name}: the end-of-tick diff must not repeat the remove"
+        );
+
+        let end = super::super::interrupts::maneuver_timing(
+            uuid,
+            1,
+            super::super::interrupts::timing_weapon(&c.fighters[0]),
+        )
+        .unwrap_or_else(|| panic!("{name}: authored maneuver timing"))
+        .end;
+        assert!(0.6 + end + 0.05 < 2.5, "{name}: the maneuver must end inside the old stun");
+        let after = cast_at + Duration::from_secs_f32(end + 0.05);
+        let tick = on_tick(&mut c, after, false);
+        let idle = tick.iter().any(|(_, f)| {
+            messages::user_message_gmid(f) == Some(39)
+                && arena_proto::parse_netdata(&f[2..]).int(6)
+                    == Some(ActorStateType::Idle as u8 as i64)
+        });
+        assert!(idle, "{name}: op39 Idle at OnManeuverEnded");
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+
+        // The ghost swing: inside what was the 2.5 s stun, a fresh press is taken.
+        let press_at = after + Duration::from_millis(50);
+        let _ = on_c2s_input(
+            &mut c,
+            0,
+            &super::phase4_tests::make_act_frame(true, 0.0, false),
+            press_at,
+        );
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::Charging,
+            "{name}: a swing press after the maneuver must be accepted"
+        );
+    }
+
+    /// Tracker #669: Recovery Strikes cast through a stun ended it in retail 25 of 25
+    /// times. We kept the stun, so after the client's own `OnManeuverEnded` Idle the
+    /// player swung and the server refused every swing as staggered.
+    #[test]
+    fn report_669_recovery_strikes_through_a_stagger_ends_it() {
+        assert_quick_maneuver_ends_stagger("RecoveryStrikes", false);
+        assert_quick_maneuver_ends_stagger("RecoveryStrikes", true);
+    }
+
+    /// The dodges already ended the stagger, but sent the remove AFTER the op58 (and
+    /// a spurious op39 Maneuver). Retail: remove first, in every captured case.
+    #[test]
+    fn report_669_a_dodge_through_a_stagger_removes_it_before_the_op58() {
+        for name in ["AdrenalineDodge", "DodgingStrike", "RenewingDodge", "FocusingDodge"] {
+            assert_quick_maneuver_ends_stagger(name, false);
+        }
+    }
+
     /// THE CONTROL, and it is the one that matters: the exception must stay NARROW.
     /// A gate that simply stopped blocking staggered input would pass both tests
     /// above while deleting the stun from the game.
@@ -17993,6 +18202,9 @@ mod shipped_effects_tests {
             staggered.fighters[0].max_magicka = 5_000;
             staggered.fighters[0].magicka = 5_000;
             staggered.fighters[0].apply_stagger_for(now, 2.5);
+            // The stagger's own op39 has gone out already; what the cast sends is
+            // what is asserted below.
+            let _ = staggered.fighters[0].take_state_changes();
             let frame = obj_frame(&staggered);
             let out = on_c2s_input(&mut staggered, 0, &frame, at);
             assert_eq!(
@@ -18003,6 +18215,39 @@ mod shipped_effects_tests {
             assert!(
                 staggered.fighters[0].is_staggered(at),
                 "{name}: a Quick spell is cast THROUGH the stagger; it does not end it",
+            );
+            // Tracker #669 control: retail never ended a stagger on a Quick SPELL
+            // (Ward, Absorb, Wall of Fire: 10 of 10) — only Quick maneuvers do.
+            assert!(
+                op51s_669(&out)
+                    .iter()
+                    .all(|(_, st, apply, _)| *apply || *st != STAGGERED_669),
+                "{name}: no op51 remove of Staggered"
+            );
+            if matches!(name, "Ward" | "Absorb") {
+                assert_eq!(gmid_count_669(&out, 39), 0, "{name}: no op39");
+                assert_eq!(gmid_count_669(&out, 53), 0, "{name}: no op53");
+                assert_eq!(gmid_count_669(&out, 58), 0, "{name}: no op58");
+            }
+            // ...and a swing is still refused until the stun runs out.
+            let press = super::phase4_tests::make_act_frame(true, 0.0, false);
+            let mid = now + Duration::from_millis(2_000);
+            let _ = on_tick(&mut staggered, mid, false);
+            let _ = on_c2s_input(&mut staggered, 0, &press, mid);
+            assert_ne!(
+                staggered.fighters[0].actor_state(),
+                ActorStateType::Charging,
+                "{name}: a swing press inside the stun is still refused"
+            );
+            let release = super::phase4_tests::make_act_frame(false, 0.0, false);
+            let _ = on_c2s_input(&mut staggered, 0, &release, mid + Duration::from_millis(10));
+            let late = now + Duration::from_millis(2_700);
+            let _ = on_tick(&mut staggered, late, false);
+            let _ = on_c2s_input(&mut staggered, 0, &press, late);
+            assert_eq!(
+                staggered.fighters[0].actor_state(),
+                ActorStateType::Charging,
+                "{name}: once the stun expires the press is taken (fixture control)"
             );
 
             let mut paralysed = combat2(now);
