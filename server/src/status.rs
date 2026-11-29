@@ -49,11 +49,22 @@ async fn healthz(state: web::Data<Arc<ServerGlobal>>) -> HttpResponse {
         .await
     {
         Ok(HealthProbe { schema_ready: true }) => {
-            let active_matches = state.arena.registry.active_count();
+            let registry = &state.arena.registry;
+            let active_matches = registry.active_count();
+            // Reading through `observe_capacity` keeps the full episode honest even
+            // when nobody is queueing — the owner alert polls this.
+            registry.observe_capacity(std::time::Instant::now());
+            let capacity = registry.capacity.snapshot();
             HttpResponse::Ok().json(serde_json::json!({
                 "ok": true,
                 "database": "ok",
                 "arenaActiveMatches": active_matches,
+                "arenaMaxMatches": registry.max_matches,
+                "arenaFreeSlots": registry.free_slots(),
+                "arenaSearching": state.arena.active_tickets.searching_count(),
+                "arenaFullSince": capacity.full_since_unix,
+                "arenaFullEpisodes": capacity.episodes,
+                "arenaCapacityRefusals": capacity.refusals,
                 "arenaDebugHold": state.arena.registry.debug_hold_active(),
                 "arenaAcceptingMatches": std::sync::atomic::AtomicBool::load(
                     &state.arena.accepting_matches,

@@ -35,7 +35,7 @@ use uuid::Uuid;
 use crate::{
     BladeApiError, DbPool, ServerGlobal,
     arena::{
-        MatchmakingMessage, arena_season,
+        MatchmakingMessage, arena_season, capacity,
         config::ArenaConfig,
         key_submit::{KeySubmitConfig, KeySubmitter},
         match_registry::MatchRegistry,
@@ -1976,6 +1976,7 @@ mod human_priority_tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 4,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -2859,6 +2860,7 @@ mod bot_pick_tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 15,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -4151,6 +4153,16 @@ impl ActiveTickets {
             .and_then(|ticket| ticket.game_session_id)
     }
 
+    /// Players holding a ticket that is still searching (not yet matched).
+    pub fn searching_count(&self) -> usize {
+        self.by_user
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| t.game_session_id.is_none())
+            .count()
+    }
+
     fn remove_queued(&self, user_id: Uuid, ticket_id: Uuid) {
         let mut by_user = self.by_user.lock().unwrap();
         if matches!(
@@ -4513,9 +4525,17 @@ async fn matchmaker_loop(
                     .match_ended_at(*gsid)
                     .is_some_and(|end| cutoff.saturating_duration_since(end) <= keep)
         });
+        // ARENA FULL ([`capacity`]): every match slot is taken, so neither pairing nor
+        // a fallback deadline can produce a match. Hold the queue, and answer each
+        // ticket once it has waited `full_grace_secs` on the full arena.
+        let full_since = if !draining && !waiting.is_empty() {
+            registry.observe_capacity(cutoff)
+        } else {
+            None
+        };
         // Brackets widen while tickets wait, so two that could not meet a moment ago
         // may meet now. Cheap: the queue holds a handful of tickets.
-        if !draining && waiting.len() >= 2 {
+        if !draining && full_since.is_none() && waiting.len() >= 2 {
             run_pairing_round(
                 &mut waiting,
                 &registry,
@@ -4536,6 +4556,28 @@ async fn matchmaker_loop(
         let oldest_tid = oldest_ticket.map(|(t, _)| t.ticket_id);
         let next = if draining {
             rx.recv().await
+        } else if let Some(full_since) = full_since {
+            let grace = Duration::from_secs(config.full_grace_secs);
+            let next_due = refuse_full_tickets(
+                &mut waiting,
+                full_since,
+                grace,
+                &registry,
+                &active_tickets,
+                cutoff,
+            )
+            .await;
+            match next_due {
+                // Wake for the next grace to run out, and at least every
+                // FALLBACK_REEVALUATE to notice a match ending and freeing a slot.
+                Some(due) => {
+                    tokio::select! {
+                        r = rx.recv() => r,
+                        _ = tokio::time::sleep(due.min(FALLBACK_REEVALUATE)) => continue,
+                    }
+                }
+                None => rx.recv().await,
+            }
         } else if let Some(since) = oldest {
             // HUMANS FIRST. While anyone else is in a live match they are, by
             // definition, about to be free — so hold the queue open long enough to
@@ -4931,6 +4973,85 @@ async fn matchmaker_loop(
     warn!("matchmaker: queue closed, actor exiting");
 }
 
+/// The full gate's work: every waiting ticket whose grace on the full arena is spent
+/// gets `MatchmakingFailed` (the client shows "Timed out, retrying in N s" and posts a
+/// fresh `create` 2-10 s later — see [`capacity`]) and leaves the queue. Returns how
+/// long until the next remaining ticket's grace runs out, or `None` if none remain.
+async fn refuse_full_tickets(
+    waiting: &mut Vec<(TicketRequest, Instant)>,
+    full_since: Instant,
+    grace: Duration,
+    registry: &MatchRegistry,
+    active_tickets: &ActiveTickets,
+    now: Instant,
+) -> Option<Duration> {
+    let mut next_due: Option<Duration> = None;
+    let mut keep = Vec::with_capacity(waiting.len());
+    for (t, since) in std::mem::take(waiting) {
+        let blocked = capacity::blocked_since(since, full_since);
+        if !capacity::grace_spent(blocked, grace, now) {
+            let due = (blocked + grace).saturating_duration_since(now);
+            next_due = Some(next_due.map_or(due, |d| d.min(due)));
+            keep.push((t, since));
+            continue;
+        }
+        active_tickets.remove_queued(t.user_id, t.ticket_id);
+        if t.rms.is_gone().await {
+            info!(
+                "matchmaker: arena full — waiting ticket {} abandoned (RMS gone), dropped",
+                t.ticket_id
+            );
+            continue;
+        }
+        registry.capacity.note_refusal();
+        warn!(
+            "matchmaker: arena FULL ({} slots in use, full for {:.0}s) — ticket {} (user {}) \
+             → MatchmakingFailed after {:.0}s; the client retries, and a retry while still \
+             full gets 503-402-4 (\"Matchmaking servers are currently offline.\")",
+            registry.max_matches,
+            now.saturating_duration_since(full_since).as_secs_f32(),
+            t.ticket_id,
+            t.user_id,
+            now.saturating_duration_since(blocked).as_secs_f32(),
+        );
+        let _ = t
+            .rms
+            .send(MatchmakingMessage::Failed {
+                ticket_id: t.ticket_id,
+            })
+            .await;
+    }
+    *waiting = keep;
+    next_due
+}
+
+/// `matches/create` on an arena that has been full for at least the grace: refuse it
+/// with 503-402-4, which the client shows as "Communication error — Matchmaking
+/// servers are currently offline." and returns the player to the main menu
+/// ([`capacity`]). Inside the grace the ticket queues as usual.
+pub(crate) fn capacity_refusal(
+    registry: &MatchRegistry,
+    config: &ArenaConfig,
+    now: Instant,
+) -> Option<BladeApiError> {
+    let full_for = registry.full_for(now);
+    if !capacity::refuse_create(full_for, Duration::from_secs(config.full_grace_secs)) {
+        return None;
+    }
+    registry.capacity.note_refusal();
+    warn!(
+        "matchmaker: arena FULL ({} slots in use for {:.0}s) — refusing create with \
+         503-402-4 (client: \"Matchmaking servers are currently offline.\", back to menu)",
+        registry.max_matches,
+        full_for.unwrap_or_default().as_secs_f32(),
+    );
+    Some(BladeApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        capacity::FULL_SERVICE_ID,
+        capacity::FULL_ERROR_CODE,
+    ))
+}
+
 /// Resolve a human pair and record who is in the match (humans first reads it).
 async fn resolve_pair(
     first: TicketRequest,
@@ -5012,6 +5133,12 @@ async fn run_pairing_round(
         let (Some((a, a_since)), Some((b, b_since))) = (slots[i].take(), slots[j].take()) else {
             continue;
         };
+        // No slot for this pair: both keep waiting, under the loop's full gate.
+        if registry.free_slots() == 0 {
+            slots[i] = Some((a, a_since));
+            slots[j] = Some((b, b_since));
+            continue;
+        }
         let gap = match (a.skill, b.skill) {
             (Some(x), Some(y)) => (x.trophies - y.trophies).abs(),
             _ => -1,
@@ -5357,11 +5484,22 @@ async fn resolve(
             h2h_pair_matches_today,
         },
     ) {
+        // Lost a race for the last slot (the loop's full gate normally holds tickets
+        // before they get here). Never leave the ticket silently unresolved — the
+        // player would search until they gave up. `MatchmakingFailed` makes the client
+        // retry on its own in 2-10 s, and that retry meets the full gate / 503-402-4.
         for t in tickets {
             warn!(
-                "matchmaker: at capacity — ticket {} left unresolved",
+                "matchmaker: at capacity — ticket {} → MatchmakingFailed (client retries)",
                 t.ticket_id
             );
+            registry.capacity.note_refusal();
+            let _ = t
+                .rms
+                .send(MatchmakingMessage::Failed {
+                    ticket_id: t.ticket_id,
+                })
+                .await;
         }
         return None;
     }
@@ -5628,6 +5766,21 @@ pub async fn create_match(
         }));
     }
 
+    // A full arena, past the grace: tell the player now instead of queueing them
+    // behind matches that cannot start. (A repeated create for a live ticket returned
+    // above — that player already holds a ticket or a match.)
+    if let Some(refusal) = capacity_refusal(
+        &app_state.arena.registry,
+        &app_state.arena.config,
+        Instant::now(),
+    ) {
+        app_state
+            .arena
+            .active_tickets
+            .remove_queued(session.session.user_id, ticket_id);
+        return Err(refusal);
+    }
+
     // A brand-new search: whatever match an earlier ticket was sent is not this one.
     session.session.clear_pending_match(None);
 
@@ -5752,6 +5905,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 15,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -5872,6 +6026,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 15,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -5976,6 +6131,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 600, // long fallback — the Failed must arrive BEFORE it
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6093,6 +6249,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 600,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6180,6 +6337,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 1,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6258,6 +6416,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 3,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6366,6 +6525,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 1,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6462,6 +6622,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 1,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6539,6 +6700,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 600,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6608,6 +6770,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 1,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6717,6 +6880,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 600,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6910,6 +7074,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 1,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -6995,6 +7160,7 @@ mod tests {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 1,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -7620,6 +7786,7 @@ mod no_show_375 {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 15,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -7978,6 +8145,7 @@ mod pre_fight_quits_496 {
             udp_port: 7777,
             max_concurrent_matches: 4,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: solo,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -8246,6 +8414,7 @@ mod humans_first_tests {
             udp_port: 7777,
             max_concurrent_matches: 8,
             max_queued_players: 64,
+            full_grace_secs: 15,
             solo_fallback_secs: 1,
             debug_ghost_user_id: None,
             bot_user_ids: Vec::new(),
@@ -9142,5 +9311,229 @@ mod fight_ai_off_tests {
             probe,
             "the gone client's ticket still holds the account's reservation"
         );
+    }
+}
+
+/// A full arena (every `ARENA_MAX_MATCHES` slot taken) answers the player instead of
+/// leaving the ticket searching forever ([`capacity`]).
+#[cfg(test)]
+mod arena_full_tests {
+    use super::*;
+    use crate::arena::combat::Loadout;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    fn config(max: usize, grace_secs: u64) -> ArenaConfig {
+        ArenaConfig {
+            public_advertise_host: None,
+            advertise_host: "127.0.0.1".into(),
+            udp_port: 7777,
+            max_concurrent_matches: max,
+            max_queued_players: 64,
+            full_grace_secs: grace_secs,
+            // Short fallback: on a NOT-full arena the ticket would resolve at once.
+            solo_fallback_secs: 0,
+            debug_ghost_user_id: None,
+            bot_user_ids: Vec::new(),
+            immediate_bot_users: Vec::new(),
+            busy_fallback_secs: 0,
+            recent_fallback_secs: 0,
+            recent_window_secs: 300,
+            bot_delay_min_secs: 0,
+            bot_delay_max_secs: 0,
+            prefight_cancel_cooldown_secs: 0,
+            humans_first_cooldown_secs: 0,
+            humans_first_max_wait_secs: 0,
+            humans_first_active_cooldown_secs: 0,
+            humans_first_active_max_wait_secs: 0,
+            active_min_h2h: 0,
+            active_window_days: 28,
+            reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
+        }
+    }
+
+    fn spawn(
+        config: ArenaConfig,
+        registry: Arc<MatchRegistry>,
+    ) -> (UnboundedSender<MatchmakerCommand>, Arc<ActiveTickets>) {
+        let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
+        let active = Arc::new(ActiveTickets::default());
+        tokio::spawn(matchmaker_loop(rx, config, registry, active.clone(), None));
+        (tx, active)
+    }
+
+    fn enqueue(
+        tx: &UnboundedSender<MatchmakerCommand>,
+        user_id: Uuid,
+    ) -> (Uuid, UnboundedReceiver<MatchmakingMessage>) {
+        let ticket_id = Uuid::new_v4();
+        let (rms, recv) = unbounded_channel();
+        tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            via_vpn: true,
+            expected_udp_ip: None,
+            ticket_id,
+            user_id,
+            character_id: None,
+            rms: RmsHandle::Direct(rms),
+            active: false,
+            skill: None,
+            fights_ai: true,
+        }))
+        .unwrap();
+        (ticket_id, recv)
+    }
+
+    /// Everything the client has been sent so far: (saw Failed for `tid`, saw Succeeded).
+    fn drain(recv: &mut UnboundedReceiver<MatchmakingMessage>, tid: Uuid) -> (bool, bool) {
+        let (mut failed, mut succeeded) = (false, false);
+        while let Ok(msg) = recv.try_recv() {
+            match msg {
+                MatchmakingMessage::Failed { ticket_id } if ticket_id == tid => failed = true,
+                MatchmakingMessage::Succeeded { .. } => succeeded = true,
+                _ => {}
+            }
+        }
+        (failed, succeeded)
+    }
+
+    fn occupy_one_slot(registry: &MatchRegistry) {
+        assert!(registry.allocate(
+            &["psess-occupant".to_string()],
+            vec![Loadout::default()],
+            Uuid::new_v4(),
+        ));
+    }
+
+    /// The reported bug: "at capacity — ticket left unresolved", the player searching
+    /// until they gave up. Now: held through the grace, then `MatchmakingFailed`.
+    #[tokio::test]
+    async fn a_ticket_on_a_full_arena_is_answered_after_the_grace_not_left_searching() {
+        let registry = MatchRegistry::new(1);
+        occupy_one_slot(&registry);
+        let (tx, active) = spawn(config(1, 1), registry.clone());
+        let user = Uuid::new_v4();
+        let (tid, mut recv) = enqueue(&tx, user);
+
+        // Inside the grace: still searching — a slot might free up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            drain(&mut recv, tid),
+            (false, false),
+            "refused inside the grace"
+        );
+        assert_eq!(active.searching_count(), 1);
+
+        // Past the grace: told, and the reservation released so the retry is fresh.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            drain(&mut recv, tid),
+            (true, false),
+            "a ticket on a full arena must get MatchmakingFailed after the grace"
+        );
+        assert_eq!(
+            active.searching_count(),
+            0,
+            "the refused ticket still holds a reservation"
+        );
+        let snap = registry.capacity.snapshot();
+        assert_eq!(snap.refusals, 1);
+        assert_eq!(snap.episodes, 1);
+        assert!(snap.full_since_unix.is_some());
+        assert_eq!(registry.active_count(), 1, "only the occupant holds a slot");
+    }
+
+    /// A momentary fullness bounces nobody: a slot freeing inside the grace lets the
+    /// ticket resolve normally (DB-less, the resolution itself ends in the unrenderable-
+    /// bot guard's `Failed` — which is why the proof is the refusal counter).
+    #[tokio::test]
+    async fn a_slot_freeing_inside_the_grace_resolves_the_ticket_without_a_refusal() {
+        let registry = MatchRegistry::new(1);
+        occupy_one_slot(&registry);
+        let (tx, _active) = spawn(config(1, 5), registry.clone());
+        let (tid, mut recv) = enqueue(&tx, Uuid::new_v4());
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(drain(&mut recv, tid), (false, false));
+        // The occupant never connects; reclaiming it frees the slot.
+        registry.sweep_expired(
+            Instant::now()
+                + crate::arena::match_registry::CONNECT_DEADLINE
+                + Duration::from_secs(35),
+        );
+        assert_eq!(registry.free_slots(), 1);
+
+        // The loop re-checks every FALLBACK_REEVALUATE (2 s) — well inside the 5 s grace.
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+        let (resolved, _) = drain(&mut recv, tid);
+        assert!(resolved, "the ticket was not resolved once a slot freed");
+        assert_eq!(
+            registry.capacity.snapshot().refusals,
+            0,
+            "a player was refused for capacity although a slot freed inside the grace"
+        );
+        assert_eq!(registry.capacity.snapshot().full_since_unix, None);
+    }
+
+    /// Two humans on a full arena are not paired into a match that cannot be allocated
+    /// (which used to drop both silently) — both wait out the grace and are told.
+    #[tokio::test]
+    async fn two_humans_on_a_full_arena_are_both_told_not_silently_dropped() {
+        let registry = MatchRegistry::new(1);
+        occupy_one_slot(&registry);
+        let (tx, active) = spawn(config(1, 1), registry.clone());
+        let (ta, mut ra) = enqueue(&tx, Uuid::new_v4());
+        let (tb, mut rb) = enqueue(&tx, Uuid::new_v4());
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            active.searching_count(),
+            2,
+            "a pair was formed on a full arena"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(drain(&mut ra, ta), (true, false));
+        assert_eq!(drain(&mut rb, tb), (true, false));
+        assert_eq!(registry.capacity.snapshot().refusals, 2);
+    }
+
+    /// `create` on an arena full for at least the grace is refused with the client's
+    /// MATCHMAKING_OFFLINE row (503-402-4) — the one with ClientAction ReturnToMainMenu.
+    #[test]
+    fn create_is_refused_with_503_402_4_once_full_for_the_grace() {
+        use actix_web::ResponseError;
+        let registry = MatchRegistry::new(1);
+        let cfg = config(1, 15);
+        let t0 = Instant::now();
+        // A free slot: never refused.
+        assert!(capacity_refusal(&registry, &cfg, t0).is_none());
+
+        occupy_one_slot(&registry);
+        assert!(
+            capacity_refusal(&registry, &cfg, t0 + Duration::from_secs(1)).is_none(),
+            "a create was refused the moment the arena filled — no grace"
+        );
+        let full_since = registry.observe_capacity(t0).expect("full");
+        let err = capacity_refusal(&registry, &cfg, full_since + Duration::from_secs(15))
+            .expect("full for the grace must refuse");
+        assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.service_id(), 402);
+        assert_eq!(err.error_code(), 4);
+        assert_eq!(registry.capacity.snapshot().refusals, 1);
+    }
+
+    #[test]
+    fn a_freed_slot_ends_the_episode_so_the_next_create_queues() {
+        let registry = MatchRegistry::new(1);
+        let cfg = config(1, 0);
+        occupy_one_slot(&registry);
+        assert!(capacity_refusal(&registry, &cfg, Instant::now()).is_some());
+        registry.sweep_expired(
+            Instant::now()
+                + crate::arena::match_registry::CONNECT_DEADLINE
+                + Duration::from_secs(35),
+        );
+        assert!(capacity_refusal(&registry, &cfg, Instant::now()).is_none());
+        assert_eq!(registry.capacity.snapshot().full_since_unix, None);
+        assert_eq!(registry.capacity.snapshot().episodes, 1);
     }
 }

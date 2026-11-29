@@ -7,6 +7,7 @@ pub mod arena_ladder;
 pub mod arena_promotion_loot;
 pub mod arena_season;
 pub mod avatar;
+pub mod capacity;
 pub mod combat;
 pub mod config;
 pub mod cups_rule;
