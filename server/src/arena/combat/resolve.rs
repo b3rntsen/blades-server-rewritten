@@ -4112,6 +4112,11 @@ fn apply_wall_of_fire_burns(
             break;
         }
         let attacker_loadout = combat.fighters[owner].loadout.clone();
+        // Spell (2), not the ability's `get_DamageSource` (7): the burn is
+        // `AbilityDoFirewall.DamageActor@0x1e94904` → `ResolveGenericDamage(..., Fire,
+        // damageSource: 2 (literal `mov w2, 2` @0x1e949c8), ...)`. The 7 only feeds the
+        // AI's `EstimateDamage` (combat-spec 14 §2.2). So the owner's Absorb pays in
+        // full and the burned striker's Revenge / Spell Revenge answer it (#670).
         let resolved = RetailDamageModel.resolve_flat(
             &attacker_loadout,
             &combat.fighters[attacker_slot],
@@ -5600,6 +5605,14 @@ fn apply_continuous_area_damage(combat: &mut MatchCombat, now: Instant) -> Vec<(
             // Rimelink's frost mirrors onto stamina like any frost damage ("to Health
             // and Stamina"), so the bars in the frame below are post-drain.
             combat.fighters[target].drain_mirrored_pools(&resolved.components);
+            // ABSORB (report #670). Retail sends this tick through `ApplyDamage` →
+            // `ReceiveDamage` → `ResolveDamageEvents@0x1c53624`, so the wearer's
+            // `AbsorbBonusInstance$$DamageGiven@0x1e836b0` runs on it like on any hit:
+            // no source filter, AreaEffect (7) is periodic → X x 0.1 x 0.75, capped by
+            // the tick's Health damage. Paid before the frame is built so its
+            // `other_packed_stats` already carries the wearer's raised pools.
+            let absorbed =
+                apply_absorb_enchants(combat, wearer, target, resolved.source, resolved.total);
             let msg = {
                 let hit = &combat.fighters[target];
                 let wearing = &combat.fighters[wearer];
@@ -5618,8 +5631,13 @@ fn apply_continuous_area_damage(combat: &mut MatchCombat, now: Instant) -> Vec<(
                 )
             };
             debug!(
-                "combat event: gsid={} attacker_slot={wearer} target_slot={target} source=AreaEffect element={ty:?} damage={:.3} hp={hp_before}->{}",
-                combat.game_session_id, resolved.total, combat.fighters[target].health,
+                "combat event: gsid={} attacker_slot={wearer} target_slot={target} source=AreaEffect element={ty:?} damage={:.3} hp={hp_before}->{} absorbed=({},{},{})",
+                combat.game_session_id,
+                resolved.total,
+                combat.fighters[target].health,
+                absorbed[0],
+                absorbed[1],
+                absorbed[2],
             );
             for v in 0..combat.fighters.len() {
                 out.push((v, msg.clone()));
@@ -5637,8 +5655,15 @@ fn apply_continuous_area_damage(combat: &mut MatchCombat, now: Instant) -> Vec<(
         // Health, writes `sum x deltaTime` into a `DamageType.Health` (10) entry and
         // hands the list straight to `target.ReceiveDamage(list, DamageSource.None,
         // ActiveSide.None, attacker: wearer, fxOnly: false, wasOptimalBlocking)`.
-        // There is no `ResolveDamageTaken`, so no armour, resistance, block, Ward or
-        // Absorb touches it: the target loses exactly the rate.
+        // There is no `ResolveDamageTaken`, so no armour, resistance, block or the
+        // TARGET's Ward/Absorb negation pool touches it: the target loses exactly the
+        // rate.
+        //
+        // The WEARER's Absorb Health/Stamina/Magicka enchant does fire (report #670):
+        // `ReceiveDamage` runs `ResolveDamageEvents@0x1c53624`, which calls the
+        // attacker's `AbsorbBonusInstance$$DamageGiven@0x1e836b0` with no source
+        // filter. Source None is neither weapon-based (Heavy column) nor periodic
+        // (no x0.075), so each 1.38 tick restores min(1.38, X) — 6.9/s for any X.
         let rate = combat.fighters[wearer].loadout.continuous_health_reduction;
         if rate > 0.0 {
             let amount = rate * super::damage::CONTINUOUS_AREA_TICK_SECS;
@@ -5647,6 +5672,13 @@ fn apply_continuous_area_damage(combat: &mut MatchCombat, now: Instant) -> Vec<(
             combat.fighters[wearer].stats_reduction_carry = owed - whole;
             let hp_before = combat.fighters[target].health;
             combat.fighters[target].take_damage_at(whole as u32, due);
+            let absorbed = apply_absorb_enchants(
+                combat,
+                wearer,
+                target,
+                super::state::DamageSource::None,
+                amount,
+            );
             let msg = {
                 let hit = &combat.fighters[target];
                 let wearing = &combat.fighters[wearer];
@@ -5667,8 +5699,12 @@ fn apply_continuous_area_damage(combat: &mut MatchCombat, now: Instant) -> Vec<(
                 )
             };
             debug!(
-                "combat event: gsid={} attacker_slot={wearer} target_slot={target} source=None element=Health damage={amount:.3} hp={hp_before}->{}",
-                combat.game_session_id, combat.fighters[target].health,
+                "combat event: gsid={} attacker_slot={wearer} target_slot={target} source=None element=Health damage={amount:.3} hp={hp_before}->{} absorbed=({},{},{})",
+                combat.game_session_id,
+                combat.fighters[target].health,
+                absorbed[0],
+                absorbed[1],
+                absorbed[2],
             );
             for v in 0..combat.fighters.len() {
                 out.push((v, msg.clone()));
@@ -25861,5 +25897,198 @@ mod report_659_tests {
         assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
         assert!(count(&out, 39) >= 1);
         assert_eq!(sender_hits(&c), 0);
+    }
+}
+
+#[cfg(test)]
+mod report_670_absorb_from_armour_auras {
+    //! Report #670: which damage triggers the WEARER's Absorb Health / Stamina /
+    //! Magicka. `AbsorbBonusInstance$$DamageGiven@0x1e836b0` has no source filter —
+    //! only weapon equipped, target != wearer and periodic x0.075 (combat-spec 09
+    //! §2.3) — and runs from `ResolveDamageEvents@0x1c53624` on every `ReceiveDamage`.
+    //! So Lord's Mail's drain (source None, full) and Ebony Mail's / Rimelink's aura
+    //! (AreaEffect 7, x0.075) absorb. Wall of Fire's burn already did, as the Spell
+    //! (2) retail sends it; its test pins that against a switch to the ability's 7.
+    use std::time::{Duration, Instant};
+
+    use super::super::damage::DamageModel;
+    use super::super::loadout::apply_template_properties;
+    use super::super::state::{AbsorbEnchant, DamageSource, DamageType, MatchCombat};
+    use super::messages;
+
+    const EBONY_MAIL: &str = "def810af-e9f5-4e23-9247-1edf391d82e1";
+    const LORDS_MAIL: &str = "975509a9-196f-41c9-8df4-6f0e2d1f02ce";
+    const TICK: f32 = super::super::damage::CONTINUOUS_AREA_TICK_SECS;
+    /// A tier-10 Absorb Stamina/Magicka row: `[Light, Versatile, Heavy]`.
+    const X: [f32; 3] = [9.5, 12.45, 15.8];
+
+    fn absorb(stat: DamageType) -> AbsorbEnchant {
+        AbsorbEnchant { stat, by_weight: X }
+    }
+
+    /// Slot 0 wears `template` and `enchants`, at low pools so every restore shows;
+    /// slot 1 has a deep health pool so nothing dies.
+    fn setup(template: &str, enchants: Vec<AbsorbEnchant>) -> (MatchCombat, Instant) {
+        let now = Instant::now();
+        let mut c = super::tests::make_live_combat(now);
+        apply_template_properties(&mut c.fighters[0].loadout, template);
+        let f = &mut c.fighters[0];
+        f.loadout.absorb = enchants;
+        f.loadout.innate_healing_multiplier = 0.0;
+        f.max_health = 3_000;
+        f.health = 1_000;
+        f.max_stamina = 1_000;
+        f.stamina = 100;
+        f.max_magicka = 1_000;
+        f.magicka = 100;
+        c.fighters[1].max_health = 100_000;
+        c.fighters[1].health = 100_000;
+        (c, now)
+    }
+
+    /// Deliver exactly `n` continuous ticks, with no regeneration in between.
+    fn ticks(c: &mut MatchCombat, now: Instant, n: u32) -> Vec<(usize, Vec<u8>)> {
+        let interval = Duration::from_secs_f32(TICK);
+        let mut out = Vec::new();
+        for i in 1..=n {
+            let at = now + interval * i;
+            c.fighters[0].continuous_next_tick_at = Some(at);
+            out.extend(super::apply_continuous_area_damage(c, at));
+        }
+        out
+    }
+
+    fn pools(c: &MatchCombat) -> (u32, u32, u32) {
+        let f = &c.fighters[0];
+        (f.health, f.stamina, f.magicka)
+    }
+
+    /// `(source, propId 5 other_packed_stats)` of every op50 sent to viewer 0.
+    fn op50_other(out: &[(usize, Vec<u8>)]) -> Vec<(i64, u64)> {
+        out.iter()
+            .filter(|(v, f)| *v == 0 && messages::user_message_gmid(f) == Some(50))
+            .map(|(_, f)| {
+                let nd = arena_proto::parse_netdata(&f[2..]);
+                let other = match nd.get(5) {
+                    Some(arena_proto::NetDataValue::ULong(v)) => *v,
+                    got => panic!("propId 5 must be a ULong, got {got:?}"),
+                };
+                (nd.int(6).unwrap_or(-1), other)
+            })
+            .collect()
+    }
+
+    /// LORD'S MAIL. 25 drain ticks of 1.38 (5 s) restore min(1.38, X) each to the
+    /// wearer's absorb pool — 34.5 → 34 whole — for each of the three families.
+    /// Control: the same mail with no Absorb restores nothing.
+    #[test]
+    fn lords_mail_drain_absorbs_6_9_per_second_into_each_pool() {
+        let (mut c, now) = setup(LORDS_MAIL, vec![]);
+        ticks(&mut c, now, 25);
+        assert_eq!(
+            pools(&c),
+            (1_000, 100, 100),
+            "control: no Absorb, no restore"
+        );
+
+        for (stat, want) in [
+            (DamageType::Health, (1_034, 100, 100)),
+            (DamageType::Stamina, (1_000, 134, 100)),
+            (DamageType::Magicka, (1_000, 100, 134)),
+        ] {
+            let (mut c, now) = setup(LORDS_MAIL, vec![absorb(stat)]);
+            let out = ticks(&mut c, now, 25);
+            assert_eq!(pools(&c), want, "{stat:?}: 25 x 1.38 = 34.5 at 6.9/s");
+            // The drain frame already carries the wearer's raised pools.
+            let last = op50_other(&out)
+                .into_iter()
+                .filter(|(s, _)| *s == DamageSource::None as i64)
+                .last()
+                .expect("a Lord's Mail drain frame");
+            assert_eq!(
+                last.1,
+                c.fighters[0].packed_stats(),
+                "{stat:?}: op50 propId 5 is the post-absorb wearer"
+            );
+        }
+    }
+
+    /// EBONY MAIL. The 1.88 poison tick is AreaEffect (7), periodic: each pays
+    /// min(1.88, X) x 0.1 x 0.75 = 0.141. 100 ticks → 14.1 → 14 — not the 188 an
+    /// unscaled absorb would pay. Control: no Absorb, no restore.
+    #[test]
+    fn ebony_mail_aura_absorbs_at_the_periodic_rate() {
+        let (mut c, now) = setup(EBONY_MAIL, vec![]);
+        ticks(&mut c, now, 100);
+        assert_eq!(pools(&c).1, 100, "control: no Absorb, no restore");
+
+        let (mut c, now) = setup(EBONY_MAIL, vec![absorb(DamageType::Stamina)]);
+        let out = ticks(&mut c, now, 100);
+        assert_eq!(pools(&c).1, 114, "100 x 1.88 x 0.075 = 14.1");
+        let last = op50_other(&out)
+            .into_iter()
+            .filter(|(s, _)| *s == DamageSource::AreaEffect as i64)
+            .last()
+            .expect("an Ebony Mail aura frame");
+        assert_eq!(last.1, c.fighters[0].packed_stats());
+    }
+
+    /// WALL OF FIRE stays a Spell (2) burn, as retail sends it
+    /// (`AbilityDoFirewall.DamageActor@0x1e94904` passes a literal 2 to
+    /// `ResolveGenericDamage`; the ability's `get_DamageSource` = 7 only feeds the AI
+    /// estimate, combat-spec 14 §2.2). Slot 1 strikes slot 0, whose wall burns slot 1
+    /// for 50 Fire: slot 0's Absorb pays the full min(50, 15.8) per burn (10 burns →
+    /// 158, not the 11 a periodic x0.075 would pay), and the burned striker's Revenge
+    /// and Spell Revenge answer it.
+    #[test]
+    fn wall_of_fire_burn_is_a_spell_absorbs_in_full_and_provokes_revenge() {
+        for (revenge, spell_revenge) in [(true, false), (false, true)] {
+            let (mut c, now) = setup(EBONY_MAIL, vec![absorb(DamageType::Stamina)]);
+            // Strip the mail's aura: only the wall is under test.
+            c.fighters[0].loadout.continuous_damage.clear();
+            // Ten swings and ten Revenge answers must not end the round.
+            c.fighters[0].max_health = 100_000;
+            c.fighters[0].health = 100_000;
+            c.fighters[0].firewall_until = Some(now + Duration::from_secs(30));
+            c.fighters[0].firewall_damage = 50.0;
+            c.fighters[0].firewall_self_pct = 0.2;
+            if revenge {
+                c.fighters[1].loadout.revenge = vec![(DamageType::Fire, 40.0)];
+            }
+            if spell_revenge {
+                c.fighters[1].loadout.spell_revenge = vec![(DamageType::Fire, 40.0)];
+            }
+            let mut out = Vec::new();
+            for _ in 0..10 {
+                let hit = super::RetailDamageModel.resolve_attack(
+                    &c.fighters[1].loadout,
+                    &c.fighters[0],
+                    DamageSource::Attack,
+                    super::ActiveSide::Right,
+                    1.0,
+                    0,
+                    now,
+                );
+                out.extend(super::emit_damage(&mut c, 1, 0, &hit, now));
+            }
+            let sources: Vec<i64> = op50_other(&out).iter().map(|(s, _)| *s).collect();
+            let count = |src: DamageSource| sources.iter().filter(|s| **s == src as i64).count();
+            assert_eq!(
+                count(DamageSource::Spell),
+                10,
+                "every burn is Spell (2): {sources:?}"
+            );
+            assert_eq!(
+                count(DamageSource::AreaEffect),
+                0,
+                "no burn is AreaEffect (7)"
+            );
+            assert_eq!(
+                count(DamageSource::Revenge),
+                10,
+                "revenge={revenge} spell_revenge={spell_revenge}: each burn is answered"
+            );
+            assert_eq!(pools(&c).1, 258, "10 x min(50, 15.8) = 158, unscaled");
+        }
     }
 }
