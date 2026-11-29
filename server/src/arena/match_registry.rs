@@ -553,6 +553,13 @@ pub struct MatchRegistry {
     /// while that match still exists or for [`STALE_SOCKET_TTL`] after the address
     /// left it. Lock order: always taken last, never held while taking another.
     addr_owner: Mutex<HashMap<SocketAddr, (Uuid, Instant)>>,
+    /// For a connected address whose ENet CONNECT arrived while it was still a
+    /// stale socket of match X (see `addr_owner`): X, for as long as that ENet peer
+    /// lives. The CONNECT is what decides; a zombie peer that idles past the TTL and
+    /// is retried by [`MatchRegistry::recheck_reconnects`] stays refused (#681).
+    /// Cleared when the address is admitted or rebound, dropped with `connect_data`.
+    /// Lock order: a leaf, like `addr_owner`.
+    connect_bar: Mutex<HashMap<SocketAddr, Uuid>>,
 }
 
 /// **DEBUG/experimental.** One queued packet injection: raw decrypted s2c
@@ -625,6 +632,13 @@ pub struct DebugInjectResult {
 /// How long [`MatchRegistry::match_ended_at`] remembers a retired match.
 const ENDED_MEMORY: Duration = Duration::from_secs(3600);
 
+/// Whether an address that belonged to match `owner` (bound or released at `at`)
+/// is still barred from other matches (#681): `owner` is still registered, or the
+/// address left it under [`STALE_SOCKET_TTL`] ago.
+fn still_bars(matches: &HashMap<Uuid, Match>, owner: Uuid, at: Instant, now: Instant) -> bool {
+    matches.contains_key(&owner) || now.saturating_duration_since(at) < STALE_SOCKET_TTL
+}
+
 /// A match between humans: at least two peer slots, all of which filled once.
 fn is_pvp(m: &Match) -> bool {
     m.capacity >= 2 && m.reached_capacity
@@ -663,6 +677,7 @@ impl MatchRegistry {
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
+            connect_bar: Mutex::new(HashMap::new()),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -687,6 +702,7 @@ impl MatchRegistry {
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
+            connect_bar: Mutex::new(HashMap::new()),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -719,6 +735,7 @@ impl MatchRegistry {
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
+            connect_bar: Mutex::new(HashMap::new()),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -745,6 +762,12 @@ impl MatchRegistry {
         owners.insert(addr, (gsid, now));
     }
 
+    /// `addr` now belongs to a match by admission or rebind: whatever its CONNECT
+    /// was barred from no longer applies (#681).
+    fn clear_connect_bar(&self, addr: SocketAddr) {
+        self.connect_bar.lock().unwrap().remove(&addr);
+    }
+
     /// The match `addr` belonged to when that bars rebinding it into `target`: a
     /// different match that still exists, or one it left under [`STALE_SOCKET_TTL`]
     /// ago (#681). `matches` is the caller's locked registry.
@@ -755,15 +778,17 @@ impl MatchRegistry {
         target: Uuid,
         now: Instant,
     ) -> Option<Uuid> {
+        // Barred when its ENet CONNECT arrived: holds for that peer's lifetime.
+        let barred_at_connect = self.connect_bar.lock().unwrap().get(&addr).copied();
+        if let Some(bar) = barred_at_connect.filter(|bar| *bar != target) {
+            return Some(bar);
+        }
         let mut owners = self.addr_owner.lock().unwrap();
         let entry = owners.get_mut(&addr)?;
         let (owner, at) = *entry;
-        let stale = owner != target
-            && (matches.contains_key(&owner)
-                || now.saturating_duration_since(at) < STALE_SOCKET_TTL);
+        let stale = owner != target && still_bars(matches, owner, at, now);
         if stale {
-            // A socket that keeps dialling in as a stale one stays barred (a
-            // `recheck_reconnects` retry must not let it through once the TTL lapses).
+            // A socket that keeps dialling in as a stale one stays barred.
             entry.1 = now;
         }
         stale.then_some(owner)
@@ -990,6 +1015,7 @@ impl MatchRegistry {
         }
         self.addr_index.lock().unwrap().insert(peer, gsid);
         self.note_addr_owner(peer, gsid, Instant::now());
+        self.clear_connect_bar(peer);
         info!(
             "match registry: admitted {peer} (psess {player_session_id}) into match {gsid} [{}/{}]",
             m.players.len(),
@@ -1073,6 +1099,7 @@ impl MatchRegistry {
             }
         }
         self.note_addr_owner(peer, gsid, Instant::now());
+        self.clear_connect_bar(peer);
         info!(
             "match registry: connection {peer} bound to match {gsid} [{}/{}]",
             m.players.len(),
@@ -1327,6 +1354,7 @@ impl MatchRegistry {
         let rebind = migrate_player(m, &mut addr_index, player_idx, peer);
         self.note_addr_owner(old_peer, gsid, now);
         self.note_addr_owner(peer, gsid, now);
+        self.clear_connect_bar(peer);
         Some(rebind)
     }
 
@@ -1360,7 +1388,25 @@ impl MatchRegistry {
     /// and the slot may be live or parked (its peer already dropped).
     pub fn note_connect(&self, peer: SocketAddr, data: u32) -> Option<EncryptedPeerRebind> {
         self.connect_data.lock().unwrap().insert(peer, data);
+        self.note_connect_bar(peer, Instant::now());
         self.try_reconnect_rebind(peer, data)
+    }
+
+    /// Remember, for the lifetime of the ENet peer that just connected at `peer`,
+    /// the match it was a stale socket of at CONNECT time, if any (#681).
+    fn note_connect_bar(&self, peer: SocketAddr, now: Instant) {
+        let bar = {
+            let matches = self.matches.lock().unwrap();
+            let owners = self.addr_owner.lock().unwrap();
+            owners
+                .get(&peer)
+                .and_then(|&(owner, at)| still_bars(&matches, owner, at, now).then_some(owner))
+        };
+        let mut bars = self.connect_bar.lock().unwrap();
+        match bar {
+            Some(owner) => bars.insert(peer, owner),
+            None => bars.remove(&peer),
+        };
     }
 
     fn try_reconnect_rebind(&self, peer: SocketAddr, data: u32) -> Option<EncryptedPeerRebind> {
@@ -1434,6 +1480,7 @@ impl MatchRegistry {
         let rebind = migrate_player(m, &mut addr_index, player_idx, peer);
         self.note_addr_owner(old_peer, gsid, now);
         self.note_addr_owner(peer, gsid, now);
+        self.clear_connect_bar(peer);
         Some(rebind)
     }
 
@@ -1536,6 +1583,7 @@ impl MatchRegistry {
         addr_index.remove(peer);
         // The ENet peer at this address is gone; only a NEW connect may resume it.
         self.connect_data.lock().unwrap().remove(peer);
+        self.connect_bar.lock().unwrap().remove(peer);
         info!(
             "match registry: {peer} dropped from match {gsid}; slot parked {grace:?} for a reconnect"
         );
@@ -1570,6 +1618,7 @@ impl MatchRegistry {
             }
             for addr in expired {
                 info!("match registry: {addr} did not reconnect to match {gsid} within {grace:?}");
+                self.note_addr_owner(addr, *gsid, now);
                 out.extend(depart_player(m, &addr, now));
             }
             if m.players.is_empty() {
@@ -1588,6 +1637,7 @@ impl MatchRegistry {
     /// Forget the CONNECT `data` of an address whose ENet peer is gone.
     pub fn forget_connect(&self, peer: &SocketAddr) {
         self.connect_data.lock().unwrap().remove(peer);
+        self.connect_bar.lock().unwrap().remove(peer);
     }
 
     /// Drop a peer from its match (disconnect). When the last player leaves, the
@@ -3836,5 +3886,95 @@ mod tests {
             .rebind_encrypted_peer(fresh, &encrypted)
             .expect("a fresh port with valid ciphertext is the client");
         assert_eq!(rebind.old_addr, live);
+    }
+
+    /// The zombie can also dial in while its player is still in the lobby (no
+    /// match to refuse it from yet) and idle there. The CONNECT decided it was a
+    /// stale socket, so a later account sighting must not hand it the next match's
+    /// slot, however long after the TTL that comes.
+    #[test]
+    fn a_zombie_that_connected_in_the_lobby_stays_barred_past_the_ttl() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let previous: SocketAddr = "62.157.57.164:44004".parse().unwrap();
+        let live: SocketAddr = "62.157.57.164:49378".parse().unwrap();
+        let first = s681_match(&reg, previous);
+        reg.finish_for_test(first);
+        reg.take_finished_peers();
+        assert!(
+            reg.note_connect(previous, S681_DATA).is_none(),
+            "nothing to join"
+        );
+        reg.age_addr_owner_for_test(previous, STALE_SOCKET_TTL * 2);
+
+        let next = s681_match(&reg, live);
+        let account = Uuid::new_v4();
+        reg.set_slot_accounts(next, &[Some(account)]);
+        reg.note_account_ip(account, "10.1.2.3".parse().unwrap());
+        assert!(reg.recheck_reconnects().is_empty());
+        assert!(reg.is_active(&live));
+
+        // Once that ENet peer is gone, a NEW connect on the port is judged afresh.
+        reg.forget_connect(&previous);
+        assert!(reg.note_connect(previous, S681_DATA).is_some());
+    }
+
+    /// The address's match is still running (the player left a PvP match whose
+    /// opponent fights on): it is barred however long ago it was bound.
+    #[test]
+    fn an_address_of_a_match_still_running_cannot_rebind_elsewhere() {
+        let reg = MatchRegistry::new(4);
+        let previous: SocketAddr = "62.157.57.164:44004".parse().unwrap();
+        let opponent: SocketAddr = "5.195.212.19:44196".parse().unwrap();
+        let live: SocketAddr = "62.157.57.164:49378".parse().unwrap();
+        let first = Uuid::new_v4();
+        assert!(reg.allocate_with_bots_and_peer_ips(
+            &["p-a".to_string(), "p-b".to_string()],
+            vec![Loadout::default(), Loadout::default()],
+            first,
+            2,
+            &[Some(s681_ip()), Some(opponent.ip())],
+            MatchRankingContext::default(),
+        ));
+        reg.note_connect(previous, S681_DATA);
+        reg.admit_connection(previous, &[3u8; 32])
+            .expect("admitted");
+        reg.admit_connection(opponent, &[4u8; 32])
+            .expect("admitted");
+        reg.peer_departed(&previous, Instant::now());
+        reg.forget_connect(&previous);
+        reg.age_addr_owner_for_test(previous, STALE_SOCKET_TTL * 2);
+
+        s681_match(&reg, live);
+        assert!(reg.note_connect(previous, S681_DATA).is_none());
+        assert!(reg.is_active(&live));
+    }
+
+    /// The TTL runs from when the previous match ENDED, not from when the address
+    /// joined it: a long match must not age its sockets out while it is played.
+    #[test]
+    fn the_ttl_runs_from_the_previous_matchs_end() {
+        for parked_out in [false, true] {
+            let reg = MatchRegistry::new_with_reconnect(4, D45);
+            let previous: SocketAddr = "62.157.57.164:44004".parse().unwrap();
+            let live: SocketAddr = "62.157.57.164:49378".parse().unwrap();
+            let first = s681_match(&reg, previous);
+            // Bound well over a TTL ago, then the match ends now.
+            reg.age_addr_owner_for_test(previous, STALE_SOCKET_TTL * 2);
+            if parked_out {
+                let t0 = Instant::now();
+                assert!(reg.park_departed(&previous, t0));
+                reg.expire_parked(t0 + Duration::from_secs(21));
+                assert_eq!(reg.active_count(), 0, "the expiry retired the match");
+            } else {
+                reg.finish_for_test(first);
+                reg.take_finished_peers();
+            }
+            s681_match(&reg, live);
+            assert!(
+                reg.note_connect(previous, S681_DATA).is_none(),
+                "parked_out={parked_out}: just released"
+            );
+            assert!(reg.is_active(&live));
+        }
     }
 }
