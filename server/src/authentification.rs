@@ -2683,7 +2683,7 @@ mod device_identity_claim_tests {
     }
 
     const MOVES_MIGRATION: &str =
-        include_str!("../../migrations/2026-11-23-000000-0000_device_binding_moves/up.sql");
+        include_str!("../../migrations/2026-11-23-000001-0000_device_binding_moves/up.sql");
 
     async fn add_user(conn: &mut AsyncPgConnection) -> Uuid {
         let id = Uuid::new_v4();

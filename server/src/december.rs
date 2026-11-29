@@ -436,7 +436,7 @@ mod tests {
                 user_id UUID);
         ";
         const MIGRATION: &str = include_str!(
-            "../../migrations/2026-11-24-000000-0000_december_2026_door_holders/up.sql"
+            "../../migrations/2026-11-24-000003-0000_december_2026_door_holders/up.sql"
         );
 
         async fn connect() -> Option<AsyncPgConnection> {

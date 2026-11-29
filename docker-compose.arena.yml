@@ -181,6 +181,22 @@ services:
           exit 0
         fi
 
+        # RENAMES. Three migrations once shared a version with a twin, and diesel
+        # CLI keys on the version, so a fresh `diesel migration run` silently
+        # skipped one of each pair. They were renamed (SQL unchanged). A database
+        # that applied one under its old name records the new name too, so this
+        # loop never re-runs it.
+        for pair in \
+          2026-11-15-000000-0000_arena_match_results_classic_delta:2026-11-15-000001-0000_arena_match_results_classic_delta \
+          2026-11-23-000000-0000_device_binding_moves:2026-11-23-000001-0000_device_binding_moves \
+          2026-11-24-000000-0000_december_2026_door_holders:2026-11-24-000003-0000_december_2026_door_holders; do
+          old=$${pair%%:*}; new=$${pair##*:}
+          if [ -n "$$($$PSQL -c "SELECT 1 FROM schema_migrations WHERE version = '$$old'")" ]; then
+            $$PSQL -c "INSERT INTO schema_migrations(version) VALUES ('$$new') ON CONFLICT DO NOTHING"
+            echo "[arena-migrate] renamed $$old -> $$new (already applied)"
+          fi
+        done
+
         n=0
         for d in $$(ls -d /migrations/*/ | sort); do
           v=$$(basename "$$d")

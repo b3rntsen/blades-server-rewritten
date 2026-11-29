@@ -931,7 +931,7 @@ mod tests {
                     "../../../migrations/2026-10-10-000000-0000_alts_own_arena_history/up.sql"
                 ),
                 include_str!(
-                    "../../../migrations/2026-11-15-000000-0000_arena_match_results_classic_delta/up.sql"
+                    "../../../migrations/2026-11-15-000001-0000_arena_match_results_classic_delta/up.sql"
                 ),
             ] {
                 conn.batch_execute(ddl).await.unwrap();
