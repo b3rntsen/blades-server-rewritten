@@ -291,7 +291,9 @@ fn assemble_generated_data_list(
 ///
 /// Do not replace the whole generated-data object: an entered quest may already carry
 /// enemy/chest state authored by retail or imported with the character. The fresh item
-/// map is safe because its rolls are deterministic for the dungeon + spawn ids.
+/// map is safe because its rolls are deterministic for the dungeon + spawn ids (a
+/// story row seeded per character since #675 takes the unseeded map here, which only
+/// ever replaces item loot that is entirely empty).
 fn refresh_empty_item_loot(stored: &mut DungeonGeneratedData, fresh: DungeonGeneratedData) -> bool {
     let has_item_loot = |data: &DungeonGeneratedData| {
         data.item_generated_data.values().flatten().any(|item| {

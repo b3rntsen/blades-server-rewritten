@@ -2253,7 +2253,9 @@ mod report_675_opener_cap_tests {
             for key in 0..300u64 {
                 let chest_key = format!("675-same:{tier}:{key}");
                 let uncapped = roll_loot(&t, tier, 20, &chest_key, &empty).unwrap();
-                let at_100 = roll_loot_for_opener(&t, tier, 20, &chest_key, &empty, 100).unwrap();
+                // A cap at the top required level (50) moves nothing.
+                let at_100 =
+                    roll_loot_with_cap(&t, tier, 20, &chest_key, &empty, Some(50)).unwrap();
                 assert_eq!(
                     serde_json::to_value(&uncapped).unwrap(),
                     serde_json::to_value(&at_100).unwrap()

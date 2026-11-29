@@ -592,7 +592,8 @@ mod collect_response_tests {
                         assert!(counts.contains(q), "tier {tier}: {q} soul gems at 70");
                     }
                 }
-                // At 44 the chest is paid exactly as rolled.
+                // At 44 the chest's stackables are paid exactly as rolled (its gear is
+                // capped at 44, #675).
                 let low = collect_reward_for(&payload, &tables, uid, &key, &Default::default(), 44);
                 let rolled = chests::roll_loot(
                     &tables,

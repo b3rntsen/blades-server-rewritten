@@ -532,7 +532,7 @@ struct LootSeedContext {
     /// changes which band a draw reads and nothing else.
     loot_shift: i64,
     /// The highest gear `requiredLevel` an enemy may drop: the character's level
-    /// below 45, `None` (no cap) from 45 and for an unknown character
+    /// below 45, `None` (no cap) from 45 and wherever no character is known
     /// ([`crate::features::loot_level::gear_cap`], #675). Like `loot_shift`, never
     /// part of the seed: it only replaces an over-level gear draw.
     gear_cap: Option<u64>,
@@ -4910,7 +4910,9 @@ mod report_675_gear_cap_tests {
         let gd = game_data();
         for run in 0..20 {
             assert_eq!(
-                serde_json::to_value(job_dungeon(&gd, run, 60, gear_cap(45))).unwrap(),
+                // A cap at the top required level (50) moves nothing: the swap
+                // only ever touches a draw above the cap.
+                serde_json::to_value(job_dungeon(&gd, run, 60, Some(50))).unwrap(),
                 serde_json::to_value(job_dungeon(&gd, run, 60, None)).unwrap()
             );
         }
