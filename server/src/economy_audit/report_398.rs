@@ -352,7 +352,11 @@ fn levels_below_45_are_unchanged() {
 }
 
 const PINNED_BELOW_45: [(&str, u64); 9] = [
-    ("events", 0x5d87_480d_30be_15bb),
+    // #672 re-pins events (2026-11-29): EQ30, EQ38, EQ40, EQ41 and EQ42 pay the
+    // legendary Sigil ladder and EQ28 the rare one, per their APK rarity, instead of
+    // the uncommon ladder they were copied with. Only Sigil counts moved; every
+    // other source's digest is unchanged (was 0x5d87_480d_30be_15bb).
+    ("events", 0xac4e_c016_29af_08f2),
     ("daily", 0x9383_a385_9613_ac82),
     ("abyss_rewards", 0x6978_dbed_683e_0aee),
     ("abyss_floor", 0xbda8_123f_7ab4_feb4),
@@ -382,6 +386,7 @@ const PINNED_BELOW_45: [(&str, u64); 9] = [
 /// level's, every soul gem Grand by #388): the 45-48 digest printed on fork/main
 /// 54cfbccb before the change. The 1-48 digest is also still the one this test
 /// file pinned for #398's `levels_below_49_are_unchanged` (0x5351_4151_1ca6_22e9).
+/// Both were re-pinned once since, for #672's Sigil ladders (see the constant).
 #[test]
 fn event_fixed_rewards_at_45_to_48_are_unchanged() {
     let ctx = Ctx::load();
@@ -392,12 +397,14 @@ fn event_fixed_rewards_at_45_to_48_are_unchanged() {
     );
     assert_eq!(
         event_fixed_rewards_digest(&ctx, 1..=48),
-        0x5351_4151_1ca6_22e9,
+        0xeea0_8ae1_57bb_987e,
         "an event's fixed rewards moved below 49"
     );
 }
 
-const PINNED_EVENT_FIXED_45_TO_48: u64 = 0x6f1f_349b_ab8b_f2d3;
+// #672 re-pins (2026-11-29): six authored events' Sigil ladders now follow their APK
+// rarity (was 0x6f1f_349b_ab8b_f2d3; the 1-48 digest was 0x5351_4151_1ca6_22e9).
+const PINNED_EVENT_FIXED_45_TO_48: u64 = 0x541a_cf84_d6f5_21e5;
 
 /// Prints the digests the two tests above pin: `cargo test -p server
 /// report_398::print_digests -- --ignored --nocapture`.
