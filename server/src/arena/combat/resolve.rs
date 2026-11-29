@@ -4112,15 +4112,15 @@ fn apply_wall_of_fire_burns(
             break;
         }
         let attacker_loadout = combat.fighters[owner].loadout.clone();
-        // `FirewallAbility.get_DamageSource` returns 7 (AreaEffect), not Spell (report
-        // #670). That makes the burn periodic for the owner's Absorb (x0.075), keeps it
-        // out of Revenge / Spell Revenge (`IsDirectDamage` excludes 7), and makes it
-        // unblockable and undodgeable (`IsBlockable` / `IsDodgeable` have no bit for
-        // 7). Resist Spells and the racial spell factors treat 7 like Spell.
+        // Spell (2), not the ability's `get_DamageSource` (7): the burn is
+        // `AbilityDoFirewall.DamageActor@0x1e94904` → `ResolveGenericDamage(..., Fire,
+        // damageSource: 2 (literal `mov w2, 2` @0x1e949c8), ...)`. The 7 only feeds the
+        // AI's `EstimateDamage` (combat-spec 14 §2.2). So the owner's Absorb pays in
+        // full and the burned striker's Revenge / Spell Revenge answer it (#670).
         let resolved = RetailDamageModel.resolve_flat(
             &attacker_loadout,
             &combat.fighters[attacker_slot],
-            super::state::DamageSource::AreaEffect,
+            super::state::DamageSource::Spell,
             ActiveSide::Middle,
             super::state::DamageType::Fire,
             burn,
@@ -15402,9 +15402,9 @@ mod shipped_effects_tests {
         );
         assert!(
             op50_sources(&out).iter().any(|(_, source, tys)| *source
-                == super::super::state::DamageSource::AreaEffect as i64
+                == super::super::state::DamageSource::Spell as i64
                 && tys.contains(&(DamageType::Fire as i64))),
-            "the burn is an AreaEffect-source (7) Fire op50 (`FirewallAbility.get_DamageSource`)",
+            "the burn is a Spell-source Fire op50",
         );
     }
 
@@ -25906,9 +25906,9 @@ mod report_670_absorb_from_armour_auras {
     //! Magicka. `AbsorbBonusInstance$$DamageGiven@0x1e836b0` has no source filter —
     //! only weapon equipped, target != wearer and periodic x0.075 (combat-spec 09
     //! §2.3) — and runs from `ResolveDamageEvents@0x1c53624` on every `ReceiveDamage`.
-    //! So Lord's Mail's drain (source None), Ebony Mail's / Rimelink's aura
-    //! (AreaEffect 7) and Wall of Fire's burn (`FirewallAbility.get_DamageSource` =
-    //! 7) all absorb; the last two at x0.075.
+    //! So Lord's Mail's drain (source None, full) and Ebony Mail's / Rimelink's aura
+    //! (AreaEffect 7, x0.075) absorb. Wall of Fire's burn already did, as the Spell
+    //! (2) retail sends it; its test pins that against a switch to the ability's 7.
     use std::time::{Duration, Instant};
 
     use super::super::damage::DamageModel;
@@ -26033,85 +26033,62 @@ mod report_670_absorb_from_armour_auras {
         assert_eq!(last.1, c.fighters[0].packed_stats());
     }
 
-    /// WALL OF FIRE. Slot 1 strikes slot 0, whose wall burns slot 1 for 50 Fire. The
-    /// burn goes out as AreaEffect (7), slot 0's Absorb pays min(50, 15.8) x 0.075 =
-    /// 1.185 per burn (10 burns → 11, not 158), and the burned striker's Revenge and
-    /// Spell Revenge stay silent.
+    /// WALL OF FIRE stays a Spell (2) burn, as retail sends it
+    /// (`AbilityDoFirewall.DamageActor@0x1e94904` passes a literal 2 to
+    /// `ResolveGenericDamage`; the ability's `get_DamageSource` = 7 only feeds the AI
+    /// estimate, combat-spec 14 §2.2). Slot 1 strikes slot 0, whose wall burns slot 1
+    /// for 50 Fire: slot 0's Absorb pays the full min(50, 15.8) per burn (10 burns →
+    /// 158, not the 11 a periodic x0.075 would pay), and the burned striker's Revenge
+    /// and Spell Revenge answer it.
     #[test]
-    fn wall_of_fire_burn_is_area_effect_absorbs_periodic_and_skips_revenge() {
-        let (mut c, now) = setup(EBONY_MAIL, vec![absorb(DamageType::Stamina)]);
-        // Strip the mail's aura: only the wall is under test.
-        c.fighters[0].loadout.continuous_damage.clear();
-        // Ten swings must not end the round.
-        c.fighters[0].max_health = 100_000;
-        c.fighters[0].health = 100_000;
-        c.fighters[0].firewall_until = Some(now + Duration::from_secs(30));
-        c.fighters[0].firewall_damage = 50.0;
-        c.fighters[0].firewall_self_pct = 0.2;
-        c.fighters[1].loadout.revenge = vec![(DamageType::Fire, 40.0)];
-        c.fighters[1].loadout.spell_revenge = vec![(DamageType::Fire, 40.0)];
-        let mut out = Vec::new();
-        for _ in 0..10 {
-            let hit = super::RetailDamageModel.resolve_attack(
-                &c.fighters[1].loadout,
-                &c.fighters[0],
-                DamageSource::Attack,
-                super::ActiveSide::Right,
-                1.0,
-                0,
-                now,
-            );
-            out.extend(super::emit_damage(&mut c, 1, 0, &hit, now));
-        }
-        let sources: Vec<i64> = op50_other(&out).iter().map(|(s, _)| *s).collect();
-        assert_eq!(
-            sources
-                .iter()
-                .filter(|s| **s == DamageSource::AreaEffect as i64)
-                .count(),
-            10,
-            "every burn goes out as AreaEffect (7): {sources:?}"
-        );
-        assert!(
-            !sources.contains(&(DamageSource::Spell as i64)),
-            "no burn is a Spell (2): {sources:?}"
-        );
-        assert!(
-            !sources.contains(&(DamageSource::Revenge as i64)),
-            "the burn does not provoke Revenge / Spell Revenge: {sources:?}"
-        );
-        assert_eq!(pools(&c).1, 111, "10 x min(50, 15.8) x 0.075 = 11.85");
-    }
-
-    /// CONTROL for the Revenge half: the same Revenge / Spell Revenge rings DO answer
-    /// a direct Fire Spell, so their silence above is the source, not the setup.
-    #[test]
-    fn control_a_direct_fire_spell_does_provoke_revenge() {
+    fn wall_of_fire_burn_is_a_spell_absorbs_in_full_and_provokes_revenge() {
         for (revenge, spell_revenge) in [(true, false), (false, true)] {
-            let (mut c, now) = setup(EBONY_MAIL, vec![]);
+            let (mut c, now) = setup(EBONY_MAIL, vec![absorb(DamageType::Stamina)]);
+            // Strip the mail's aura: only the wall is under test.
             c.fighters[0].loadout.continuous_damage.clear();
+            // Ten swings and ten Revenge answers must not end the round.
+            c.fighters[0].max_health = 100_000;
+            c.fighters[0].health = 100_000;
+            c.fighters[0].firewall_until = Some(now + Duration::from_secs(30));
+            c.fighters[0].firewall_damage = 50.0;
+            c.fighters[0].firewall_self_pct = 0.2;
             if revenge {
                 c.fighters[1].loadout.revenge = vec![(DamageType::Fire, 40.0)];
             }
             if spell_revenge {
                 c.fighters[1].loadout.spell_revenge = vec![(DamageType::Fire, 40.0)];
             }
-            let hit = super::RetailDamageModel.resolve_flat(
-                &c.fighters[0].loadout.clone(),
-                &c.fighters[1],
-                DamageSource::Spell,
-                super::ActiveSide::Middle,
-                DamageType::Fire,
-                50.0,
-                now,
+            let mut out = Vec::new();
+            for _ in 0..10 {
+                let hit = super::RetailDamageModel.resolve_attack(
+                    &c.fighters[1].loadout,
+                    &c.fighters[0],
+                    DamageSource::Attack,
+                    super::ActiveSide::Right,
+                    1.0,
+                    0,
+                    now,
+                );
+                out.extend(super::emit_damage(&mut c, 1, 0, &hit, now));
+            }
+            let sources: Vec<i64> = op50_other(&out).iter().map(|(s, _)| *s).collect();
+            let count = |src: DamageSource| sources.iter().filter(|s| **s == src as i64).count();
+            assert_eq!(
+                count(DamageSource::Spell),
+                10,
+                "every burn is Spell (2): {sources:?}"
             );
-            let out = super::emit_damage(&mut c, 0, 1, &hit, now);
-            assert!(
-                op50_other(&out)
-                    .iter()
-                    .any(|(s, _)| *s == DamageSource::Revenge as i64),
-                "revenge={revenge} spell_revenge={spell_revenge}: a Spell provokes it"
+            assert_eq!(
+                count(DamageSource::AreaEffect),
+                0,
+                "no burn is AreaEffect (7)"
             );
+            assert_eq!(
+                count(DamageSource::Revenge),
+                10,
+                "revenge={revenge} spell_revenge={spell_revenge}: each burn is answered"
+            );
+            assert_eq!(pools(&c).1, 258, "10 x min(50, 15.8) = 158, unscaled");
         }
     }
 }
