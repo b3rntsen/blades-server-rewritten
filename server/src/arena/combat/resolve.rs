@@ -2190,6 +2190,13 @@ pub(super) fn resolve_ability_cast(
                 None => Duration::from_secs(1),
             };
         out.extend(end_stagger_for_quick_maneuver(combat, sender, now, ends_at));
+        // A Quick maneuver chained onto one that ended a stagger (Recovery Strikes,
+        // then a dodge) is still in that logical Maneuver: move its closing Idle to
+        // THIS maneuver's end, or the earlier one's Idle cuts this clip on both
+        // screens. `schedule_state` replaces the standing Idle.
+        if combat.fighters[sender].actor_state() == ActorStateType::Maneuver {
+            combat.fighters[sender].schedule_state(ends_at, ActorStateType::Idle);
+        }
     }
     let state_frame = if tag == AbilityTag::Maneuver {
         // `actor_animation_for_maneuver` returns None for a maneuver the corpus
@@ -3371,11 +3378,6 @@ fn apply_shipped_effects(
     )
 }
 
-/// The effects a rank ships for its CASTER that begin with the execution rather than
-/// with a hit: the cures, `_bonusResistance` and the dodge window. For a spell they
-/// run with the rest at impact, as before; a maneuver runs them at the cast, because
-/// its hit now lands at the authored time (05-D5) and the dodge window runs from
-/// `BeginExecution` (04-DG1).
 /// A QUICK maneuver cast through a stagger ENDS the stagger (tracker #669).
 ///
 /// Retail, 95 sessions / 351 Staggered windows: 47 of 49 Quick maneuvers cast inside
@@ -3417,6 +3419,11 @@ fn end_stagger_for_quick_maneuver(
     out
 }
 
+/// The effects a rank ships for its CASTER that begin with the execution rather than
+/// with a hit: the cures, `_bonusResistance` and the dodge window. For a spell they
+/// run with the rest at impact, as before; a maneuver runs them at the cast, because
+/// its hit now lands at the authored time (05-D5) and the dodge window runs from
+/// `BeginExecution` (04-DG1).
 fn apply_caster_begin_effects(
     combat: &mut MatchCombat,
     caster: usize,
@@ -18080,8 +18087,23 @@ mod shipped_effects_tests {
         .unwrap_or_else(|| panic!("{name}: authored maneuver timing"))
         .end;
         assert!(0.6 + end + 0.05 < 2.5, "{name}: the maneuver must end inside the old stun");
+        let is_idle = |f: &Vec<u8>| {
+            messages::user_message_gmid(f) == Some(39)
+                && arena_proto::parse_netdata(&f[2..]).int(6)
+                    == Some(ActorStateType::Idle as u8 as i64)
+        };
+        let early = on_tick(&mut c, cast_at + Duration::from_secs_f32(end - 0.05), false);
+        assert!(
+            !early.iter().any(|(_, f)| is_idle(f)),
+            "{name}: no Idle before OnManeuverEnded"
+        );
         let after = cast_at + Duration::from_secs_f32(end + 0.05);
         let tick = on_tick(&mut c, after, false);
+        assert_eq!(
+            tick.iter().filter(|(_, f)| is_idle(f)).count(),
+            2,
+            "{name}: one closing Idle per viewer"
+        );
         let idle = tick.iter().any(|(_, f)| {
             messages::user_message_gmid(f) == Some(39)
                 && arena_proto::parse_netdata(&f[2..]).int(6)
@@ -18112,6 +18134,54 @@ mod shipped_effects_tests {
     fn report_669_recovery_strikes_through_a_stagger_ends_it() {
         assert_quick_maneuver_ends_stagger("RecoveryStrikes", false);
         assert_quick_maneuver_ends_stagger("RecoveryStrikes", true);
+    }
+
+    /// Review of #669: Recovery Strikes ends the stun, then a dodge 0.5 s later. The
+    /// Idle Recovery Strikes scheduled must not fire into the dodge; the one Idle
+    /// comes at the DODGE's `OnManeuverEnded`.
+    #[test]
+    fn report_669_a_dodge_chained_after_recovery_strikes_keeps_its_own_end() {
+        let now = Instant::now();
+        let mut c = combat2(now);
+        c.fighters[0].max_stamina = 5_000;
+        c.fighters[0].stamina = 5_000;
+        assert!(c.fighters[0].apply_stagger_for(now, 2.5));
+        let _ = emit_status_removals(&mut c, now);
+        let _ = c.fighters[0].take_state_changes();
+        let obj = c.fighters[0].net_object_id;
+        let rs_at = now + Duration::from_millis(600);
+        let rs = messages::request_execute_ability(obj, uuid_of("RecoveryStrikes"));
+        assert!(!on_c2s_input(&mut c, 0, &rs, rs_at).is_empty());
+        let dodge_at = rs_at + Duration::from_millis(500);
+        let dodge_uuid = uuid_of("AdrenalineDodge");
+        let dodge = messages::request_execute_ability(obj, dodge_uuid);
+        assert!(!on_c2s_input(&mut c, 0, &dodge, dodge_at).is_empty());
+        let end = super::super::interrupts::maneuver_timing(
+            dodge_uuid,
+            1,
+            super::super::interrupts::timing_weapon(&c.fighters[0]),
+        )
+        .expect("Adrenaline Dodge timing")
+        .end;
+        let dodge_end = dodge_at + Duration::from_secs_f32(end);
+        let mut idles = Vec::new();
+        let mut t = dodge_at;
+        while t < dodge_end + Duration::from_millis(200) {
+            t += Duration::from_millis(10);
+            for (_, f) in on_tick(&mut c, t, false) {
+                if messages::user_message_gmid(&f) == Some(39)
+                    && arena_proto::parse_netdata(&f[2..]).int(6)
+                        == Some(ActorStateType::Idle as u8 as i64)
+                {
+                    idles.push(t);
+                }
+            }
+        }
+        assert_eq!(idles.len(), 2, "one closing Idle per viewer, got {idles:?}");
+        assert!(
+            idles.iter().all(|t| *t >= dodge_end),
+            "the Idle must not fire before the dodge ends"
+        );
     }
 
     /// The dodges already ended the stagger, but sent the remove AFTER the op58 (and
