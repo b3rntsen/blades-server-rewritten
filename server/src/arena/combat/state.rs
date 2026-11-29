@@ -2844,10 +2844,12 @@ impl Fighter {
             return;
         }
         self.maneuver_pose = None;
-        // Only an Idle closes the pose. A Quick strike cast while staggered or
-        // paralysed (`performable_while_staggered`) leaves that state held; replaying
-        // it here would send a second 39 Staggered mid-stagger, and the stagger's own
-        // end already sends the Idle that closes the client's maneuver.
+        // Only an Idle closes the pose. A Quick maneuver cast through a stagger ends
+        // the stagger and schedules its own Idle at `OnManeuverEnded`
+        // (`end_stagger_for_maneuver`, #669), whose transition retires this pose. Any
+        // other held state (Paralyzed, Dead, a re-stagger) must not be replayed here:
+        // that would send a second 39 for a state already on the wire, and its own end
+        // sends the Idle that closes the client's maneuver.
         if self.actor_state != ActorStateType::Idle {
             return;
         }
@@ -3165,6 +3167,43 @@ impl Fighter {
         self.guard_gate_pending = false;
         self.raise_guard(at);
         true
+    }
+
+    /// End a running stagger because a Quick maneuver was cast through it (#669; see
+    /// `resolve::end_stagger_for_quick_maneuver`). The logical state becomes Maneuver
+    /// WITHOUT a transition — the caller's op58 announces it — and returns to Idle at
+    /// `ends_at`. Returns the op51 removes the clients are owed, in retail's order
+    /// (StaggeredWeakness first, then Staggered carrying the time it had left), and
+    /// marks them sent so the end-of-tick diff does not repeat them. Empty when the
+    /// fighter is not staggered.
+    pub fn end_stagger_for_maneuver(
+        &mut self,
+        now: Instant,
+        ends_at: Instant,
+    ) -> Vec<(StatusEffectType, f32)> {
+        if !self.is_staggered(now) {
+            return Vec::new();
+        }
+        let mut removes = Vec::new();
+        if self.has_staggered_weakness(now)
+            || self
+                .announced_statuses
+                .contains(&StatusEffectType::StaggeredWeakness)
+        {
+            removes.push((StatusEffectType::StaggeredWeakness, 0.0));
+        }
+        let remaining = self
+            .staggered_until
+            .map_or(0.0, |until| until.saturating_duration_since(now).as_secs_f32());
+        removes.push((StatusEffectType::Staggered, remaining));
+        self.staggered_until = None;
+        self.weakness_rating = 0.0;
+        self.set_logical_state_silently(ActorStateType::Maneuver, now);
+        self.schedule_state(ends_at, ActorStateType::Idle);
+        for (status, _) in &removes {
+            self.acknowledge_status_removed(*status);
+        }
+        removes
     }
 
     /// Clear an expired stagger, returning true when the fighter just recovered.
