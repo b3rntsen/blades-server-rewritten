@@ -982,14 +982,55 @@ pub async fn pending_for_live_alt(
     conn: &mut AsyncPgConnection,
     character_id: Uuid,
 ) -> Result<Vec<FightGiftRow>> {
-    Ok(diesel::sql_query(
+    pending_rows(conn, character_id, false).await
+}
+
+/// [`pending_for_live_alt`], every row locked `FOR UPDATE` — the bundle claim
+/// (tracker #658). A row a racing claim grants while this waits drops out of
+/// the result: Postgres re-checks `granted_at IS NULL` on the row it waited for.
+pub async fn pending_for_live_alt_locked(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+) -> Result<Vec<FightGiftRow>> {
+    pending_rows(conn, character_id, true).await
+}
+
+async fn pending_rows(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+    lock: bool,
+) -> Result<Vec<FightGiftRow>> {
+    Ok(diesel::sql_query(format!(
         "SELECT g.id, g.user_id, g.character_id, g.source_alt_uuid, g.milestone, g.item, \
                 g.created_at, g.granted_at \
          FROM arena_fight_gifts g \
          WHERE g.character_id = $1 AND g.granted_at IS NULL \
            AND (g.source_alt_uuid IS NULL OR g.source_alt_uuid IS NOT DISTINCT FROM \
                 (SELECT live.source_alt_uuid FROM characters live WHERE live.id = g.character_id)) \
-         ORDER BY g.milestone",
+         ORDER BY g.milestone, g.id{}",
+        if lock { " FOR UPDATE OF g" } else { "" }
+    ))
+    .bind::<diesel::sql_types::Uuid, _>(character_id)
+    .load(conn)
+    .await?)
+}
+
+/// This character's claimed gifts that share their `granted_at` with at least
+/// one other — the rows of claimed bundles (tracker #658), which a bundle
+/// claim grants under one timestamp. Oldest milestone first.
+pub async fn granted_in_bundles(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+) -> Result<Vec<FightGiftRow>> {
+    Ok(diesel::sql_query(
+        "SELECT g.id, g.user_id, g.character_id, g.source_alt_uuid, g.milestone, g.item, \
+                g.created_at, g.granted_at \
+         FROM arena_fight_gifts g \
+         WHERE g.character_id = $1 AND g.granted_at IN ( \
+             SELECT granted_at FROM arena_fight_gifts \
+             WHERE character_id = $1 AND granted_at IS NOT NULL \
+             GROUP BY granted_at HAVING count(*) > 1) \
+         ORDER BY g.granted_at, g.milestone, g.id",
     )
     .bind::<diesel::sql_types::Uuid, _>(character_id)
     .load(conn)

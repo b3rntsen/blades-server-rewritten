@@ -85,25 +85,36 @@ pub async fn get_announcements(
         Err(e) => log::warn!("announcements: arena trophy gifts unavailable: {e}"),
     }
 
-    // The arena weapon gift (owner-approved #390/#391), for the same reason: its
-    // id is only discoverable here. ONE at a time — the oldest unclaimed for the
-    // alt playing now; the next appears once it is claimed. A failure (the table
-    // not yet migrated) costs only this banner, never the feed.
+    // The arena gifts — the every-25th-fight weapon (owner-approved #390/#391)
+    // and the arena events' gifts (tracker #526) — for the same reason: their
+    // ids are only discoverable here. ALL of them at once, as ONE gift
+    // (tracker #650/#658): the client shows one banner per refresh and never
+    // refetches after a claim, so offering them one at a time left most of
+    // them unclaimed. One pending row keeps its own id; several are a bundle
+    // (`arena_gift_bundle`). A failure (the table not yet migrated) costs only
+    // this banner, never the feed.
     //
-    // An arena EVENT gift with no room in the backpack for any of its gear is
-    // skipped until there is room (tracker #651): its view would list nothing,
-    // which the client refuses, and a claim would hand over nothing.
+    // A row with no room in the backpack for any of its gear is left out until
+    // there is room (tracker #651): it would hand over nothing.
     match crate::arena::arena_fight_gift::pending_for_live_alt(&mut conn, character_id).await {
-        Ok(pending) => {
-            let economy =
-                crate::global_gift::economy_for_arena_gifts(&mut conn, character_id, &pending)
-                    .await;
-            if let Some(gift) = pending.into_iter().find(|gift| {
-                crate::global_gift::arena_gift_view(gift, economy.as_ref(), &app_state).is_some()
-            }) {
-                announcements.push(arena_weapon_gift_announcement(&gift, now));
+        Ok(pending) if !pending.is_empty() => {
+            match crate::global_gift::arena_bundle_preview(
+                &mut conn,
+                character_id,
+                pending,
+                &app_state,
+            )
+            .await
+            {
+                Some(walk) => {
+                    if let Some(id) = walk.advertised_id() {
+                        announcements.push(arena_gift_announcement(id, &walk.rows, now));
+                    }
+                }
+                None => log::warn!("announcements: no economy row for {character_id}"),
             }
         }
+        Ok(_) => {}
         Err(e) => log::warn!("announcements: arena weapon gifts unavailable: {e}"),
     }
 
@@ -298,22 +309,25 @@ fn authored_gift_announcement(
     }
 }
 
-/// The banner for one arena weapon gift (owner-approved #390/#391).
+/// The banner for the pending arena gifts (owner-approved #390/#391, tracker
+/// #526, bundled by #658): `id` is one row's own id, or the bundle's.
 ///
 /// GIFT-BEARING through the edge's existing `gift/` namespace: the uuid in the
 /// path becomes the manifest's `GlobalGiftId` and arms the Claim button. The
 /// gift never closes, so the banner rolls a month ahead like a dateless
-/// authored gift.
-fn arena_weapon_gift_announcement(
-    gift: &crate::arena::arena_fight_gift::FightGiftRow,
+/// authored gift. It starts when its oldest row was earned.
+fn arena_gift_announcement(
+    id: Uuid,
+    rows: &[crate::arena::arena_fight_gift::FightGiftRow],
     now: i64,
 ) -> Announcement {
+    let start = rows.iter().map(|r| r.created_at).min().unwrap_or(now);
     Announcement {
-        id: gift.id.to_string(),
+        id: id.to_string(),
         r#type: "BASIC".into(),
-        start_time: gift.created_at.min(now),
+        start_time: start.min(now),
         ttl: now + REWARD_ANNOUNCEMENT_LIFETIME,
-        asset_url: format!("https://announcements.blades.bgs.services/gift/{}", gift.id),
+        asset_url: format!("https://announcements.blades.bgs.services/gift/{id}"),
     }
 }
 
@@ -467,7 +481,7 @@ mod tests {
             created_at: 1_000,
             granted_at: None,
         };
-        let a = arena_weapon_gift_announcement(&gift, 2_000);
+        let a = arena_gift_announcement(id, std::slice::from_ref(&gift), 2_000);
         assert_eq!(a.id, id.to_string());
         assert!(
             a.asset_url.ends_with(&format!("/gift/{id}")),
@@ -480,6 +494,34 @@ mod tests {
             format!("{DEFAULT_ASSET_ORIGIN}/gift/{id}"),
             "moved to the reachable host with the gift id intact"
         );
+    }
+
+    /// Several pending arena gifts are ONE banner (tracker #658): its id, and
+    /// the gift id its asset path arms, are the bundle's; it starts when the
+    /// oldest of them was earned.
+    #[test]
+    fn several_arena_gifts_are_one_banner_under_the_bundle_id() {
+        let row = |n: u128, created_at: i64| crate::arena::arena_fight_gift::FightGiftRow {
+            id: Uuid::from_u128(n),
+            user_id: Uuid::nil(),
+            character_id: Uuid::nil(),
+            source_alt_uuid: None,
+            milestone: n as i64,
+            item: serde_json::json!({}),
+            created_at,
+            granted_at: None,
+        };
+        let rows = [row(1, 1_500), row(2, 1_200)];
+        let id = crate::arena::arena_gift_bundle::advertised_id(&[rows[0].id, rows[1].id]).unwrap();
+        assert_eq!(
+            id,
+            crate::arena::arena_gift_bundle::bundle_id(&[rows[0].id, rows[1].id])
+        );
+        let a = arena_gift_announcement(id, &rows, 2_000);
+        assert_eq!(a.id, id.to_string());
+        assert!(a.asset_url.ends_with(&format!("/gift/{id}")));
+        assert_eq!(a.start_time, 1_200);
+        assert!(a.ttl > 2_000);
     }
 
     /// The deferred-gear banner arms the payout gift's Claim, and a later payout
@@ -838,7 +880,7 @@ mod asset_host_tests {
             created_at: now - 600,
             granted_at: None,
         };
-        let arena = arena_weapon_gift_announcement(&gift, now);
+        let arena = arena_gift_announcement(gift.id, std::slice::from_ref(&gift), now);
         assert!(arena.start_time <= now && now < arena.ttl);
         // And they survive the static filter's rule too, should anyone ever
         // route them through it.

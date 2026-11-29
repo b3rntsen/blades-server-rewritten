@@ -2,6 +2,7 @@ pub mod arena_bonus_rewards;
 pub mod arena_economy;
 pub mod arena_event;
 pub mod arena_fight_gift;
+pub mod arena_gift_bundle;
 pub mod arena_ladder;
 pub mod arena_promotion_loot;
 pub mod arena_season;
