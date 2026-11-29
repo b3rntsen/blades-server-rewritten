@@ -1020,8 +1020,17 @@ pub fn on_c2s_input(
     // release the client labels outside the block zone (the #113 misread), which
     // would otherwise leave the flag set with no 8 s leak cap behind it — and an
     // attack press supersedes it, exactly as a live attack press cancels a guard.
+    // Tracker #659: whether an attack-side touch was down BEFORE this frame. A
+    // pressless off-zone release lowers a guard below only when none was — otherwise
+    // it may be the attack thumb lifting while the block button is still held (a
+    // charge cancelled by swipe-down / gmid 31 / a maneuver, then block pressed).
+    let mut attack_touch_was_down = false;
     if let Some(act) = parse_input_activate(user_data) {
         let f = &mut combat.fighters[sender];
+        attack_touch_was_down = f.attack_touch_down;
+        if act.block_zone != Some(true) {
+            f.attack_touch_down = act.held;
+        }
         // Report #652: the attack RELEASE that commits a charge the guard was pressed
         // during does not let go of that guard — the block button is still down, and
         // retail raises it when the swing's Recovery gate opens.
@@ -1292,15 +1301,20 @@ pub fn on_c2s_input(
             // release, two as release → cast → 39 → ability, e.g. "quick block, then
             // Resist Elements". Keeping the guard here refused that cast from
             // Blocking. Lower it exactly as a blockZone=true release does — still
-            // never a swing (#113) — but leave a shield bash's own guard up (#549).
+            // never a swing (#113) — but leave a shield bash's own guard up (#549),
+            // and never when an attack touch is still outstanding: then this is the
+            // attack thumb lifting and the block button is still down.
             let f = &mut combat.fighters[sender];
             // A deferred guard (#652) never rises after a release, whatever its tag.
             f.guard_gate_pending = false;
-            if f.actor_state() == ActorStateType::Blocking && !f.is_ability_guard() {
+            if f.actor_state() == ActorStateType::Blocking
+                && !f.is_ability_guard()
+                && !attack_touch_was_down
+            {
                 f.blocking_until = None;
                 f.reconcile_block(now);
                 info!(
-                    "combat block: gsid={} slot={sender} actor={} event=released_off_zone",
+                    "combat block: gsid={} slot={sender} actor={} event=offzone_release",
                     combat.game_session_id, combat.fighters[sender].loadout.display_name,
                 );
                 return Vec::new();
@@ -25578,7 +25592,7 @@ mod block_log_tests {
 #[cfg(test)]
 mod report_659_tests {
     use super::super::state::{AbilityTag, ActorStateType, BlockPhase, EquippedAbility};
-    use super::phase4_tests::make_act_frame;
+    use super::phase4_tests::{make_act_frame, make_cancel_charge_frame, make_pos_frame_with_flags};
     use super::tests::make_live_combat;
     use super::*;
 
@@ -25770,5 +25784,82 @@ mod report_659_tests {
             );
             assert_eq!(count(&out, 41), 0, "no guard-up op41 at {tt:?}");
         }
+    }
+
+    // ---- The review's regressions: the attack thumb lifting while block is held ----
+    //
+    // Each cancels a charge server-side while the attack finger stays down, raises
+    // the guard with the other thumb, then lifts the attack thumb (a pressless
+    // blockZone=false release). The block button is still held: the guard stays.
+
+    fn assert_guard_survives_attack_lift(c: &mut MatchCombat, at: Instant) {
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking, "precondition");
+        let out = c2s(c, &make_act_frame(false, 0.5, false), at);
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::Blocking,
+            "the block thumb is still down"
+        );
+        assert_eq!(count(&out, 39), 0, "no guard-down 39");
+        assert_eq!(sender_hits(c), 0, "and no swing");
+    }
+
+    #[test]
+    fn gmid31_cancel_then_block_then_attack_lift_keeps_the_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
+        let _ = c2s(&mut c, &make_cancel_charge_frame(), ms(t0, 300));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 400));
+        assert_guard_survives_attack_lift(&mut c, ms(t0, 500));
+    }
+
+    #[test]
+    fn swipe_down_cancel_then_block_then_attack_lift_keeps_the_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
+        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.70, 0.59, 0.2, 200), ms(t0, 200));
+        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.72, 0.30, 0.3, 1223), ms(t0, 300));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle, "precondition: cancelled");
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 400));
+        assert_guard_survives_attack_lift(&mut c, ms(t0, 520));
+    }
+
+    /// #652 order: block pressed during the charge (deferred), the swipe-down cancel
+    /// opens the gate and the guard rises, then the attack thumb lifts.
+    #[test]
+    fn block_during_charge_then_cancel_then_attack_lift_keeps_the_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 100));
+        assert!(c.fighters[0].guard_gate_pending, "precondition: deferred");
+        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.70, 0.59, 0.2, 200), ms(t0, 200));
+        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.72, 0.30, 0.3, 1223), ms(t0, 300));
+        let mut tt = ms(t0, 300);
+        for _ in 0..5 {
+            tt += Duration::from_millis(20);
+            let _ = on_tick(&mut c, tt, false);
+            let _ = drain_state_changes(&mut c, tt);
+        }
+        assert_guard_survives_attack_lift(&mut c, ms(t0, 500));
+    }
+
+    /// After the attack thumb has lifted, the block thumb's own slid-off release
+    /// still lowers the guard (the flag does not stick).
+    #[test]
+    fn after_the_attack_lift_a_slid_off_block_release_lowers_the_guard() {
+        let t0 = Instant::now();
+        let mut c = make_live_combat(t0);
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
+        let _ = c2s(&mut c, &make_cancel_charge_frame(), ms(t0, 300));
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 400));
+        assert_guard_survives_attack_lift(&mut c, ms(t0, 500));
+        let out = c2s(&mut c, &make_act_frame(false, 0.0, false), ms(t0, 700));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+        assert!(count(&out, 39) >= 1);
+        assert_eq!(sender_hits(&c), 0);
     }
 }
