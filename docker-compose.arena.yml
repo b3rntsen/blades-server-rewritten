@@ -263,6 +263,10 @@ services:
       ARENA_BUSY_FALLBACK_SECS: ${ARENA_BUSY_FALLBACK_SECS:-230}
       ARENA_RECENT_FALLBACK_SECS: ${ARENA_RECENT_FALLBACK_SECS:-30}
       ARENA_RECENT_WINDOW_SECS: ${ARENA_RECENT_WINDOW_SECS:-300}
+      # Full arena (every ARENA_MAX_MATCHES slot taken): seconds a waiting ticket is
+      # held before the player is told, and how long the arena must stay full before a
+      # new search is refused with the in-game "matchmaking offline" dialog.
+      ARENA_FULL_GRACE_SECS: ${ARENA_FULL_GRACE_SECS:-15}
       # Humans-first matchmaking (fork #610). Defaults = the code's own; set in arena.env to tune.
       ARENA_HUMANS_FIRST_COOLDOWN_SECS: ${ARENA_HUMANS_FIRST_COOLDOWN_SECS:-60}
       ARENA_HUMANS_FIRST_MAX_WAIT_SECS: ${ARENA_HUMANS_FIRST_MAX_WAIT_SECS:-300}

@@ -502,6 +502,10 @@ pub struct MatchRegistry {
     reconnect_recheck: std::sync::atomic::AtomicBool,
     next_order: std::sync::atomic::AtomicU64, // monotonic match-allocation order
     pub max_matches: usize,
+    /// "Every slot is taken" episodes and the players they turned away
+    /// ([`crate::arena::capacity`]). Read through [`MatchRegistry::observe_capacity`]
+    /// so the episode always reflects the live permit count.
+    pub capacity: crate::arena::capacity::CapacityWatch,
     /// When set, every admitted peer's per-match (key, nonce) is fire-and-forget
     /// POSTed to the capture platform so OUR-server matches become decryptable
     /// (see [`key_submit`](crate::arena::key_submit)). `None` in tests / when
@@ -642,6 +646,7 @@ impl MatchRegistry {
             debug_hold_expires_at: None,
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
 
@@ -664,6 +669,7 @@ impl MatchRegistry {
             debug_hold_expires_at: Some(expires_at),
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
 
@@ -694,6 +700,7 @@ impl MatchRegistry {
             debug_hold_expires_at: debug_hold_window.map(|window| now + window),
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
 
@@ -843,6 +850,11 @@ impl MatchRegistry {
             self.semaphore.available_permits(),
             self.max_matches
         );
+        // Taking the last slot starts the full episode now, not whenever the next
+        // reader happens to look.
+        if self.free_slots() == 0 {
+            self.observe_capacity(Instant::now());
+        }
         true
     }
 
@@ -1504,6 +1516,22 @@ impl MatchRegistry {
 
     pub fn active_count(&self) -> usize {
         self.matches.lock().unwrap().len()
+    }
+
+    /// Match slots still free (permits not held by a live or lingering match).
+    pub fn free_slots(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    /// Whether every match slot is taken right now, folded into the capacity episode:
+    /// returns when the current full stretch began (`None` when a slot is free).
+    pub fn observe_capacity(&self, now: Instant) -> Option<Instant> {
+        self.capacity.observe(self.free_slots() == 0, now)
+    }
+
+    /// How long every match slot has been taken (`None` when a slot is free).
+    pub fn full_for(&self, now: Instant) -> Option<Duration> {
+        self.capacity.full_for(self.free_slots() == 0, now)
     }
 
     pub fn has_match(&self, game_session_id: Uuid) -> bool {

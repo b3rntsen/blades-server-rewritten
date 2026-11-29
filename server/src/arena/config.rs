@@ -30,6 +30,12 @@ pub struct ArenaConfig {
     pub max_concurrent_matches: usize,
     /// Cap on queued matchmaking tickets before `create` returns 503.
     pub max_queued_players: usize,
+    /// How long a full arena (every `max_concurrent_matches` slot taken) may hold a
+    /// waiting ticket before the player is told (env `ARENA_FULL_GRACE_SECS`, default
+    /// 15 s). Short enough that nobody stares at "Searching" on a full arena; long
+    /// enough that a slot freeing a moment later still resolves the ticket. See
+    /// [`crate::arena::capacity`].
+    pub full_grace_secs: u64,
     /// Seconds a lone matchmaking ticket waits for a human opponent before it falls
     /// back to a solo match against a bot. Tunable via ARENA_SOLO_FALLBACK_SECS:
     /// shorter = a solo tester gets a bot fight sooner; longer = a wider window for
@@ -222,6 +228,7 @@ impl ArenaConfig {
             udp_port: parse("ARENA_UDP_PORT", 7777),
             max_concurrent_matches: parse("ARENA_MAX_MATCHES", 16),
             max_queued_players: parse("ARENA_MAX_QUEUED", 64),
+            full_grace_secs: parse("ARENA_FULL_GRACE_SECS", 15),
             // SHORT by default (4s): the arena address only ships on resolve, so this
             // is the felt "determining server" wait for a solo player. A genuine 2nd
             // human still pairs instantly within the window (its ticket arrives while
