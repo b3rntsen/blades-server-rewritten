@@ -479,6 +479,7 @@ fn repair_variant_mismatch(
     current: &DungeonGeneratedData,
     actions: &[DungeonUpdateAction],
     loot_shift: &dyn Fn(i64) -> i64,
+    character_level: i64,
 ) -> Option<DungeonGeneratedData> {
     let unknown = actions.iter().find_map(|a| match a {
         DungeonUpdateAction::EnemyKilled(k) => {
@@ -505,12 +506,15 @@ fn repair_variant_mismatch(
         .unwrap_or((1, 100));
 
     let entrypoint = blades_lib::util::quest::variant_family_entrypoint(game_data, &owner);
-    let family = blades_lib::util::quest::generate_for_quest_dungeon_with_loot_shift(
+    // No added enemy drops gear above the character's level (#675).
+    let family = blades_lib::util::quest::generate_for_quest_dungeon_for_character(
         game_data,
         &entrypoint,
+        None,
         level,
         xp,
         loot_shift(level),
+        blades_lib::features::loot_level::gear_cap(character_level),
     )?;
     let mut repaired = current.clone();
     blades_lib::util::quest::merge_dungeon_generated_data(&mut repaired, family);
@@ -585,6 +589,7 @@ async fn handle_quest_dungeon_update(
                             level,
                         )
                     },
+                    i64::from(character_data.character.0.level),
                 ) {
                     log::info!(
                         "dungeon_update: character {character_id} is in a different dungeon \
@@ -856,6 +861,7 @@ async fn handle_event_dungeon_update(
                         level,
                     )
                 },
+                i64::from(character_data.character.0.level),
             ) {
                 Some(mut repaired) => {
                     log::info!(
@@ -2690,8 +2696,9 @@ mod report323_stage_repair_tests {
             .next()
             .unwrap();
 
-        let repaired = repair_variant_mismatch(&gd, &first_stage_only, &kill_in(b_group), &|_| 0)
-            .expect("a kill in stage _B is repaired");
+        let repaired =
+            repair_variant_mismatch(&gd, &first_stage_only, &kill_in(b_group), &|_| 0, 100)
+                .expect("a kill in stage _B is repaired");
 
         for (group, rolls) in &first_stage_only.enemy_generated_data {
             assert_eq!(
@@ -2734,7 +2741,7 @@ mod report323_stage_repair_tests {
         );
 
         // Once repaired, further `_B` kills are known: no second repair.
-        assert!(repair_variant_mismatch(&gd, &repaired, &kill_in(b_group), &|_| 0).is_none());
+        assert!(repair_variant_mismatch(&gd, &repaired, &kill_in(b_group), &|_| 0, 100).is_none());
     }
 }
 

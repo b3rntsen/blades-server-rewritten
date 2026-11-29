@@ -575,6 +575,48 @@ fn draw(band: &Band, seed: u64) -> Option<&Drawn> {
         .or(band.results.last())
 }
 
+/// The retail piece a band-drawn `slot` pays: [`draw`]'s, unless it is above
+/// `gear_cap` ([`crate::features::loot_level::gear_cap`] of the buyer, #675) --
+/// then a draw, by retail's weights, among the band's results whose piece in that
+/// slot fits; with none fitting, the lowest-level piece the band paid in that
+/// slot. A piece that fits is exactly the uncapped draw.
+///
+/// Retail fix (#675). The Golden chest's top band is 24-89 and the Epic's 31-89:
+/// a level-24 buyer drew from what retail paid buyers up to 89, Ebony and Daedric
+/// included. Retail never paid gear above the character's level.
+fn band_slot_part(band: &Band, slot: usize, gear_cap: Option<u64>, seed: u64) -> Option<&Item> {
+    let fits = |r: &&Drawn| {
+        r.reward
+            .items
+            .get(slot)
+            .is_some_and(|i| crate::features::loot_level::gear_fits(&i.item_template_id, gear_cap))
+    };
+    let drawn = draw(band, seed)?;
+    if gear_cap.is_none() || fits(&drawn) {
+        return drawn.reward.items.get(slot);
+    }
+    let fitting: Vec<&Drawn> = band.results.iter().filter(fits).collect();
+    let total: u64 = fitting.iter().map(|r| r.n).sum();
+    if total > 0 {
+        let mut pick = mix(seed ^ 0x0675_5701_BA4D_0675) % total;
+        for r in &fitting {
+            if pick < r.n {
+                return r.reward.items.get(slot);
+            }
+            pick -= r.n;
+        }
+    }
+    band.results
+        .iter()
+        .filter_map(|r| r.reward.items.get(slot))
+        .min_by_key(|i| {
+            (
+                required_level(&i.item_template_id).unwrap_or(0),
+                i.item_template_id,
+            )
+        })
+}
+
 /// A retail artifact-slot fallback for a buyer at `level`: one paid in a band
 /// containing the level, else in the nearest band that paid any.
 fn artifact_fallback(level: u64, seed: u64) -> Option<&'static Item> {
@@ -594,24 +636,6 @@ fn artifact_fallback(level: u64, seed: u64) -> Option<&'static Item> {
 /// The corpus the Legendary chest (and its 1-gem promo window) is mined under.
 const LEGENDARY_CHEST_CORPUS_ID: Uuid = Uuid::from_u128(0x11102495_fde7_4e77_b6c4_d13b9303f1f5);
 
-static ITEM_REQUIRED_LEVELS_RAW: &str = include_str!("../item_required_levels.json");
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RequiredLevels {
-    required_level: std::collections::HashMap<Uuid, u64>,
-}
-
-fn required_levels() -> &'static std::collections::HashMap<Uuid, u64> {
-    static TABLE: std::sync::OnceLock<std::collections::HashMap<Uuid, u64>> =
-        std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        serde_json::from_str::<RequiredLevels>(ITEM_REQUIRED_LEVELS_RAW)
-            .map(|t| t.required_level)
-            .unwrap_or_default()
-    })
-}
-
 /// The APK's `ItemTemplate.requiredLevel` for a template the store corpus pays
 /// (`script/extract_item_required_levels.py`). It is the item's material tier as
 /// the unlock level the gear UI shows: Iron/Steel 1, Silver 8, Orcish 13,
@@ -619,10 +643,7 @@ fn required_levels() -> &'static std::collections::HashMap<Uuid, u64> {
 /// A generated piece (#368) can be any template of the tier's loot pool, so the
 /// pool answers for the few templates the corpus never paid.
 fn required_level(template: &Uuid) -> Option<u64> {
-    required_levels()
-        .get(template)
-        .copied()
-        .or_else(|| super::legendary_gear::required_level(template))
+    super::loot_level::required_level(template)
 }
 
 /// How many levels short of the next tier's unlock a buyer can already see it
@@ -1156,6 +1177,10 @@ pub fn roll_bundle_with(
         draw(band, seed)?
     };
     let core = core_slots(band);
+    // No band-drawn piece above the buyer's level (#675). `buyer_level` is the
+    // level the buyer is paid as, so from 45 (paid as 100) there is no cap.
+    let gear_cap =
+        crate::features::loot_level::gear_cap(i64::try_from(buyer_level).unwrap_or(i64::MAX));
 
     let mut items: Vec<Item> = Vec::with_capacity(base.reward.items.len());
     for slot in 0..core {
@@ -1172,7 +1197,10 @@ pub fn roll_bundle_with(
         };
         let (shell, tier) = match tiered {
             Some((item, tier)) => (item.clone(), Some(tier)),
-            None => (draw(band, slot_seed)?.reward.items[slot].clone(), None),
+            None => (
+                band_slot_part(band, slot, gear_cap, slot_seed)?.clone(),
+                None,
+            ),
         };
         // The piece is then GENERATED around that retail piece, as retail
         // generated it (#368, #378; the Golden chest since the #392 audit, see
@@ -1216,7 +1244,14 @@ pub fn roll_bundle_with(
                 items.extend(artifact_slot_item(buyer_level, seed, owned));
             }
         }
-        None => items.extend(base.reward.items.iter().skip(core).cloned()),
+        None => items.extend(
+            base.reward
+                .items
+                .iter()
+                .skip(core)
+                .filter(|i| crate::features::loot_level::gear_fits(&i.item_template_id, gear_cap))
+                .cloned(),
+        ),
     }
 
     let mut paid_artifacts = HashSet::new();
@@ -1908,9 +1943,7 @@ mod tests {
 
     #[test]
     fn every_template_the_corpus_pays_has_a_required_level() {
-        if let Err(e) = serde_json::from_str::<RequiredLevels>(ITEM_REQUIRED_LEVELS_RAW) {
-            panic!("item_required_levels.json failed to parse: {e}");
-        }
+        crate::features::loot_level::assert_required_levels_parse();
         for item in corpus()
             .products
             .iter()
@@ -2797,7 +2830,9 @@ mod tests {
                 for slot in 0..core_slots(band) {
                     let slot_seed =
                         mix(seed ^ 0xA076_1D64_78BD_642F_u64.wrapping_mul(slot as u64 + 1));
-                    let shell = draw(band, slot_seed).unwrap().reward.items[slot].clone();
+                    // The band piece under the buyer's gear cap (#675).
+                    let cap = crate::features::loot_level::gear_cap(level as i64);
+                    let shell = band_slot_part(band, slot, cap, slot_seed).unwrap().clone();
                     let gen_seed = mix(slot_seed ^ 0x4F1B_BCDC_BFA5_3E0B);
                     let old = legendary_gear::generate(&shell, gen_seed).unwrap_or(shell);
                     let new = &g.items[slot].item;
@@ -3811,5 +3846,87 @@ mod tests {
             "{} distinct pieces in {items}",
             pieces.len()
         );
+    }
+}
+
+/// Report #675: a store chest's band-drawn gear is capped at the buyer's level.
+#[cfg(test)]
+mod report_675_band_cap_tests {
+    use super::*;
+    use crate::features::loot_level::required_level;
+
+    fn committed_chest_tables() -> crate::features::chests::ChestLootTables {
+        serde_json::from_str(include_str!("../../../deploy/static/chest_loots.json")).unwrap()
+    }
+
+    /// The store's Golden Chest bought at 24: its band is 24-89, and it used to pay
+    /// what retail paid buyers up to 89. Nothing above 24 now, over 2,000 purchases;
+    /// the band itself (the control) does hold pieces above 24.
+    #[test]
+    fn a_golden_chest_bought_at_24_pays_nothing_above_24() {
+        let t = committed_chest_tables();
+        let golden = Uuid::from_u128(0x0e224ca0_1506_490f_884a_8871ffe6399b);
+        let mut items = 0;
+        for n in 0..2000u64 {
+            let g = roll_store_chest(&golden, 24, n, &HashSet::new(), Some(&t)).unwrap();
+            for i in &g.items {
+                items += 1;
+                let r = required_level(&i.item.item_template_id).unwrap_or(0);
+                assert!(
+                    r <= 24,
+                    "purchase {n}: {} needs {r}",
+                    i.item.item_template_id
+                );
+            }
+        }
+        assert!(items > 2000, "vacuous: {items}");
+        let band_over = corpus_product(&GOLDEN_CHEST_CORPUS_ID)
+            .unwrap()
+            .by_level
+            .iter()
+            .filter(|b| (b.min_buyer_level..=b.max_buyer_level).contains(&24))
+            .flat_map(|b| &b.results)
+            .flat_map(|r| &r.reward.items)
+            .filter(|i| required_level(&i.item_template_id).is_some_and(|r| r > 24))
+            .count();
+        assert!(
+            band_over > 0,
+            "the control: the 24-89 band pays nothing above 24"
+        );
+    }
+
+    /// Every band-drawn store chest at every buyer level 1-44: no piece above the
+    /// buyer. Legendary and Elder pick their tier at the buyer's level by retail's
+    /// own measured rule (#339, #378), lookahead included, and are left as they are.
+    #[test]
+    fn no_band_drawn_store_chest_pays_gear_above_the_buyer() {
+        let t = committed_chest_tables();
+        for product in corpus()
+            .products
+            .iter()
+            .filter(|p| ![LEGENDARY_CHEST_CORPUS_ID, ELDER_CHEST_CORPUS_ID].contains(&p.product_id))
+        {
+            for level in 1..=44u64 {
+                for n in 0..40u64 {
+                    let Some(g) =
+                        roll_bundle_with(&product.product_id, level, n, &HashSet::new(), Some(&t))
+                    else {
+                        continue;
+                    };
+                    for i in &g.items {
+                        let template = i.item.item_template_id;
+                        if is_artifact(&template) {
+                            continue;
+                        }
+                        let r = required_level(&template).unwrap_or(0);
+                        assert!(
+                            r <= level,
+                            "{} at {level}, purchase {n}: {template} needs {r}",
+                            product.product_id
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -291,7 +291,9 @@ fn assemble_generated_data_list(
 ///
 /// Do not replace the whole generated-data object: an entered quest may already carry
 /// enemy/chest state authored by retail or imported with the character. The fresh item
-/// map is safe because its rolls are deterministic for the dungeon + spawn ids.
+/// map is safe because its rolls are deterministic for the dungeon + spawn ids (a
+/// story row seeded per character since #675 takes the unseeded map here, which only
+/// ever replaces item loot that is entirely empty).
 fn refresh_empty_item_loot(stored: &mut DungeonGeneratedData, fresh: DungeonGeneratedData) -> bool {
     let has_item_loot = |data: &DungeonGeneratedData| {
         data.item_generated_data.values().flatten().any(|item| {
@@ -2234,11 +2236,21 @@ async fn accept_quest(
 
     // actually add quest (level-scaled; a nil-dungeon dialogue quest generates no
     // dungeon data instead of erroring).
-    let (quest, dungeon_generated_data) = generate_quest_data(
+    // Seeded per character and per accept (#675): an unseeded roll gave every
+    // player of a quest the same loot and the same gear instance ids. The row is
+    // stored, and a retried accept returns the stored row, so the seed need not be
+    // reproducible -- only distinct between characters and between runs.
+    let run_seed = blades_lib::util::quest::story_run_seed(
+        &character_id,
+        &quest_id,
+        chrono::Utc::now().timestamp_micros() as u64,
+    );
+    let (quest, dungeon_generated_data) = blades_lib::util::quest::generate_quest_data_for_run(
         &app_state.game_data,
         quest_id,
         player_level,
         &app_state.static_data.quests_daily.level_scaling,
+        Some(run_seed),
     )
     .map_err(map_quest_generation_error)?;
     let to_insert = QuestDbEntry {
@@ -4762,11 +4774,26 @@ pub(crate) mod jobs_gen {
     /// `loot_shift` ([`loot_shift_for`]) lifts the corpse and container loot to the
     /// level-100 board's for a character from level 49 (#398); the enemies keep the
     /// job's level and XP.
+    #[cfg(test)]
     pub fn generated_data_for_job(
         game_data: &GameData,
         job: &Value,
         scaling: &QuestLevelScaling,
         loot_shift: i64,
+    ) -> Option<DungeonGeneratedData> {
+        generated_data_for_job_capped(game_data, job, scaling, loot_shift, None)
+    }
+
+    /// [`generated_data_for_job`] with no enemy dropping gear above `gear_cap`
+    /// ([`blades_lib::features::loot_level::gear_cap`] of the character, #675: the
+    /// job boss's tables span enemy levels 12-87, and paid a level-10 character a
+    /// Daedric or Dragonplate Shield). `None`: uncapped.
+    pub fn generated_data_for_job_capped(
+        game_data: &GameData,
+        job: &Value,
+        scaling: &QuestLevelScaling,
+        loot_shift: i64,
+        gear_cap: Option<u64>,
     ) -> Option<DungeonGeneratedData> {
         let enemy_level = get_i64(job, "difficultyLevel", 1).max(1);
         let given_xp = scaling.given_xp(enemy_level);
@@ -4782,7 +4809,7 @@ pub(crate) mod jobs_gen {
             .unwrap_or_default();
         let run_seed =
             blades_lib::util::dungeon::run_loot_seed(&job_id, get_i64(job, "seed", 0) as u64);
-        let mut data = blades_lib::util::dungeon::generate_for_dungeon_with_loot_shift(
+        let mut data = blades_lib::util::dungeon::generate_for_dungeon_with_gear_cap(
             game_data,
             &JOB_SPAWN_GROUPS_REFERENCE,
             Some(run_seed),
@@ -4791,6 +4818,7 @@ pub(crate) mod jobs_gen {
                 given_xp,
             },
             loot_shift,
+            gear_cap,
         )?;
 
         let setup = job.get("jobSetup").cloned().unwrap_or(Value::Null);
@@ -4945,11 +4973,12 @@ pub(crate) mod jobs_gen {
         pools_def: &Value,
         level: u16,
     ) -> Option<DungeonGeneratedData> {
-        let mut data = generated_data_for_job(
+        let mut data = generated_data_for_job_capped(
             game_data,
             job,
             scaling,
             loot_shift_for(pools_def, job, level),
+            blades_lib::features::loot_level::gear_cap(i64::from(level)),
         )?;
         blades_lib::features::beginner_economy::top_dungeon_soul_gems(
             &mut data,
@@ -4971,12 +5000,13 @@ pub(crate) mod jobs_gen {
         pools_def: &Value,
         level: u16,
     ) -> Option<QuestDbEntry> {
-        let mut entry = job_quest_db_entry(
+        let mut entry = job_quest_db_entry_capped(
             job,
             character_id,
             game_data,
             scaling,
             loot_shift_for(pools_def, job, level),
+            blades_lib::features::loot_level::gear_cap(i64::from(level)),
         )?;
         if let Some(data) = entry.generated_data.0.as_mut() {
             blades_lib::features::beginner_economy::top_dungeon_soul_gems(
@@ -5040,12 +5070,26 @@ pub(crate) mod jobs_gen {
     /// same hang.
     ///
     /// `loot_shift` is the job's [`loot_shift_for`] for the character (#398).
+    #[cfg(test)]
     pub fn job_quest_db_entry(
         job: &Value,
         character_id: Uuid,
         game_data: &GameData,
         scaling: &QuestLevelScaling,
         loot_shift: i64,
+    ) -> Option<QuestDbEntry> {
+        job_quest_db_entry_capped(job, character_id, game_data, scaling, loot_shift, None)
+    }
+
+    /// [`job_quest_db_entry`], its dungeon's gear capped at `gear_cap`
+    /// ([`generated_data_for_job_capped`], #675).
+    pub fn job_quest_db_entry_capped(
+        job: &Value,
+        character_id: Uuid,
+        game_data: &GameData,
+        scaling: &QuestLevelScaling,
+        loot_shift: i64,
+        gear_cap: Option<u64>,
     ) -> Option<QuestDbEntry> {
         let quest_id = Uuid::parse_str(get_str(job, "questId")?).ok()?;
         let mut objective_statuses = HashMap::new();
@@ -5085,8 +5129,8 @@ pub(crate) mod jobs_gen {
             id: quest_id,
             character_id,
             info: JsonDbWrapper(quest),
-            generated_data: JsonDbWrapper(generated_data_for_job(
-                game_data, job, scaling, loot_shift,
+            generated_data: JsonDbWrapper(generated_data_for_job_capped(
+                game_data, job, scaling, loot_shift, gear_cap,
             )),
             dungeon_state: None,
         })

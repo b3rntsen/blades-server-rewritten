@@ -106,6 +106,72 @@ pub fn dungeon_loot_shift(
     (scaling.enemy_level(paid_as) - dungeon_level).max(0)
 }
 
+// -- Gear capped at the character's level (#675) ------------------------------
+
+static ITEM_REQUIRED_LEVELS_RAW: &str = include_str!("../item_required_levels.json");
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequiredLevels {
+    required_level: HashMap<Uuid, u64>,
+}
+
+fn required_levels() -> &'static HashMap<Uuid, u64> {
+    static TABLE: std::sync::OnceLock<HashMap<Uuid, u64>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str::<RequiredLevels>(ITEM_REQUIRED_LEVELS_RAW)
+            .map(|t| t.required_level)
+            .unwrap_or_default()
+    })
+}
+
+/// Panics, naming the error, if `item_required_levels.json` does not parse (the
+/// accessor above degrades to an empty table, which would silently uncap gear).
+#[cfg(test)]
+pub(crate) fn assert_required_levels_parse() {
+    if let Err(e) = serde_json::from_str::<RequiredLevels>(ITEM_REQUIRED_LEVELS_RAW) {
+        panic!("item_required_levels.json failed to parse: {e}");
+    }
+}
+
+/// The APK's `ItemTemplate.requiredLevel` for a gear template
+/// (`script/extract_item_required_levels.py`: every weapon, armour, shield, ring
+/// and necklace). It is the item's material tier as the unlock level the gear UI
+/// shows: Iron/Steel 1, Silver 8, Orcish 13, Dwarven 18, Elven 23, Glass 28,
+/// Ebony/Stalhrim 33, Daedric 39, Dragon 45. A generated piece (#368) can be any
+/// template of the tier's loot pool, so the pool answers for anything else.
+pub fn required_level(template: &Uuid) -> Option<u64> {
+    required_levels()
+        .get(template)
+        .copied()
+        .or_else(|| super::legendary_gear::required_level(template))
+}
+
+/// The highest gear `requiredLevel` a loot draw may pay a character of `level`:
+/// the level itself below [`TOP_LOOT_FROM_LEVEL`], no cap from there (a 45+
+/// character is paid as level 100, #432, and every tier is open to it).
+///
+/// Retail fix (#675, HauDrauf: a level-20 character looted a level-39 Daedric
+/// Shield). Retail capped gear by the CHARACTER's level, not the enemy's or the
+/// chest's: of 1,135 retail enemy-drop gear items none was above the character's
+/// level, though the enemy stood -30..+15 levels from it; of 792 retail treasury
+/// chest gear items none was more than +2 above (snapshot lag). Our corpora band
+/// by enemy or chest level, and those bands are wide (a job boss's 12-87), so a
+/// draw paid a level-10 character Daedric and Dragonplate.
+pub fn gear_cap(level: i64) -> Option<u64> {
+    (level < TOP_LOOT_FROM_LEVEL).then(|| level.max(1) as u64)
+}
+
+/// Whether `template` may be paid under `cap` ([`gear_cap`]): no cap, a template
+/// whose required level is at or below it, or one we know no required level for
+/// (not gear: every gear template the corpora pay is covered, pinned by a test).
+pub fn gear_fits(template: &Uuid, cap: Option<u64>) -> bool {
+    match (cap, required_level(template)) {
+        (Some(cap), Some(required)) => required <= cap,
+        _ => true,
+    }
+}
+
 /// The character levels whose EVENT soul gems are Grand, never better (#398, #432).
 ///
 /// HauDrauf (#398, 2026-10-16), after level 49 was made to pay as level 100:

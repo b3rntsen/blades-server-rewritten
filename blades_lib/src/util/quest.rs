@@ -33,6 +33,36 @@ pub fn generate_quest_data(
     player_level: i64,
     scaling: &QuestLevelScaling,
 ) -> Result<(Quest, Option<DungeonGeneratedData>), GenerateQuestDataError> {
+    generate_quest_data_for_run(game_data, quest_id, player_level, scaling, None)
+}
+
+/// The loot seed of one character's run of a story quest: [`run_loot_seed`] of an
+/// instance that is the character's own (#675).
+///
+/// Every story quest used to roll its dungeon unseeded, so every player of a quest
+/// at a level found the same corpse and container loot, position by position, and
+/// the same gear INSTANCE ids: one Ebony Armor instance was held by seven users.
+/// Jobs got a per-run seed in #337 and events per run since #323; this is the
+/// same for story quests, keyed on the character and a per-accept `run`.
+///
+/// [`run_loot_seed`]: crate::util::dungeon::run_loot_seed
+pub fn story_run_seed(character_id: &Uuid, quest_id: &Uuid, run: u64) -> u64 {
+    let instance = Uuid::from_u128(character_id.as_u128() ^ quest_id.as_u128().rotate_left(64));
+    crate::util::dungeon::run_loot_seed(&instance, run)
+}
+
+/// [`generate_quest_data`], its dungeon seeded with `run_seed`
+/// ([`story_run_seed`]; `None`: the one unseeded roll every caller shared).
+///
+/// No enemy drops gear above `player_level`
+/// ([`crate::features::loot_level::gear_cap`], #675), seeded or not.
+pub fn generate_quest_data_for_run(
+    game_data: &GameData,
+    quest_id: Uuid,
+    player_level: i64,
+    scaling: &QuestLevelScaling,
+    run_seed: Option<u64>,
+) -> Result<(Quest, Option<DungeonGeneratedData>), GenerateQuestDataError> {
     let quest_data = game_data
         .quests
         .get(&quest_id)
@@ -100,12 +130,14 @@ pub fn generate_quest_data(
     // Shared with the Abyss — see `util::dungeon`. The Abyss used to have its
     // own hard-coded copy of this shape, which served floor 1's spawn groups on
     // every floor and hung every deeper run.
-    let mut generated_dungeon_data = generate_for_quest_dungeon_with_loot_shift(
+    let mut generated_dungeon_data = generate_for_quest_dungeon_for_character(
         game_data,
         &dungeon_info.dungeon_uuid,
+        run_seed,
         enemy_level,
         given_xp,
         loot_shift,
+        crate::features::loot_level::gear_cap(player_level),
     )
     .ok_or(GenerateQuestDataError::DungeonNotFound(
         dungeon_info.dungeon_uuid,
@@ -171,16 +203,40 @@ pub fn generate_for_quest_dungeon_with_loot_shift(
     given_xp: u64,
     loot_shift: i64,
 ) -> Option<DungeonGeneratedData> {
+    generate_for_quest_dungeon_for_character(
+        game_data,
+        dungeon_uuid,
+        None,
+        enemy_level,
+        given_xp,
+        loot_shift,
+        None,
+    )
+}
+
+/// [`generate_for_quest_dungeon_with_loot_shift`], seeded per run (`Some`) or not,
+/// with no enemy dropping gear above `gear_cap`
+/// ([`crate::features::loot_level::gear_cap`], #675).
+pub fn generate_for_quest_dungeon_for_character(
+    game_data: &GameData,
+    dungeon_uuid: &Uuid,
+    run_seed: Option<u64>,
+    enemy_level: i64,
+    given_xp: u64,
+    loot_shift: i64,
+    gear_cap: Option<u64>,
+) -> Option<DungeonGeneratedData> {
     generate_for_family(game_data, dungeon_uuid, |id| {
-        crate::util::dungeon::generate_for_dungeon_with_loot_shift(
+        crate::util::dungeon::generate_for_dungeon_with_gear_cap(
             game_data,
             id,
-            None,
+            run_seed,
             crate::util::dungeon::EnemyLevels::Flat {
                 level: enemy_level,
                 given_xp,
             },
             loot_shift,
+            gear_cap,
         )
     })
 }
@@ -281,13 +337,35 @@ pub fn generate_for_event_dungeon_with_loot_shift(
     scaling: &QuestLevelScaling,
     loot_shift: i64,
 ) -> Option<DungeonGeneratedData> {
+    generate_for_event_dungeon_with_gear_cap(
+        game_data,
+        dungeon_uuid,
+        run_seed,
+        enemy_level,
+        scaling,
+        loot_shift,
+        None,
+    )
+}
+
+/// [`generate_for_event_dungeon_with_loot_shift`] with no enemy dropping gear above
+/// `gear_cap` ([`crate::features::loot_level::gear_cap`], #675).
+pub fn generate_for_event_dungeon_with_gear_cap(
+    game_data: &GameData,
+    dungeon_uuid: &Uuid,
+    run_seed: Option<u64>,
+    enemy_level: i64,
+    scaling: &QuestLevelScaling,
+    loot_shift: i64,
+    gear_cap: Option<u64>,
+) -> Option<DungeonGeneratedData> {
     let levels = crate::util::dungeon::EnemyLevels::WithDeltas {
         base: enemy_level,
         scaling,
     };
     generate_for_ids(event_dungeon_stage_ids(game_data, dungeon_uuid)?, |id| {
-        crate::util::dungeon::generate_for_dungeon_with_loot_shift(
-            game_data, id, run_seed, levels, loot_shift,
+        crate::util::dungeon::generate_for_dungeon_with_gear_cap(
+            game_data, id, run_seed, levels, loot_shift, gear_cap,
         )
     })
 }
@@ -295,7 +373,9 @@ pub fn generate_for_event_dungeon_with_loot_shift(
 /// The event run a character of `character_level` is served: its loot rolled at
 /// the level that character is paid as ([`generate_for_event_dungeon_with_loot_shift`],
 /// [`crate::features::loot_level::dungeon_loot_shift`]), its soul gems Grand at
-/// 49-60 ([`crate::features::loot_level::cap_event_dungeon_soul_gems`], #398).
+/// 49-60 ([`crate::features::loot_level::cap_event_dungeon_soul_gems`], #398), and no
+/// enemy dropping gear above the character's level
+/// ([`crate::features::loot_level::gear_cap`], #675).
 pub fn generate_for_event_dungeon_for_character(
     game_data: &GameData,
     dungeon_uuid: &Uuid,
@@ -306,13 +386,14 @@ pub fn generate_for_event_dungeon_for_character(
 ) -> Option<DungeonGeneratedData> {
     let loot_shift =
         crate::features::loot_level::dungeon_loot_shift(scaling, character_level, enemy_level);
-    let mut data = generate_for_event_dungeon_with_loot_shift(
+    let mut data = generate_for_event_dungeon_with_gear_cap(
         game_data,
         dungeon_uuid,
         run_seed,
         enemy_level,
         scaling,
         loot_shift,
+        crate::features::loot_level::gear_cap(character_level),
     )?;
     crate::features::loot_level::cap_event_dungeon_soul_gems(&mut data, character_level);
     // Grand at 45-48 (owner-approved deviation, #388).
@@ -1209,5 +1290,103 @@ mod report_521_objective_gates {
         let (quest, _) =
             generate_quest_data(&game_data(), MQ04, 10, &QuestLevelScaling::default()).unwrap();
         assert_eq!(quest.objective_statuses.len(), 2);
+    }
+}
+
+/// Report #675: a story quest's dungeon is seeded per character and per run.
+#[cfg(test)]
+mod report_675_story_seed_tests {
+    use super::*;
+
+    fn game_data() -> GameData {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static/parsed.json");
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read parsed.json"))
+            .expect("parse game data")
+    }
+
+    fn shipped() -> QuestLevelScaling {
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../deploy/static/quests_daily.json"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(p).expect("read")).expect("json");
+        serde_json::from_value(json["levelScaling"].clone()).expect("levelScaling")
+    }
+
+    fn gear_ids(data: &DungeonGeneratedData) -> Vec<Uuid> {
+        let mut ids: Vec<Uuid> = data
+            .enemy_generated_data
+            .values()
+            .flatten()
+            .flatten()
+            .flat_map(|e| e.loot_table_loot.values())
+            .flat_map(|l| l.item.0.keys().copied())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// THE BUG: every player of a story quest got the same roll and the same gear
+    /// instance ids (one Ebony Armor instance held by seven users). Two characters
+    /// now roll different loot and never share a gear instance id; one character's
+    /// two runs differ too; the same seed reproduces its roll exactly.
+    #[test]
+    fn two_characters_roll_a_story_quest_differently() {
+        let gd = game_data();
+        let scaling = shipped();
+        let (a, b) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
+        let mut quests: Vec<Uuid> = gd
+            .quests
+            .iter()
+            .filter(|(_, q)| {
+                q.dungeon_info
+                    .as_ref()
+                    .is_some_and(|d| !d.dungeon_uuid.is_nil())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        quests.sort_unstable();
+        let mut compared = 0;
+        for quest in quests.iter().take(25) {
+            let roll = |seed| {
+                generate_quest_data_for_run(&gd, *quest, 30, &scaling, seed)
+                    .unwrap()
+                    .1
+                    .unwrap()
+            };
+            let ra = roll(Some(story_run_seed(&a, quest, 1)));
+            let rb = roll(Some(story_run_seed(&b, quest, 1)));
+            let ra2 = roll(Some(story_run_seed(&a, quest, 2)));
+            let again = roll(Some(story_run_seed(&a, quest, 1)));
+            let value = |d: &DungeonGeneratedData| serde_json::to_value(d).unwrap();
+            assert_eq!(
+                value(&ra),
+                value(&again),
+                "quest {quest}: a seed reproduces its roll"
+            );
+            // A dungeon with a handful of corpses can roll alike by chance.
+            let corpses = ra.enemy_generated_data.values().flatten().flatten().count();
+            if corpses < 8 {
+                continue;
+            }
+            compared += 1;
+            assert_ne!(
+                value(&ra),
+                value(&rb),
+                "quest {quest}: two characters, one roll"
+            );
+            assert_ne!(value(&ra), value(&ra2), "quest {quest}: two runs, one roll");
+            let (ga, gb) = (gear_ids(&ra), gear_ids(&rb));
+            assert!(
+                ga.iter().all(|id| gb.binary_search(id).is_err()),
+                "quest {quest}: a gear instance id shared between characters"
+            );
+        }
+        assert!(compared >= 10, "vacuous: {compared} quests with enemies");
+        assert_ne!(
+            story_run_seed(&a, &quests[0], 1),
+            story_run_seed(&b, &quests[0], 1)
+        );
     }
 }
