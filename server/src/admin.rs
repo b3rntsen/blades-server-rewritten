@@ -8997,19 +8997,16 @@ mod tests {
                     Ok(b_req.clone()),
                     "the account id is the played alt's request, not A's older one"
                 );
+                // Owner decision d167: B may fund its own other alt A (by A's
+                // member id); alts are separate characters.
                 assert_eq!(
-                    donate(&mut c, "ga", member_a, cid, salts, mate_u, mate_c).await,
-                    Ok(a_req.clone())
+                    donate(&mut c, "ga", member_a, cid, salts, uid, cid).await,
+                    Ok(a_req.clone()),
+                    "B funds A's request"
                 );
-                // Within the account: still refused, by either id.
-                for requester in [uid, member_a] {
-                    let refused = donate(&mut c, "ga", requester, cid, salts, uid, cid).await;
-                    assert_eq!(
-                        refused.map_err(|e| e.1),
-                        Err(14),
-                        "self donation via {requester}"
-                    );
-                }
+                // The played alt still may not fund its own request.
+                let refused = donate(&mut c, "ga", uid, cid, salts, uid, cid).await;
+                assert_eq!(refused.map_err(|e| e.1), Err(14), "self donation via {uid}");
                 assert_eq!(
                     collect(&mut c, cid).await,
                     vec![(salts, 5)],

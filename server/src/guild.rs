@@ -5221,14 +5221,19 @@ async fn donation_target(
     // Checked against the REQUEST rather than any candidate row, since
     // it is a property of who is asking, not of which row wins below.
     //
-    // Per ACCOUNT, not per alt (owner decision d167 pending): a request
-    // of another alt of the donor's account is listed under that alt's
-    // member id (#667), so the account that holds the requester row is
-    // compared too, and the row itself.
+    // Per ALT, not per account (owner decision d167, 2026-11-30: "players
+    // can have multiple alts active in one or many guilds, they can do
+    // everything"). Alts are separate characters, so a donation to another
+    // alt of the donor's own account — addressed by that alt's member id
+    // (#667), and collected only by that alt (#745) — is allowed. Only the
+    // alt being played may not fund its own request.
     let addressed = addressed_alt(conn, req).await?;
-    if req.requester_user_id == donor_user_id
-        || addressed.account == Some(donor_user_id)
-        || req.requester_character_id == donor_character_id
+    let to_own_parked_alt = addressed.account == Some(donor_user_id)
+        && matches!(addressed.scope, AltScope::Parked(_));
+    if !to_own_parked_alt
+        && (req.requester_user_id == donor_user_id
+            || addressed.account == Some(donor_user_id)
+            || req.requester_character_id == donor_character_id)
     {
         return Err(BladeApiError::new(
             StatusCode::CONFLICT,
@@ -6206,6 +6211,31 @@ mod self_donation_is_refused {
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn d167_a_donation_to_the_donors_own_parked_alt_is_allowed() {
+        // Owner decision d167: alts are separate characters, so one may fund
+        // another alt's request. Only a request addressed to a parked alt of
+        // the donor's account (its member id) is exempt; the played alt still
+        // may not fund itself.
+        let body = target_body();
+        assert!(
+            body.contains("addressed.account == Some(donor_user_id)\n        && matches!(addressed.scope, AltScope::Parked(_))"),
+            "the own-alt exemption must be limited to a parked alt of the donor's account"
+        );
+        assert!(
+            body.contains("if !to_own_parked_alt"),
+            "the self-donation refusal must skip only the own-parked-alt case"
+        );
+    }
+
+    fn target_body() -> String {
+        let src = include_str!("guild.rs");
+        let start = src.find("async fn donation_target(").expect("donation_target");
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").unwrap_or(rest.len());
+        rest[..end].to_string()
     }
 
     #[test]
