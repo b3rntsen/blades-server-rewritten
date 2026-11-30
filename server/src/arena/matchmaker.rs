@@ -5601,6 +5601,12 @@ async fn resolve(
     } else {
         0
     };
+    // Tracker #678: each player's "hide Guffaw" choice, read here (before the
+    // match exists) so the engine never waits on the database.
+    let mut hides_guffaw = Vec::with_capacity(tickets.len());
+    for t in tickets.iter() {
+        hides_guffaw.push(crate::arena::hide_guffaw::hides_guffaw(db, t.user_id).await);
+    }
     if !registry.allocate_with_bots_and_peer_ips(
         &psids,
         loadouts,
@@ -5635,6 +5641,7 @@ async fn resolve(
     // be checked against that account's authenticated requests.
     let slot_accounts: Vec<Option<Uuid>> = tickets.iter().map(|t| Some(t.user_id)).collect();
     registry.set_slot_accounts(game_session_id, &slot_accounts);
+    registry.set_slot_hides_guffaw(game_session_id, &hides_guffaw);
     info!(
         "matchmaker: resolved {} ({} player(s), gsid {game_session_id}) — clients dial {}:{}",
         if paired { "PAIR" } else { "solo/bot" },
