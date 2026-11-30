@@ -1524,6 +1524,8 @@ impl Loadout {
                 combo_damage_factor: w.combo_damage_factor,
                 recovery_time: w.recovery_time,
                 recovery_to_block_time: w.recovery_to_block_time,
+                recovery_to_combo_time: w.recovery_to_combo_time,
+                recovery_to_neutral_time: w.recovery_to_neutral_time,
             };
         }
         // attackDelay / backswing / maxDamageTime / maxF / comboDF / recoveryTime of
@@ -1532,6 +1534,12 @@ impl Loadout {
             Some(Weight::Heavy) => (0.40, 0.25, 0.035, 0.987, 0.186, 1.00, 0.70),
             Some(Weight::Versatile) => (0.30, 0.20, 0.035, 0.625, 0.25, 0.80, 0.50),
             _ => (0.233_333, 0.116_667, 0.035, 0.325, 0.54, 0.55, 0.25),
+        };
+        // recoveryToComboTime / recoveryToNeutralTime of the same templates (02 §5.1).
+        let (rtc, rtn) = match self.weapon.weight {
+            Some(Weight::Heavy) => (0.20, 0.85),
+            Some(Weight::Versatile) => (0.15, 0.65),
+            _ => (0.10, 0.40),
         };
         ChargeParams {
             attack_delay: ad,
@@ -1542,6 +1550,8 @@ impl Loadout {
             combo_damage_factor: combo,
             recovery_time: rt,
             recovery_to_block_time: rtb,
+            recovery_to_combo_time: rtc,
+            recovery_to_neutral_time: rtn,
         }
     }
 }
@@ -1562,6 +1572,25 @@ pub struct ChargeParams {
     /// `recoveryToBlockTime`: time in Recovery before Recovery -> Blocking is allowed
     /// (0.25 / 0.50 / 0.70 s; combat-spec 12 §3, report #652).
     pub recovery_to_block_time: f32,
+    /// `recoveryToComboTime`: time in Recovery before a charge on the OPPOSITE side may
+    /// begin (0.10 / 0.15 / 0.20 s; `PlayerRecoveryState$$CanBeginCombo@0x1d75980`).
+    pub recovery_to_combo_time: f32,
+    /// `recoveryToNeutralTime`: time in Recovery before any charge may begin, the same
+    /// side included (0.40 / 0.65 / 0.85 s; `CanBeginRegularAttack@0x1d75a38`).
+    pub recovery_to_neutral_time: f32,
+}
+
+/// Whether an attack pressed now may enter Charging (report #689). See
+/// [`Fighter::charge_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargeGate {
+    /// The current state may turn into Charging now.
+    Open,
+    /// Recovery -> Charging opens at this instant.
+    OpensAt(Instant),
+    /// The swing itself is still running (AutoAttack / Attack / FollowThrough); the
+    /// gate is timed from the Recovery that follows.
+    AwaitingRecovery,
 }
 
 /// Whether a guard pressed now may go up (report #652). See [`Fighter::guard_gate`].
@@ -2051,6 +2080,22 @@ pub struct Fighter {
     /// An attack press arrived during a maneuver and has not been released: its charge
     /// begins when the maneuver ends (tracker #562; `resolve::resume_held_attack`).
     pub attack_resume_pending: bool,
+    /// Report #689: an attack press arrived during the fighter's own swing, before the
+    /// client's Recovery gate (`recoveryToComboTime`, or `recoveryToNeutralTime` on
+    /// the same side). The client holds such a press and enters Charging only when
+    /// the gate opens; while the finger stays down the server does the same — see
+    /// `resolve::resume_gated_charge`.
+    pub charge_gate_pending: bool,
+    /// When this fighter last let go of an attack touch (op46 UP). A pointer sample
+    /// older than this belongs to the previous gesture and must not decide the side
+    /// of the next charge (report #689).
+    pub attack_released_at: Option<Instant>,
+    /// Report #689: when the press now held for the Recovery gate
+    /// ([`Self::charge_gate_pending`]) physically arrived. The server's charge clock
+    /// starts at the gate, which moves with the arrival time of the PREVIOUS release;
+    /// the client clock's anti-cheat bound is tied to this instead (see
+    /// `resolve::judged_hold_secs_anchored`). Taken at the release.
+    pub charge_gate_pressed_at: Option<Instant>,
 
     // --- Conditioning / status-effect machinery (status-resistance-spec §5) ---
     /// Sliding per-element damage window: `DamageType → [(amount, recorded_at)]`. Each
@@ -2607,6 +2652,9 @@ impl Fighter {
             guard_resume_pending: false,
             guard_gate_pending: false,
             attack_resume_pending: false,
+            charge_gate_pending: false,
+            attack_released_at: None,
+            charge_gate_pressed_at: None,
             damage_history: HashMap::new(),
             can_be_paralyzed: true, // players can be paralysed (vs boss innate immunity)
             negation_pools: Vec::new(),
@@ -3087,6 +3135,65 @@ impl Fighter {
         self.blocking_until = Some(now + BLOCK_LEAK_GUARD);
         self.block_raised_at = Some(now);
         self.reset_combo();
+    }
+
+    /// Report #689: whether an attack pressed now may enter Charging, mirroring the
+    /// client. From Recovery the client starts a charge only once
+    /// `CanBeginRegularAttack || CanBeginCombo` holds
+    /// (`PlayerRecoveryState$$CanTransitionTo@0x1d75a7c`): `recoveryToComboTime` for a
+    /// press on the side opposite this swing (`CanBeginCombo@0x1d75980`),
+    /// `recoveryToNeutralTime` otherwise (`CanBeginRegularAttack@0x1d75a38`). Before
+    /// that it keeps the held press and enters Charging on the first frame the gate
+    /// is open (`PlayerActorState$$ChangeStateIfRequired@0x1d5c444`). During the swing
+    /// itself no charge can begin at all. Retail's server did the same: 1 743 of 1 743
+    /// captured Recovery -> Charging frames carry a time-in-Recovery at or after the
+    /// gate (0.10 / 0.15 / 0.20 s), never before it.
+    ///
+    /// `side` is the side of the new touch; unknown counts as the opposite side (the
+    /// shorter gate), as the same-side cadence is only judged on a classified side.
+    pub fn charge_gate(&self, side: Option<ActiveSide>, now: Instant) -> ChargeGate {
+        match self.actor_state {
+            ActorStateType::PlayerAutoAttack
+            | ActorStateType::PlayerAttack
+            | ActorStateType::PlayerFollowThrough => ChargeGate::AwaitingRecovery,
+            ActorStateType::PlayerRecovery => {
+                let params = self.loadout.charge_params();
+                let same_side = side.is_some_and(|s| {
+                    matches!(s, ActiveSide::Left | ActiveSide::Right) && s == self.last_swing_side
+                });
+                let gate = if same_side {
+                    params.recovery_to_neutral_time
+                } else {
+                    params.recovery_to_combo_time
+                };
+                let opens = self.state_entered + std::time::Duration::from_secs_f32(gate.max(0.0));
+                if now >= opens {
+                    ChargeGate::Open
+                } else {
+                    ChargeGate::OpensAt(opens)
+                }
+            }
+            _ => ChargeGate::Open,
+        }
+    }
+
+    /// Report #689: [`Self::charge_gate`] for a press that is still being HELD,
+    /// where an unknown side waits instead of counting as the opposite one. A press
+    /// that arrives before any pointer sample of its own touch could be on either
+    /// side; the client already knows which, and on the same side it waits for
+    /// `recoveryToNeutralTime`. Starting Charging at the combo gate on a guess would
+    /// put a 45 on the wire the client has not predicted. So the held press waits
+    /// for its touch's first sample (which names the side) or for the neutral gate,
+    /// after which any side may charge. A release that comes first is judged with
+    /// [`Self::charge_gate`] (unknown = opposite), so a client that streams no
+    /// samples still swings.
+    pub fn charge_gate_awaiting_side(&self, side: Option<ActiveSide>, now: Instant) -> ChargeGate {
+        if side.is_none() && self.actor_state == ActorStateType::PlayerRecovery {
+            // Judge it as a same-side press. After a Middle swing every side is a
+            // combo side, which `charge_gate` already answers for this side too.
+            return self.charge_gate(Some(self.last_swing_side), now);
+        }
+        self.charge_gate(side, now)
     }
 
     /// Report #652: may this fighter's guard go up now, from the state it is in?
@@ -5076,6 +5183,9 @@ impl MatchCombat {
             f.guard_resume_pending = false;
             f.guard_gate_pending = false;
             f.attack_resume_pending = false;
+            f.charge_gate_pending = false;
+            f.attack_released_at = None;
+            f.charge_gate_pressed_at = None;
             f.damage_history.clear(); // ClearDamageHistory on round reset (§5.5)
             f.negation_pools.clear();
             f.transient_resistances.clear();

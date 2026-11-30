@@ -117,12 +117,28 @@ const CLIENT_CHARGE_MAX_AHEAD_SECS: f32 = 0.10;
 /// Charging, e.g. the server's gmid 45 had not reached it yet), the server's
 /// measurement is used. The band bounds what a lying client can gain to 0.1 s.
 fn judged_hold_secs(server_secs: f32, client_secs: Option<f32>) -> f32 {
+    judged_hold_secs_anchored(server_secs, server_secs, client_secs)
+}
+
+/// [`judged_hold_secs`] with the AHEAD bound measured from `press_secs`, the time
+/// since the press physically arrived, instead of from the server's charge clock.
+///
+/// Report #689: a press held for the Recovery gate charges, on both sides, from the
+/// gate, not from the press. The server's gate is timed from when the PREVIOUS
+/// release arrived, so a release delayed by 110 ms on the wire shortens the server's
+/// clock by 110 ms against the client's, and the 0.10 s band then refused a client
+/// clock that was telling the truth — failing a swing the client made. The physical
+/// press bounds what the client can honestly claim (its charge never starts before
+/// its press), so the anti-cheat bound stays `press + 0.10 s`, never longer than the
+/// finger was down. `press_secs` below `server_secs` is ignored.
+fn judged_hold_secs_anchored(server_secs: f32, press_secs: f32, client_secs: Option<f32>) -> f32 {
+    let ahead_anchor = press_secs.max(server_secs);
     match client_secs {
         Some(c)
             if c.is_finite()
                 && c > 0.0
                 && c >= server_secs - CLIENT_CHARGE_MAX_BEHIND_SECS
-                && c <= server_secs + CLIENT_CHARGE_MAX_AHEAD_SECS =>
+                && c <= ahead_anchor + CLIENT_CHARGE_MAX_AHEAD_SECS =>
         {
             c
         }
@@ -195,6 +211,7 @@ fn fail_attack_with_clocks(
     let f = &mut combat.fighters[sender];
     f.charge_began_at = None;
     f.charge_side = None;
+    f.charge_gate_pending = false;
     f.pending_manual_attack = None;
     f.reset_combo();
     f.set_actor_state(ActorStateType::Idle, now);
@@ -534,6 +551,23 @@ fn classified_side_for(fighter: &super::state::Fighter, now: Instant) -> Option<
     classify_side_from_x(fighter.last_input_x?)
 }
 
+/// [`classified_side_for`], but only from a pointer sample of the CURRENT touch: one
+/// that arrived after the fighter's last attack release. In a fast chain the newest
+/// sample when the next press lands is often the previous swing's last one — in
+/// retail captures the sample before an alternating press was still on the previous
+/// swing's side for 210 of 1 881 presses — and the opposite side, announced in the
+/// wind-up's `InitialActiveSide`, makes the client reset the combo and restart its
+/// charge (`PlayerChargingState$$OnLateUpdate@0x1d73fe4` side-flip branch; report
+/// #689).
+fn current_touch_side_for(fighter: &super::state::Fighter, now: Instant) -> Option<ActiveSide> {
+    if let (Some(released), Some(at)) = (fighter.attack_released_at, fighter.last_input_at) {
+        if at <= released {
+            return None;
+        }
+    }
+    classified_side_for(fighter, now)
+}
+
 /// **Tracker #549: a swing aimed above the opponent's head whiffs.**
 ///
 /// In PvE the sword collides with the enemy's body, so a strike near the top of the
@@ -677,8 +711,10 @@ fn cancel_charge(combat: &mut MatchCombat, sender: usize, now: Instant, via: &st
     f.charge_side = None;
     f.pending_manual_attack = None;
     // A press held through a maneuver (#562) is cancelled too, or it would still
-    // swing when the maneuver ends (#449).
+    // swing when the maneuver ends (#449). So is one waiting for the Recovery gate
+    // (#689).
     f.attack_resume_pending = false;
+    f.charge_gate_pending = false;
     if was_charging {
         f.reset_combo();
         f.set_actor_state(ActorStateType::Idle, now);
@@ -982,8 +1018,17 @@ pub fn on_c2s_input(
             }
             // Tracker #551: the touch client's attack cancel. Only a LIVE charge is
             // cancelled; the bit on a sample outside a hold means nothing.
+            // Report #689: the first sample of a touch whose press found only the
+            // previous gesture's geometry names the side the charge was started on.
+            if f.charge_side.is_none()
+                && (f.charge_press_at.is_some() || f.charge_gate_pending)
+            {
+                f.charge_side = classify_side_from_x(sample.x);
+            }
             if sample.end_attack_trigger_ready
-                && (f.charge_press_at.is_some() || f.attack_resume_pending)
+                && (f.charge_press_at.is_some()
+                    || f.attack_resume_pending
+                    || f.charge_gate_pending)
             {
                 cancel_charge(combat, sender, now, "swipe_down");
             }
@@ -1030,6 +1075,9 @@ pub fn on_c2s_input(
         attack_touch_was_down = f.attack_touch_down;
         if act.block_zone != Some(true) {
             f.attack_touch_down = act.held;
+            if !act.held {
+                f.attack_released_at = Some(now);
+            }
         }
         // Report #652: the attack RELEASE that commits a charge the guard was pressed
         // during does not let go of that guard — the block button is still down, and
@@ -1038,7 +1086,10 @@ pub fn on_c2s_input(
             && act.block_zone != Some(true)
             && f.guard_held
             && f.guard_gate_pending
-            && f.actor_state() == super::state::ActorStateType::Charging;
+            // Report #689: or a press still held for its Recovery gate. Its release
+            // is the attack thumb lifting; the block button is still down.
+            && (f.actor_state() == super::state::ActorStateType::Charging
+                || f.charge_gate_pending);
         if !commits_charge_under_held_guard {
             f.guard_held = act.held && act.block_zone == Some(true);
         }
@@ -1251,6 +1302,33 @@ pub fn on_c2s_input(
                 f.reconcile_block(now);
                 debug!("combat: slot {sender} attack press cancels the guard");
             }
+            // Report #689: from the player's own swing the client enters Charging only
+            // when its Recovery gate opens, holding the press until then. Entering it
+            // here on arrival put a 45 on the wire the client had not predicted, which
+            // forces its state (`PvpAvatar$$ApplyStateChange@0x17922cc`) — with this
+            // press's side as classified from whatever pointer sample was newest.
+            // Hold it instead and enter Charging at the gate (`resume_gated_charge`).
+            let side = current_touch_side_for(f, now);
+            if f.charge_gate_awaiting_side(side, now) != super::state::ChargeGate::Open {
+                f.charge_gate_pending = true;
+                f.charge_gate_pressed_at = Some(now);
+                f.charge_press_at = None;
+                f.charge_began_at = None;
+                f.charge_side = side;
+                f.bot_swing_at = None;
+                f.pending_manual_attack = None;
+                let gate = f.charge_gate_awaiting_side(side, now);
+                info!(
+                    "combat attack_input: gsid={} input=player slot={sender} actor={} outcome=held_for_recovery_gate state={:?} in_state_ms={:.1} gate={gate:?} side={side:?}",
+                    combat.game_session_id,
+                    combat.fighters[sender].loadout.display_name,
+                    combat.fighters[sender].actor_state(),
+                    combat.fighters[sender].time_in_state(now) * 1000.0,
+                );
+                return Vec::new();
+            }
+            f.charge_gate_pending = false;
+            f.charge_gate_pressed_at = None;
             // Button DOWN — start the server's charge stopwatch AND enter the wind-up.
             f.charge_press_at = Some(now);
             f.charge_began_at = Some(now);
@@ -1266,7 +1344,6 @@ pub fn on_c2s_input(
             // and it is the long, visible part: the 52 → 43 → 44 tail runs in 66 ms.
             // We were sending none of it, which is why the shield animated and the
             // swing did not.
-            let side = classified_side_for(&combat.fighters[sender], now);
             combat.fighters[sender].charge_side = side;
             combat.fighters[sender].clear_scheduled_states();
             combat.fighters[sender].set_actor_state(ActorStateType::Charging, now);
@@ -1292,6 +1369,36 @@ pub fn on_c2s_input(
         // so 7 were not. Rather than chase that classification, require the thing a
         // real swing always has: a press. A genuine swing goes DOWN (which records
         // `charge_press_at` and enters `Charging`) and only then UP.
+        // Report #689: a press still held for its gate when it is let go. If the gate
+        // is open by now — its side unknown (no sample of this touch arrived), judged
+        // as the opposite side as the client would have charged on the combo gate,
+        // or opened since the last tick — the charge began at the gate (or the press,
+        // if later) and this release is judged as a swing below.
+        if combat.fighters[sender].charge_gate_pending {
+            if let Some(at) = resume_gated_charge(&mut combat.fighters[sender], now, true) {
+                debug!(
+                    "combat: slot {sender} held press charged from its gate at the release (began {:.1} ms ago)",
+                    now.saturating_duration_since(at).as_secs_f32() * 1000.0,
+                );
+            }
+        }
+        // Report #689: let go before the Recovery gate opened. The client never left
+        // Recovery, so there is no charge to fail and nothing to send.
+        if combat.fighters[sender].charge_gate_pending
+            && combat.fighters[sender].actor_state() != ActorStateType::Charging
+        {
+            let f = &mut combat.fighters[sender];
+            f.charge_gate_pending = false;
+            f.charge_gate_pressed_at = None;
+            f.charge_side = None;
+            info!(
+                "combat attack_input: gsid={} input=player slot={sender} actor={} outcome=released_before_recovery_gate state={:?}",
+                combat.game_session_id,
+                f.loadout.display_name,
+                f.actor_state(),
+            );
+            return Vec::new();
+        }
         if combat.fighters[sender].charge_press_at.is_none()
             && combat.fighters[sender].actor_state() != ActorStateType::Charging
         {
@@ -1338,8 +1445,14 @@ pub fn on_c2s_input(
         combat.fighters[sender].swing_aimed_above_head = aim == AimCall::Whiff;
         combat.fighters[sender].charge_press_at = None;
         charge_cross_check(sender, server_hold, act.client_charge);
+        // Report #689: a press held for the Recovery gate bounds the client clock by
+        // when the finger went down, not by the server's gate.
+        let press_hold = combat.fighters[sender]
+            .charge_gate_pressed_at
+            .take()
+            .map_or(server_hold, |t| now.saturating_duration_since(t).as_secs_f32());
         // The client's own charge clock, when it is plausible (see `judged_hold_secs`).
-        let hold_secs = judged_hold_secs(server_hold, act.client_charge);
+        let hold_secs = judged_hold_secs_anchored(server_hold, press_hold, act.client_charge);
         let swing_factor = match charge_swing_factor(&combat.fighters[sender], hold_secs, now) {
             Some(f) => Some(f),
             None => wide_gate_swing_factor(
@@ -1530,6 +1643,20 @@ fn resolve_swing_with_side(
             debug!(
                 "combat: slot {sender} swing throttled (< {cooldown:?} since last, weapon cadence)"
             );
+            // A player's release out of Charging that the cadence refuses must still
+            // leave Charging, exactly as a too-short release does
+            // (`PlayerActorState$$AttackFailed@0x1d5a710` -> Idle): otherwise the
+            // server sits in Charging after the client swung, and the next press or
+            // guard is judged from a state the client is no longer in (report #689).
+            if sender < combat.expected_peers
+                && combat.fighters[sender].actor_state() == ActorStateType::Charging
+            {
+                let f = &mut combat.fighters[sender];
+                f.charge_side = None;
+                f.charge_gate_pending = false;
+                f.reset_combo();
+                f.set_actor_state(ActorStateType::Idle, now);
+            }
             return Vec::new();
         }
     }
@@ -5376,6 +5503,12 @@ fn reconcile_paralysis(f: &mut super::state::Fighter, now: Instant) {
 /// now ended. Runs after the per-fighter reconcile pass, so it can log the match.
 fn resume_held_attacks(combat: &mut MatchCombat, now: Instant) {
     for slot in 0..combat.fighters.len() {
+        if let Some(at) = resume_gated_charge(&mut combat.fighters[slot], now, false) {
+            debug!(
+                "combat: slot {slot} held press enters Charging at the Recovery gate (late {:.1} ms)",
+                now.saturating_duration_since(at).as_secs_f32() * 1000.0,
+            );
+        }
         if let Some(at) = resume_held_attack(&mut combat.fighters[slot], now) {
             info!(
                 "combat attack_input: gsid={} input=player slot={slot} actor={} outcome=resumed_after_maneuver_lock late_ms={:.1}",
@@ -5425,6 +5558,96 @@ fn resume_held_attack(f: &mut super::state::Fighter, now: Instant) -> Option<Ins
     f.clear_scheduled_states();
     f.set_actor_state(ActorStateType::Charging, now);
     Some(ended)
+}
+
+/// Report #689: a press held through the player's own swing enters Charging the
+/// moment the client's Recovery gate opens ([`super::state::Fighter::charge_gate`]),
+/// timed from that instant — the clock the client's `_chargeTime` runs on. Returns
+/// that instant when the charge began.
+///
+/// `at_release`: the press is being let go now. The gate is then judged with an
+/// unknown side counting as the opposite one ([`super::state::Fighter::charge_gate`]);
+/// while it is still held, an unknown side waits for its first pointer sample or the
+/// neutral gate ([`super::state::Fighter::charge_gate_awaiting_side`]).
+fn resume_gated_charge(
+    f: &mut super::state::Fighter,
+    now: Instant,
+    at_release: bool,
+) -> Option<Instant> {
+    use super::state::{ActorStateType, ChargeGate};
+    if !f.charge_gate_pending {
+        return None;
+    }
+    // A spell cast out of Recovery while the press is held: the client is in
+    // Channeling, and only Idle and Recovery run `ChangeStateIfRequired`
+    // (`PlayerActorState$$ChangeStateIfRequired@0x1d5c444`), so it does not jump to
+    // Charging until the cast is over. Entering Charging here would interrupt the
+    // cast whose cost was already paid. Keep holding the press.
+    if f.in_channel_pose(now)
+        || f.executions.iter().any(|e| !e.is_maneuver && now < e.until)
+    {
+        return None;
+    }
+    if f.maneuver_active(now) {
+        // Recovery -> Maneuver: the held press now waits for the maneuver's end (#562).
+        f.charge_gate_pending = false;
+        f.attack_resume_pending = true;
+        return None;
+    }
+    if f.is_dead()
+        || f.is_paralyzed()
+        || f.is_staggered(now)
+        || matches!(
+            f.actor_state(),
+            ActorStateType::Blocking | ActorStateType::Charging | ActorStateType::PlayerDraining
+        )
+    {
+        f.charge_gate_pending = false;
+        return None;
+    }
+    let side = current_touch_side_for(f, now).or(f.charge_side);
+    let gate_state = if at_release {
+        f.charge_gate(side, now)
+    } else {
+        f.charge_gate_awaiting_side(side, now)
+    };
+    let at = match gate_state {
+        ChargeGate::Open if f.actor_state() == ActorStateType::PlayerRecovery => {
+            // Opened by the gate: begin at that instant, not at the tick that noticed
+            // — but never before the press itself arrived (a press whose side was
+            // unknown can be held past the combo gate).
+            let params = f.loadout.charge_params();
+            let same_side = match side {
+                Some(s) => {
+                    matches!(s, ActiveSide::Left | ActiveSide::Right) && s == f.last_swing_side
+                }
+                // Held with no side, it opened at the neutral gate (after a Left or
+                // Right swing); at the release it is judged on the combo gate.
+                None => {
+                    !at_release
+                        && matches!(f.last_swing_side, ActiveSide::Left | ActiveSide::Right)
+                }
+            };
+            let gate = if same_side {
+                params.recovery_to_neutral_time
+            } else {
+                params.recovery_to_combo_time
+            };
+            let opened = f.state_entered + Duration::from_secs_f32(gate.max(0.0));
+            f.charge_gate_pressed_at.map_or(opened, |p| opened.max(p)).min(now)
+        }
+        ChargeGate::Open => now,
+        ChargeGate::OpensAt(_) | ChargeGate::AwaitingRecovery => return None,
+    };
+    f.charge_gate_pending = false;
+    f.charge_press_at = Some(at);
+    f.charge_began_at = Some(at);
+    f.bot_swing_at = None;
+    f.pending_manual_attack = None;
+    f.charge_side = side;
+    f.clear_scheduled_states();
+    f.set_actor_state(ActorStateType::Charging, at);
+    Some(at)
 }
 
 /// Deliver the due ticks of every in-flight channelled spell.
@@ -13362,6 +13585,450 @@ mod phase4_tests {
         read
     }
 
+    // -- Report #689: the combo press waits for the client's Recovery gate ----------
+
+    /// One local-viewer state frame: (gmid, previous state, new state, time in the
+    /// previous state, prop-9 side).
+    fn own_state_frames(out: &[(usize, Vec<u8>)]) -> Vec<(i64, u8, u8, f32, Option<i64>)> {
+        out.iter()
+            .filter(|(v, _)| *v == 0)
+            .filter_map(|(_, f)| {
+                let gmid = messages::user_message_gmid(f)?;
+                let nd = arena_proto::parse_netdata(&f[2..]);
+                let Some(arena_proto::NetDataValue::ByteArray(h)) = nd.get(7) else {
+                    return None;
+                };
+                if nd.int(1) != Some(56) || h.len() < 4 || h[0] == 0 {
+                    return None;
+                }
+                let n = h[0] as usize;
+                let states = &h[3..3 + n];
+                let prev = if n >= 2 { states[n - 2] } else { u8::MAX };
+                let tip = match nd.get(8) {
+                    Some(arena_proto::NetDataValue::Float(v)) => *v,
+                    _ => f32::NAN,
+                };
+                Some((
+                    i64::from(gmid),
+                    prev,
+                    states[n - 1],
+                    tip,
+                    if gmid == 45 { nd.int(9) } else { None },
+                ))
+            })
+            .collect()
+    }
+
+    /// Drive slot 0 through `[from, to)` on the 2 ms arena tick, collecting frames.
+    fn tick_through(c: &mut MatchCombat, from: Instant, to: Instant) -> Vec<(usize, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut t = from;
+        while t < to {
+            out.extend(on_tick(c, t, false));
+            t += Duration::from_millis(2);
+        }
+        out
+    }
+
+    const RIGHT_X: f32 = 0.814;
+    const LEFT_X: f32 = 0.213;
+
+    /// A first swing on the right, committed at the returned instant, plus the frames
+    /// it produced. The fixture weapon is Light: `recoveryToComboTime` 0.10 s,
+    /// `recoveryToNeutralTime` 0.40 s, Recovery entered 67 ms after the release.
+    fn first_right_swing(c: &mut MatchCombat, now: Instant) -> (Instant, Vec<(usize, Vec<u8>)>) {
+        let mut out = Vec::new();
+        out.extend(on_c2s_input(c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), now));
+        out.extend(on_c2s_input(c, 0, &make_act_frame(true, 0.0, false), now));
+        out.extend(tick_through(c, now, now + Duration::from_millis(250)));
+        let release = now + Duration::from_millis(250);
+        out.extend(on_c2s_input(c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.25), release));
+        out.extend(on_c2s_input(c, 0, &make_act_frame(false, 0.25, false), release));
+        (release, out)
+    }
+
+    /// Report #689 (HauDrauf, fast right-left chains). Retail's server entered Charging
+    /// out of Recovery only at the client's own gate: 1 743 of 1 743 captured
+    /// Recovery -> Charging frames carry a time-in-Recovery of 0.10 / 0.15 / 0.20 s or
+    /// more, never less. Ours sent the 45 the moment the press arrived (median 0.17 s,
+    /// 10 % under 0.034 s in the August captures), a state the client — still in
+    /// Recovery, holding the press — had not predicted and is forced into. This pins
+    /// the retail sequence for an early opposite-side press: no 45 until Recovery has
+    /// run `recoveryToComboTime`, then exactly one, announcing the new side, and a
+    /// 0.24 s hold on the client's clock from there swings and chains.
+    #[test]
+    fn report_689_an_early_combo_press_charges_at_the_recovery_gate() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, mut out) = first_right_swing(&mut c, now);
+        // HauDrauf's presses landed 92-135 ms after the previous release.
+        let press = release + Duration::from_millis(100);
+        out.extend(tick_through(&mut c, release, press));
+        out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press));
+        let at_press = on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        assert!(
+            own_state_frames(&at_press).iter().all(|f| f.0 != 45),
+            "no Charging while the client is still inside its Recovery gate"
+        );
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+        assert!(c.fighters[0].charge_gate_pending);
+        out.extend(at_press);
+
+        let gate = release + Duration::from_millis(50 + 17 + 100);
+        out.extend(tick_through(&mut c, press, gate + Duration::from_millis(240)));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Charging);
+        let rel2 = gate + Duration::from_millis(240);
+        out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.24), rel2));
+        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(false, 0.24, false), rel2));
+        out.extend(land(&mut c, rel2));
+
+        let seq = own_state_frames(&out);
+        let gmids: Vec<i64> = seq.iter().map(|f| f.0).collect();
+        assert_eq!(
+            gmids,
+            vec![45, 52, 43, 44, 45, 52],
+            "charge, swing, follow-through, recovery, ONE gated charge, swing: {seq:?}"
+        );
+        let charge2 = seq[4];
+        assert_eq!((charge2.1, charge2.2), (16, 2), "Recovery -> Charging");
+        assert!(
+            (charge2.3 - 0.10).abs() < 0.0025,
+            "time in Recovery at the 45 is the gate, as in every retail frame: {}",
+            charge2.3
+        );
+        assert_eq!(charge2.4, Some(2), "the wind-up names the new side, Left");
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::PlayerAutoAttack,
+            "a 0.24 s hold from the gate is past MinDamageTime 0.233 s: a swing"
+        );
+        assert_eq!(c.fighters[0].combo_count, 2, "both hits landed, chained");
+    }
+
+    /// Report #689: the hold is timed from the gate, the clock the client's own
+    /// `_chargeTime` runs on. With no client clock on the release (an older client),
+    /// a press 100 ms after the release held until 0.24 s past the gate still swings,
+    /// and one let go 0.20 s past it fails — as `IsAttackPossible` decides on the
+    /// client.
+    #[test]
+    fn report_689_the_gated_hold_counts_from_the_gate() {
+        for (held_ms, swings) in [(240u64, true), (200, false)] {
+            let now = Instant::now();
+            let mut c = live_combat(now);
+            let (release, _) = first_right_swing(&mut c, now);
+            let press = release + Duration::from_millis(100);
+            tick_through(&mut c, release, press);
+            on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press);
+            on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+            let gate = release + Duration::from_millis(167);
+            let rel2 = gate + Duration::from_millis(held_ms);
+            tick_through(&mut c, press, rel2);
+            on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), rel2);
+            // A release frame without a usable client clock (0.0 is not believed).
+            on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), rel2);
+            let swung = c.fighters[0].actor_state() == ActorStateType::PlayerAutoAttack;
+            assert_eq!(swung, swings, "held {held_ms} ms past the gate");
+        }
+    }
+
+    /// Report #689: letting go before the gate opened starts nothing — the client
+    /// never left Recovery, so no Charging, no AttackFailed Idle, and the swing's
+    /// Recovery runs out to its own Idle.
+    #[test]
+    fn report_689_a_release_before_the_gate_starts_nothing() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        let press = release + Duration::from_millis(80);
+        tick_through(&mut c, release, press);
+        on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        let up = release + Duration::from_millis(130);
+        let mut out = tick_through(&mut c, press, up);
+        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), up));
+        out.extend(tick_through(&mut c, up, release + Duration::from_millis(700)));
+        let gmids: Vec<i64> = own_state_frames(&out).iter().map(|f| f.0).collect();
+        assert!(!gmids.contains(&45), "no Charging: {gmids:?}");
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+        assert!(!c.fighters[0].charge_gate_pending);
+    }
+
+    /// Report #689: in a fast chain the newest pointer sample when the next press
+    /// lands is often still the previous swing's (retail: 210 of 1 881 alternating
+    /// presses). The wind-up must announce the new touch's side — the client takes
+    /// `InitialActiveSide` from the 45 and, if it disagrees with the finger, resets
+    /// the combo and restarts its charge.
+    #[test]
+    fn report_689_the_wind_up_side_comes_from_the_new_touch() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        let press = release + Duration::from_millis(100);
+        tick_through(&mut c, release, press);
+        // DOWN arrives before any sample of the new (left) touch.
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        let sample = press + Duration::from_millis(20);
+        let mut out = tick_through(&mut c, press, sample);
+        out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), sample));
+        out.extend(tick_through(&mut c, sample, release + Duration::from_millis(200)));
+        let charges: Vec<_> = own_state_frames(&out).into_iter().filter(|f| f.0 == 45).collect();
+        assert_eq!(charges.len(), 1, "{charges:?}");
+        assert_eq!(charges[0].4, Some(2), "Left, not the previous swing's Right");
+        assert_eq!(c.fighters[0].charge_side, Some(ActiveSide::Left));
+    }
+
+    /// Report #689: a same-side press waits for `recoveryToNeutralTime` (0.40 s).
+    #[test]
+    fn report_689_a_same_side_press_waits_for_recovery_to_neutral() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        let press = release + Duration::from_millis(100);
+        tick_through(&mut c, release, press);
+        on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), press);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        let out = tick_through(&mut c, press, release + Duration::from_millis(500));
+        let charges: Vec<_> = own_state_frames(&out).into_iter().filter(|f| f.0 == 45).collect();
+        assert_eq!(charges.len(), 1, "{charges:?}");
+        assert!(
+            (charges[0].3 - 0.40).abs() < 0.0025,
+            "time in Recovery at the 45: {}",
+            charges[0].3
+        );
+    }
+    /// Report #689 review: a block pressed while an attack press is held for its
+    /// Recovery gate stays held when that attack press is let go before the gate.
+    /// The release is the attack thumb lifting; the block button is still down, and
+    /// the guard rises at `recoveryToBlockTime` (0.25 s into Recovery), as on main.
+    #[test]
+    fn report_689_a_held_guard_survives_releasing_a_gated_attack_press() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        // A same-side press: held until `recoveryToNeutralTime`.
+        let press = release + Duration::from_millis(100);
+        tick_through(&mut c, release, press);
+        on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), press);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        assert!(c.fighters[0].charge_gate_pending, "precondition: press held");
+        let block = release + Duration::from_millis(130);
+        tick_through(&mut c, press, block);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, true), block);
+        assert!(c.fighters[0].guard_gate_pending, "precondition: guard deferred");
+        let up = release + Duration::from_millis(200);
+        tick_through(&mut c, block, up);
+        on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), up);
+        assert!(c.fighters[0].guard_held, "the block button is still down");
+        tick_through(&mut c, up, release + Duration::from_millis(400));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking);
+        let raised = c.fighters[0].block_raised_at.expect("the guard went up");
+        let want = release + Duration::from_millis(67 + 250);
+        let off = if raised > want { raised - want } else { want - raised };
+        assert!(
+            off <= Duration::from_millis(3),
+            "rises at recoveryToBlockTime: {off:?} off"
+        );
+    }
+
+    /// Report #689 review: a spell cast out of Recovery while an attack press is held
+    /// for its gate is not interrupted by that press. The client is in Channeling,
+    /// which does not run `ChangeStateIfRequired`, so it charges only once the cast
+    /// is over. We used to force Charging on the next tick, which interrupted the
+    /// cast (op59) after its magicka was spent.
+    #[test]
+    fn report_689_a_spell_cast_over_a_held_press_is_not_interrupted() {
+        const FIREBALL: &str = "d07a8d30-9a1c-49b0-866d-97a8aa1534cf";
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        let press = release + Duration::from_millis(100);
+        tick_through(&mut c, release, press);
+        on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), press);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        assert!(c.fighters[0].charge_gate_pending, "precondition: press held");
+        // Fireball 0.25 s into Recovery.
+        let cast = release + Duration::from_millis(67 + 250);
+        tick_through(&mut c, press, cast);
+        c.fighters[0].magicka = c.fighters[0].max_magicka;
+        let full = c.fighters[0].magicka;
+        let (_, cost) = super::super::tables::ability_cost(FIREBALL, 1);
+        let mut frame = vec![
+            0xBE, 0x36, 0x04, 0x1F, 0x70, 0x77, 0x0A, 0x35, 0x02, 0x00, 0x00, 0x38, 0x03, 0x25,
+            0x24, 0x00,
+        ];
+        frame.extend_from_slice(FIREBALL.as_bytes());
+        let mut out = on_c2s_input(&mut c, 0, &frame, cast);
+        assert!(
+            out.iter().any(|(_, f)| messages::user_message_gmid(f) == Some(53)),
+            "precondition: the cast was accepted"
+        );
+        assert!(c.fighters[0].magicka < full, "precondition: the cast was paid for");
+        // Fireball channels for 0.9 s.
+        let channel_end = cast + Duration::from_millis(900);
+        let during = tick_through(&mut c, cast, channel_end - Duration::from_millis(4));
+        assert!(
+            own_state_frames(&during).iter().all(|f| f.0 != 45),
+            "no Charging inside the cast"
+        );
+        assert!(
+            c.fighters[0].in_channel_pose(channel_end - Duration::from_millis(4)),
+            "the cast is still standing"
+        );
+        out.extend(during);
+        let after = tick_through(
+            &mut c,
+            channel_end - Duration::from_millis(4),
+            channel_end + Duration::from_millis(100),
+        );
+        out.extend(after.iter().cloned());
+        assert!(
+            out.iter().all(|(_, f)| messages::user_message_gmid(f) != Some(59)),
+            "no InterruptAbility"
+        );
+        assert!(
+            c.fighters[0].magicka + cost >= full,
+            "the magicka the cast took bought a cast that ran: {} of {full}",
+            c.fighters[0].magicka
+        );
+        assert_eq!(
+            own_state_frames(&after).iter().filter(|f| f.0 == 45).count(),
+            1,
+            "the press, still held, charges once the cast is over"
+        );
+    }
+
+    /// Report #689 review: the server's gate is timed from when the PREVIOUS release
+    /// arrived. When that release was 110 / 150 ms late on the wire, the server's
+    /// charge clock runs that much behind the client's, and the client clock — the
+    /// one that decides `IsAttackPossible` — fell outside the 0.10 s band and the
+    /// swing the client made failed. The band is now anchored on the physical press.
+    #[test]
+    fn report_689_a_late_previous_release_does_not_fail_the_next_swing() {
+        let dagger = super::super::gamedata::WEAPONS
+            .iter()
+            .find(|w| w.name == "Dragonbone Dagger")
+            .expect("shipped template");
+        // (delay of the previous release, client hold from its gate)
+        for (delay_ms, hold_ms) in [(110u64, 300u64), (150, 340)] {
+            let now = Instant::now();
+            let mut c = live_combat(now);
+            c.fighters[0].loadout.weapon_template = Some(dagger);
+            on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), now);
+            on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), now);
+            // The client let go at +250 ms; the release arrives `delay_ms` late.
+            let client_release = now + Duration::from_millis(250);
+            let rel1 = client_release + Duration::from_millis(delay_ms);
+            tick_through(&mut c, now, rel1);
+            on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.25), rel1);
+            on_c2s_input(&mut c, 0, &make_act_frame(false, 0.25, false), rel1);
+            assert_eq!(c.fighters[0].actor_state(), ActorStateType::PlayerAutoAttack);
+            land(&mut c, rel1);
+            // The next press, 100 ms after the client's release, queued behind it.
+            let press = (client_release + Duration::from_millis(100))
+                .max(rel1 + Duration::from_millis(1));
+            tick_through(&mut c, rel1, press);
+            on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press);
+            on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+            assert!(c.fighters[0].charge_gate_pending, "precondition: press held");
+            // The client's gate: Recovery 67 ms after its release, plus 0.10 s.
+            let rel2 = client_release + Duration::from_millis(167 + hold_ms);
+            tick_through(&mut c, press, rel2);
+            let client = hold_ms as f32 / 1000.0;
+            on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, client), rel2);
+            on_c2s_input(&mut c, 0, &make_act_frame(false, client, false), rel2);
+            assert_eq!(
+                c.fighters[0].actor_state(),
+                ActorStateType::PlayerAutoAttack,
+                "previous release {delay_ms} ms late: the client's {hold_ms} ms swing stands"
+            );
+        }
+    }
+
+    /// Report #689 review: a press that arrives before any pointer sample of its own
+    /// touch has no side yet. It must not take the PREVIOUS swing's side from the
+    /// newest sample (still inside the side TTL): that made an opposite-side press on
+    /// the open combo gate a same-side press, held for the neutral gate, and its
+    /// release — the client swung on the combo gate — was dropped.
+    #[test]
+    fn report_689_a_press_without_a_sample_of_its_touch_is_not_the_last_swings_side() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        // The combo gate (release + 167 ms) is open; the neutral one (+467) is not.
+        let press = release + Duration::from_millis(200);
+        tick_through(&mut c, release, press);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        let rel2 = press + Duration::from_millis(250);
+        tick_through(&mut c, press, rel2);
+        on_c2s_input(&mut c, 0, &make_act_frame(false, 0.25, false), rel2);
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::PlayerAutoAttack,
+            "a 0.25 s hold from the press on the open combo gate is a swing"
+        );
+    }
+
+    /// Report #689 review: a held press whose side is not known yet waits for its
+    /// touch's first pointer sample (or the neutral gate) instead of announcing a
+    /// Charging the client may not be in. An opposite-side sample starts the charge
+    /// at once, timed from the press; a same-side one waits for the neutral gate.
+    #[test]
+    fn report_689_an_unknown_side_press_waits_for_its_first_sample() {
+        for (x, side, want_tir) in [(LEFT_X, Some(2), 0.133f32), (RIGHT_X, None, 0.40)] {
+            let now = Instant::now();
+            let mut c = live_combat(now);
+            let (release, _) = first_right_swing(&mut c, now);
+            let press = release + Duration::from_millis(200);
+            tick_through(&mut c, release, press);
+            let at_press = on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+            let sample = press + Duration::from_millis(30);
+            let mut out = at_press;
+            out.extend(tick_through(&mut c, press, sample));
+            assert!(
+                own_state_frames(&out).iter().all(|f| f.0 != 45),
+                "no Charging before the side is known"
+            );
+            out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(x, 0.5, 0.0), sample));
+            out.extend(tick_through(&mut c, sample, release + Duration::from_millis(520)));
+            let charges: Vec<_> =
+                own_state_frames(&out).into_iter().filter(|f| f.0 == 45).collect();
+            assert_eq!(charges.len(), 1, "{charges:?}");
+            assert!(
+                (charges[0].3 - want_tir).abs() < 0.0025,
+                "x={x}: time in Recovery at the 45: {}",
+                charges[0].3
+            );
+            if let Some(s) = side {
+                assert_eq!(charges[0].4, Some(s), "the wind-up names Left");
+            }
+        }
+    }
+
+    /// Report #689 review: a release the swing cadence refuses still leaves Charging
+    /// (to Idle, as a too-short release does), so the server never sits in Charging
+    /// after the client swung.
+    #[test]
+    fn report_689_a_throttled_release_leaves_charging() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), now);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), now);
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Charging);
+        // A swing committed 100 ms before this release: the 0.40 s cadence refuses it.
+        c.fighters[0].last_swing = Some(now + Duration::from_millis(150));
+        let rel = now + Duration::from_millis(250);
+        tick_through(&mut c, now, rel);
+        let mut out = on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.25), rel);
+        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(false, 0.25, false), rel));
+        out.extend(tick_through(&mut c, rel, rel + Duration::from_millis(10)));
+        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+        assert!(
+            own_state_frames(&out).iter().any(|f| f.0 == 39 && f.2 == 0),
+            "the client is told: Idle"
+        );
+        assert!(c.pending_hits.is_empty(), "no hit was scheduled");
+    }
+
     /// The decoders read the real prod NetData layout.
     #[test]
     fn combat_input_frames_decode_prod_layout() {
@@ -13641,10 +14308,13 @@ mod phase4_tests {
         // `recoveryTime` 0.55 s ends the chain (02 §4.4).
         let step = Duration::from_millis(600);
 
-        // (a) Repeating the RIGHT side: combo stays pinned at 0 forever.
+        // (a) Repeating the RIGHT side: combo stays pinned at 0 forever. A same-side
+        // press may only begin its charge at `recoveryToNeutralTime` (0.40 s) into
+        // Recovery (#689), so these presses come 0.55 s after the previous release.
+        let same_step = Duration::from_millis(800);
         let mut same = live_combat(now);
         for i in 1..=5u32 {
-            let combo = swing_at(&mut same, 0, 0.814, now + step * i);
+            let combo = swing_at(&mut same, 0, 0.814, now + same_step * i);
             assert_eq!(
                 combo, 0,
                 "repeating one side must not build combo (swing {i})"
