@@ -4553,12 +4553,38 @@ fn emit_damage_with_outcome(
         };
         dodge_absorbed =
             (raw_health(&resolved.raw_components) - raw_health(&raw_after_dodge)).max(0.0);
-        let pre_dodge_components = components.clone();
-        scale_components_by_raw_dodge(&mut components, &resolved.raw_components, &raw_after_dodge);
-        // The dodge pool is a DamageAbsorption hook like Ward/Absorb (E1), so a
-        // Frost/Shock it ate must take its mirrored Stamina/Magicka drain with it —
-        // the drain only scales with the raw *element*, never with itself (#576).
-        remirror_drains_after_pools(&pre_dodge_components, &mut components);
+        if raw_after_dodge != resolved.raw_components {
+            if let Some(replay) = resolved.replay {
+                // Retail negates the dodge on the RAW list and only then blocks,
+                // armors and resists what is left (01 E1, 04 §2.4). Those cuts are
+                // flat, so the remainder is mitigated afresh rather than the mitigated
+                // hit being scaled by the share the dodge left — scaling let a partly
+                // dodged spell through with several times retail's damage against a
+                // resistant target (#663). The re-run also derives the Frost→Stamina /
+                // Shock→Magicka mirror from the element that is left.
+                components = replay
+                    .mitigate(
+                        &combat.fighters[target_slot],
+                        resolved.source,
+                        resolved.active_side,
+                        &raw_after_dodge,
+                        resolved.resistance_scale,
+                    )
+                    .components;
+            } else {
+                // Hand-built hits (tests) carry no replay inputs: keep the old
+                // proportional approximation for them.
+                let pre_dodge_components = components.clone();
+                scale_components_by_raw_dodge(
+                    &mut components,
+                    &resolved.raw_components,
+                    &raw_after_dodge,
+                );
+                // The dodge pool is a DamageAbsorption hook like Ward/Absorb (E1), so
+                // a Frost/Shock it ate must take its mirrored drain with it (#576).
+                remirror_drains_after_pools(&pre_dodge_components, &mut components);
+            }
+        }
         dodge
     } else {
         super::state::NegationResult {
@@ -15818,6 +15844,7 @@ mod shipped_effects_tests {
             block_physical: 1.0,
             blocked: false,
             resistance_scale: 1.0,
+            replay: None,
         };
 
         let out = emit_damage(&mut c, 0, 1, &hit, now);
@@ -16794,6 +16821,196 @@ mod shipped_effects_tests {
             c.fighters[0].negation_pools[0].remaining <= 0.01,
             "pool must spend the raw 100, not the resisted {}",
             resolved.components[0].1
+        );
+    }
+
+    /// A dodge pool for the #663 tests: `remaining` raw points, started `ago` before
+    /// `now`, paying `restore` on connect.
+    fn dodge_pool_663(
+        now: Instant,
+        remaining: f32,
+        ago: Duration,
+        restore: (f32, f32, f32),
+    ) -> NegationPool {
+        NegationPool {
+            source: DamageNegationSource::Dodge,
+            remaining,
+            expires_at: now + Duration::from_secs(1),
+            restoration_factor: 0.0,
+            absorb_fraction: 1.0,
+            elemental_only: false,
+            consumes_overflow: false,
+            on_absorb_restore: restore,
+            dodge_started_at: Some(now - ago),
+            dodge_status_expires_at: Some(now - ago + Duration::from_secs(1)),
+            dodge_effectiveness: 1.0,
+            bypass_types: &[],
+            breaks_into_stagger: false,
+        }
+    }
+
+    /// #663: a PARTLY dodged spell. Retail negates the dodge on the raw hit and then
+    /// resists what is left (`ResolveDamageTaken` E1 before E6, combat-spec 04 §2.4);
+    /// resistance is a flat cut, so the remainder loses the WHOLE cut. We used to
+    /// resist the full hit and then scale it by the share the dodge left, which
+    /// charged the remainder only that share of the cut.
+    ///
+    /// Control: the proportional figure is computed too and must differ, so the test
+    /// cannot pass on the old arithmetic.
+    #[test]
+    fn report_663_a_partly_dodged_spell_resists_what_the_dodge_left() {
+        let now = Instant::now();
+        let mut c = combat2(now);
+        // Resistance is 1 point per rating (`reductionPerResistanceRating` 1.0): a
+        // flat cut of 60 against a 200-point Fireball and an 80-point remainder.
+        c.fighters[0].transient_resistances.push((
+            DamageType::Fire,
+            60.0,
+            now + Duration::from_secs(5),
+        ));
+        let pool = 120.0;
+        c.fighters[0].negation_pools.push(dodge_pool_663(
+            now,
+            pool,
+            Duration::ZERO,
+            (0.0, 0.0, 0.0),
+        ));
+        let resolved = RetailDamageModel.resolve_flat(
+            &c.fighters[1].loadout,
+            &c.fighters[0],
+            DamageSource::Spell,
+            ActiveSide::Middle,
+            DamageType::Fire,
+            200.0,
+            now,
+        );
+        let raw = component_total(&resolved.raw_components, DamageType::Fire);
+        let resisted = component_total(&resolved.components, DamageType::Fire);
+        assert!(
+            raw > pool && resisted < raw - 1.0,
+            "fixture: a resisted hit bigger than the pool"
+        );
+
+        // Retail: the defender's own mitigation, run on the raw remainder.
+        let expected = super::super::damage::mitigate_components(
+            &super::super::state::Loadout::default(),
+            &c.fighters[0],
+            DamageSource::Spell,
+            ActiveSide::Middle,
+            ActiveSide::Middle,
+            &mut vec![(DamageType::Fire, raw - pool)],
+            now,
+            1.0,
+        )
+        .total;
+        // The old proportional arithmetic.
+        let proportional = resisted * (raw - pool) / raw;
+        assert!(
+            (expected - proportional).abs() > 1.0,
+            "fixture must tell the two models apart: {expected} vs {proportional}"
+        );
+
+        let landed = emit_damage_with_outcome(&mut c, 1, 0, &resolved, now).health_damage;
+        assert!(
+            (landed - expected).abs() < 0.01,
+            "landed {landed}, retail {expected}, proportional {proportional}"
+        );
+        assert!(
+            c.fighters[0]
+                .negation_pools
+                .iter()
+                .all(|p| p.remaining <= 0.01)
+        );
+    }
+
+    /// #663: a channelled tick (Frostbite) only partly dodged keeps the CHANNEL's
+    /// resistance scale on the re-run, and its Stamina drain mirrors the Frost that
+    /// actually landed.
+    #[test]
+    fn report_663_a_partly_dodged_frostbite_tick_keeps_its_channel_mitigation() {
+        let now = Instant::now();
+        let mut c = combat2(now);
+        c.fighters[0].transient_resistances.push((
+            DamageType::Frost,
+            40.0,
+            now + Duration::from_secs(5),
+        ));
+        let caster = super::super::perks::CasterPerks::of(&c.fighters[1]);
+        let resolved = RetailDamageModel.resolve_ability(
+            FROSTBITE_UUID,
+            10,
+            &caster,
+            &c.fighters[0],
+            ActiveSide::Middle,
+            now,
+        );
+        assert_eq!(resolved.source, DamageSource::ContinuousSpell);
+        let raw = component_total(&resolved.raw_components, DamageType::Frost);
+        assert!(raw > 0.0, "fixture: Frostbite ticks");
+        let pool = raw * 0.5;
+        c.fighters[0].negation_pools.push(dodge_pool_663(
+            now,
+            pool,
+            Duration::ZERO,
+            (0.0, 0.0, 0.0),
+        ));
+        let expected = resolved
+            .replay
+            .expect("a resolved hit carries its mitigation inputs")
+            .mitigate(
+                &c.fighters[0],
+                resolved.source,
+                resolved.active_side,
+                &[(DamageType::Frost, raw - pool)],
+                resolved.resistance_scale,
+            );
+        // Control: the old proportional figure must differ, or this test could not
+        // tell the re-run from the approximation.
+        let proportional = component_total(&resolved.components, DamageType::Frost) * 0.5;
+        assert!(
+            (expected.total - proportional).abs() > 0.05,
+            "fixture must tell the two models apart: {} vs {proportional}",
+            expected.total
+        );
+        let frames = emit_damage(&mut c, 1, 0, &resolved, now);
+        let landed_frost = expected.total;
+        assert!(landed_frost > 0.0);
+        // The op50 the defender receives carries exactly the re-mitigated remainder,
+        // with a Stamina drain equal to the Frost that landed.
+        let wire = frames
+            .iter()
+            .filter(|(dest, _)| *dest == 0)
+            .find_map(|(_, f)| {
+                (messages::user_message_gmid(f) == Some(50)).then(|| {
+                    let nd = arena_proto::parse_netdata(&f[2..]);
+                    let n = nd.int(12).unwrap_or(0) as u8;
+                    (0..n)
+                        .map(|k| {
+                            let v = match nd.get(14 + 2 * k) {
+                                Some(arena_proto::NetDataValue::Float(v)) => *v,
+                                _ => f32::NAN,
+                            };
+                            (nd.int(13 + 2 * k).unwrap_or(0) as u8, v)
+                        })
+                        .collect::<Vec<(u8, f32)>>()
+                })
+            })
+            .expect("an op50 to the defender");
+        let frost = wire
+            .iter()
+            .find(|(t, _)| *t == DamageType::Frost as u8)
+            .map(|(_, v)| *v);
+        let stamina = wire
+            .iter()
+            .find(|(t, _)| *t == DamageType::Stamina as u8)
+            .map(|(_, v)| *v);
+        assert!(
+            (frost.unwrap() - landed_frost).abs() < 0.01,
+            "wire {wire:?} vs {landed_frost}"
+        );
+        assert!(
+            (stamina.unwrap() - landed_frost).abs() < 0.01,
+            "mirror follows the landed Frost"
         );
     }
 
@@ -17958,6 +18175,7 @@ mod shipped_effects_tests {
             block_physical: 1.0,
             blocked: false,
             resistance_scale: 1.0,
+            replay: None,
         };
         let out = emit_damage(&mut c, 0, 1, &hit, now);
         assert_eq!(
@@ -18010,6 +18228,7 @@ mod shipped_effects_tests {
             block_physical: 1.0,
             blocked: true,
             resistance_scale: 1.0,
+            replay: None,
         };
         let hp_before = c.fighters[0].health;
         let _ = emit_damage(&mut c, 0, 1, &hit, now);
@@ -18053,6 +18272,7 @@ mod shipped_effects_tests {
                 block_physical: 1.0,
                 blocked: true,
                 resistance_scale: 1.0,
+                replay: None,
             };
             let pool = |c: &MatchCombat| match ty {
                 DamageType::Stamina => c.fighters[0].stamina,
@@ -19745,6 +19965,7 @@ mod report_31_high_block_stun {
             block_physical: 1.0,
             blocked: false,
             resistance_scale: 1.0,
+            replay: None,
         };
 
         let out = super::emit_damage(&mut c, 0, 1, &fire_hit, now);
@@ -19777,6 +19998,7 @@ mod report_31_high_block_stun {
             block_physical: 1.0,
             blocked: false,
             resistance_scale: 1.0,
+            replay: None,
         }
     }
 
@@ -20082,6 +20304,7 @@ mod report_31_high_block_stun {
             block_physical: 1.0,
             blocked: false,
             resistance_scale: 1.0,
+            replay: None,
         };
         // A zero-damage frost channel tick (Blizzard Armor), a Frostbite tick and an
         // Ice Spike: none of them is a weapon hit.
@@ -25287,6 +25510,7 @@ mod double_ko_cap_tests {
             block_physical: 1.0,
             blocked: false,
             resistance_scale: 1.0,
+            replay: None,
         };
         let out = emit_damage(&mut c, 0, 1, &hit, now);
         let out = super::with_round_end_flushed(&mut c, now, out);
@@ -25965,6 +26189,7 @@ mod restoration_vfx_tests {
             block_physical: 1.0,
             blocked: false,
             resistance_scale: 1.0,
+            replay: None,
         }
     }
 
@@ -26164,6 +26389,7 @@ mod report542_tests {
             block_physical: 1.0,
             blocked: false,
             resistance_scale: 1.0,
+            replay: None,
         }
     }
 

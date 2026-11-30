@@ -55,8 +55,8 @@ pub struct ResolvedDamage {
     /// All components, including Magicka/Stamina drains (which are excluded from `total`).
     pub components: Vec<(DamageType, f32)>,
     /// Components after attacker-side bonuses but before defender block/resistance.
-    /// Dodge pools drain against these raw values; the mitigated components above
-    /// are then reduced proportionally for the damage that actually lands.
+    /// Dodge pools drain against these raw values; what the dodge leaves is then run
+    /// through the defender's mitigation again ([`MitigationReplay`]).
     pub raw_components: Vec<(DamageType, f32)>,
     /// Sum of health-affecting components only (matches the wire `totalDamage`).
     pub total: f32,
@@ -78,6 +78,70 @@ pub struct ResolvedDamage {
     /// Absorb re-enters mitigation after shrinking the raw list, and must reuse the
     /// periodic/channel scale instead of falling back to single-hit math.
     pub resistance_scale: f32,
+    /// What the defender-side mitigation read from the attacker, so a dodge that
+    /// shrinks `raw_components` can run block, armor and resistance again on what is
+    /// left. `None` only for hand-built hits (tests), which fall back to scaling.
+    pub replay: Option<MitigationReplay>,
+}
+
+/// The attacker-side inputs of [`mitigate_components`], captured with the hit.
+///
+/// Retail negates a dodge FIRST, on the raw list (`Actor$$ResolveDamageTaken@0x1c5389c`
+/// step E1 → `AbilityDoDodgingStrike$$NegateDamage@0x1e9276c`), and only then runs
+/// block, armor and resistance on what the dodge left (combat-spec 04 §2.4). Those
+/// stages are FLAT cuts, so "mitigate the remainder" and "scale the mitigated hit by
+/// the share the dodge left" are different numbers whenever the defender has any
+/// block, armor or resistance against the hit (tracker #663). Keeping these inputs
+/// lets `resolve::emit_damage` re-run the real pipeline instead of approximating it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MitigationReplay {
+    pub block_side: ActiveSide,
+    /// The instant the hit was resolved at: block windows and timed resistances are
+    /// read against it.
+    pub at: Instant,
+    pub armor_piercing_rating: f32,
+    pub block_piercing_rating: f32,
+    pub elem_block_piercing_rating: f32,
+    pub elem_resist_piercing: f32,
+    pub elem_resist_piercing_rating: f32,
+}
+
+impl MitigationReplay {
+    /// A loadout carrying exactly the fields [`mitigate_components`] reads from the
+    /// attacker (armor, block and elemental-resistance piercing) and nothing else.
+    pub fn attacker(&self) -> Loadout {
+        Loadout {
+            armor_piercing_rating: self.armor_piercing_rating,
+            block_piercing_rating: self.block_piercing_rating,
+            elem_block_piercing_rating: self.elem_block_piercing_rating,
+            elem_resist_piercing: self.elem_resist_piercing,
+            elem_resist_piercing_rating: self.elem_resist_piercing_rating,
+            ..Loadout::default()
+        }
+    }
+
+    /// Run the defender's block → armor → resistance → mirrored-drain pipeline on
+    /// `raw` (a list a dodge has already shrunk), exactly as the original hit was.
+    pub fn mitigate(
+        &self,
+        target: &Fighter,
+        source: DamageSource,
+        active_side: ActiveSide,
+        raw: &[(DamageType, f32)],
+        resistance_scale: f32,
+    ) -> ResolvedDamage {
+        let mut components = raw.to_vec();
+        mitigate_components(
+            &self.attacker(),
+            target,
+            source,
+            active_side,
+            self.block_side,
+            &mut components,
+            self.at,
+            resistance_scale,
+        )
+    }
 }
 
 /// Damage flags (`ReceiveDamage` propId 7 bitfield).
@@ -1519,6 +1583,15 @@ pub fn mitigate_components(
         block_physical,
         blocked: block.blocking,
         resistance_scale,
+        replay: Some(MitigationReplay {
+            block_side,
+            at: now,
+            armor_piercing_rating: attacker.armor_piercing_rating,
+            block_piercing_rating: attacker.block_piercing_rating,
+            elem_block_piercing_rating: attacker.elem_block_piercing_rating,
+            elem_resist_piercing: attacker.elem_resist_piercing,
+            elem_resist_piercing_rating: attacker.elem_resist_piercing_rating,
+        }),
     }
 }
 
