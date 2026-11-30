@@ -275,6 +275,9 @@ services:
       ARENA_ACTIVE_MIN_H2H: ${ARENA_ACTIVE_MIN_H2H:-10}
       ARENA_ACTIVE_WINDOW_DAYS: ${ARENA_ACTIVE_WINDOW_DAYS:-28}
       ARENA_BOT_USER_IDS: ${ARENA_BOT_USER_IDS:-}
+      # Test accounts that only ever fight the AI (fork #750). Named here or it never
+      # reaches the process; empty = no change for anyone.
+      ARENA_AI_ONLY_USERS: ${ARENA_AI_ONLY_USERS:-}
       # WireGuard peers allowed to vouch for a client's device IP via the
       # X-Newblades-Device-Ip header (d129/d133). Empty = trust nobody. It was
       # hand-added to the box's root compose only; carried here so installing
