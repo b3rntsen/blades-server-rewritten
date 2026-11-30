@@ -2090,6 +2090,12 @@ pub struct Fighter {
     /// older than this belongs to the previous gesture and must not decide the side
     /// of the next charge (report #689).
     pub attack_released_at: Option<Instant>,
+    /// Report #689: when the press now held for the Recovery gate
+    /// ([`Self::charge_gate_pending`]) physically arrived. The server's charge clock
+    /// starts at the gate, which moves with the arrival time of the PREVIOUS release;
+    /// the client clock's anti-cheat bound is tied to this instead (see
+    /// `resolve::judged_hold_secs_anchored`). Taken at the release.
+    pub charge_gate_pressed_at: Option<Instant>,
 
     // --- Conditioning / status-effect machinery (status-resistance-spec §5) ---
     /// Sliding per-element damage window: `DamageType → [(amount, recorded_at)]`. Each
@@ -2648,6 +2654,7 @@ impl Fighter {
             attack_resume_pending: false,
             charge_gate_pending: false,
             attack_released_at: None,
+            charge_gate_pressed_at: None,
             damage_history: HashMap::new(),
             can_be_paralyzed: true, // players can be paralysed (vs boss innate immunity)
             negation_pools: Vec::new(),
@@ -3130,7 +3137,6 @@ impl Fighter {
         self.reset_combo();
     }
 
-
     /// Report #689: whether an attack pressed now may enter Charging, mirroring the
     /// client. From Recovery the client starts a charge only once
     /// `CanBeginRegularAttack || CanBeginCombo` holds
@@ -3170,6 +3176,26 @@ impl Fighter {
             _ => ChargeGate::Open,
         }
     }
+
+    /// Report #689: [`Self::charge_gate`] for a press that is still being HELD,
+    /// where an unknown side waits instead of counting as the opposite one. A press
+    /// that arrives before any pointer sample of its own touch could be on either
+    /// side; the client already knows which, and on the same side it waits for
+    /// `recoveryToNeutralTime`. Starting Charging at the combo gate on a guess would
+    /// put a 45 on the wire the client has not predicted. So the held press waits
+    /// for its touch's first sample (which names the side) or for the neutral gate,
+    /// after which any side may charge. A release that comes first is judged with
+    /// [`Self::charge_gate`] (unknown = opposite), so a client that streams no
+    /// samples still swings.
+    pub fn charge_gate_awaiting_side(&self, side: Option<ActiveSide>, now: Instant) -> ChargeGate {
+        if side.is_none() && self.actor_state == ActorStateType::PlayerRecovery {
+            // Judge it as a same-side press. After a Middle swing every side is a
+            // combo side, which `charge_gate` already answers for this side too.
+            return self.charge_gate(Some(self.last_swing_side), now);
+        }
+        self.charge_gate(side, now)
+    }
+
     /// Report #652: may this fighter's guard go up now, from the state it is in?
     ///
     /// Retail's `CanTransitionTo` (combat-spec 12 §3): Charging, AutoAttack/Attack
@@ -5159,6 +5185,7 @@ impl MatchCombat {
             f.attack_resume_pending = false;
             f.charge_gate_pending = false;
             f.attack_released_at = None;
+            f.charge_gate_pressed_at = None;
             f.damage_history.clear(); // ClearDamageHistory on round reset (§5.5)
             f.negation_pools.clear();
             f.transient_resistances.clear();
