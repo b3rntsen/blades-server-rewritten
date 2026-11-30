@@ -1524,6 +1524,16 @@ impl MatchRegistry {
         }
     }
 
+    /// Which fighter slots opted out of seeing Guffaw (tracker #678): slot `i` is
+    /// ticket `i`, as for [`Self::set_slot_accounts`].
+    pub fn set_slot_hides_guffaw(&self, game_session_id: Uuid, hides: &[bool]) {
+        if let Some(m) = self.matches.lock().unwrap().get_mut(&game_session_id) {
+            for (slot, hide) in hides.iter().enumerate() {
+                m.instance.set_slot_hides_guffaw(slot, *hide);
+            }
+        }
+    }
+
     /// Tell match `game_session_id` which account holds each ticket slot (#506),
     /// in ticket order (the order its `player_session_ids` were allocated in).
     pub fn set_slot_accounts(&self, game_session_id: Uuid, accounts: &[Option<Uuid>]) {
@@ -3676,6 +3686,25 @@ mod tests {
         assert!(reg.admit_connection(a, &[3u8; 32]).is_some());
         assert!(reg.admit_connection(b, &[5u8; 32]).is_some());
         assert!(reg.is_active(&a) && reg.is_active(&b));
+    }
+
+    /// Tracker #678: each ticket's "hide Guffaw" choice lands on its own fighter
+    /// slot (ticket `i` = slot `i`), and an unknown match is ignored.
+    #[test]
+    fn hide_guffaw_choices_land_on_their_own_slots() {
+        let reg = MatchRegistry::new(4);
+        let gsid = Uuid::new_v4();
+        assert!(reg.allocate(
+            &["a".to_string(), "b".to_string()],
+            vec![Loadout::default(), Loadout::default()],
+            gsid,
+        ));
+        reg.set_slot_hides_guffaw(gsid, &[false, true]);
+        reg.set_slot_hides_guffaw(Uuid::new_v4(), &[true, true]);
+        let matches = reg.matches.lock().unwrap();
+        let instance = &matches.get(&gsid).unwrap().instance;
+        assert!(!instance.slot_hides_guffaw(0));
+        assert!(instance.slot_hides_guffaw(1));
     }
 
     /// Humans first (#610) must not treat a reconnect-grace match as a live

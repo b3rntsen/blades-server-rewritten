@@ -17,6 +17,7 @@ pub mod debug_inject;
 pub mod enet_host;
 pub mod fight_ai;
 pub mod gear_calc;
+pub mod hide_guffaw;
 pub mod key_submit;
 pub mod leaderboards;
 pub mod match_registry;

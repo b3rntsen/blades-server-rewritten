@@ -516,6 +516,13 @@ pub struct MatchInstance {
     /// recorded loss but is paid no arena Gems and the fight does not count
     /// toward the per-account weapon gift (owner-approved #390/#391).
     conceded_slot: Option<usize>,
+    /// Per fighter slot: that player opted out of seeing Guffaw (tracker #678,
+    /// [`crate::arena::hide_guffaw`]). Set by the registry right after allocation;
+    /// a bot slot stays `false` and has no client to send to anyway.
+    hides_guffaw: Vec<bool>,
+    /// [`crate::global_shop::DISABLE_GUFFAW_EMOTE_638`], held per match so a test
+    /// can throw the kill switch.
+    guffaw_kill_switch: bool,
 }
 
 impl MatchInstance {
@@ -593,7 +600,21 @@ impl MatchInstance {
                 crate::arena::arena_fight_gift::unix_now()
             },
             conceded_slot: None,
+            hides_guffaw: vec![false; capacity],
+            guffaw_kill_switch: crate::global_shop::DISABLE_GUFFAW_EMOTE_638,
         }
+    }
+
+    /// Record whether the player in `slot` opted out of seeing Guffaw (#678).
+    pub fn set_slot_hides_guffaw(&mut self, slot: usize, hide: bool) {
+        if let Some(v) = self.hides_guffaw.get_mut(slot) {
+            *v = hide;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn slot_hides_guffaw(&self, slot: usize) -> bool {
+        self.hides_guffaw.get(slot).copied().unwrap_or(false)
     }
 
     /// The HUMAN fighter slot playing `character_uuid`, if any. Bot slots are skipped:
@@ -1021,10 +1042,9 @@ impl MatchInstance {
         // drop them. No damage, no phase change. Works in any live-ish phase.
         if messages::is_play_emote(user_data) {
             let emote_id = messages::play_emote_id(user_data).unwrap_or_default();
-            // Tracker #638: Guffaw is switched off for everyone. Neither the emoter nor
-            // the opponent is sent the relay, so it plays on neither screen; the item
-            // itself stays with its owners. See `global_shop::DISABLE_GUFFAW_EMOTE_638`.
-            if crate::global_shop::emote_is_disabled(&emote_id) {
+            // Tracker #638 kill switch: with it thrown, Guffaw reaches nobody, the
+            // emoter included. Off since #678, which hands the choice to each viewer.
+            if crate::global_shop::emote_is_disabled_when(self.guffaw_kill_switch, &emote_id) {
                 info!(
                     "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") dropped: Guffaw is disabled (#638)"
                 );
@@ -1035,10 +1055,20 @@ impl MatchInstance {
                 // Echo to the emoter first (its own animation), then relay to the opponent.
                 out.push((sender, relay.clone()));
                 if let Some(opp) = self.combat.opponent_of(sender) {
-                    info!(
-                        "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") → op73 PlayerEmoteStateChange to emoter + opponent slot {opp}"
-                    );
-                    out.push((opp, relay));
+                    // Tracker #678: a viewer who opted out of Guffaw is not sent the
+                    // opponent's. The emoter's own echo above is never withheld.
+                    if self.hides_guffaw.get(opp).copied().unwrap_or(false)
+                        && crate::global_shop::is_guffaw_emote(&emote_id)
+                    {
+                        info!(
+                            "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") → echoed to emoter only: opponent slot {opp} hides Guffaw (#678)"
+                        );
+                    } else {
+                        info!(
+                            "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") → op73 PlayerEmoteStateChange to emoter + opponent slot {opp}"
+                        );
+                        out.push((opp, relay));
+                    }
                 } else {
                     debug!(
                         "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") → echoed to emoter (no opponent — solo/bot)"
@@ -7523,35 +7553,95 @@ pub(in crate::arena::combat) mod tests {
         );
     }
 
-    /// Tracker #638: Guffaw is switched off. A `PlayEmote` carrying the Guffaw template
-    /// reaches nobody (no echo, so the emoter's client plays nothing either), while any
-    /// other emote, the Heart included, still goes to both players.
+    /// A slot's `PlayEmote` (72) carrying `id`, as its client sends it.
+    fn play_emote_frame(m: &MatchInstance, slot: usize, id: &str) -> Vec<u8> {
+        let mut w = arena_proto::NetDataWriter::new();
+        w.int(0, m.combat.fighters[slot].net_object_id)
+            .byte(1, 55)
+            .byte(2, 3)
+            .byte(3, 72) // PlayEmote
+            .string(4, id);
+        let mut f = messages::frame_for_test(w.finish());
+        f[0] = 0x84; // c2s marker
+        f
+    }
+
+    fn emote_viewers(m: &mut MatchInstance, slot: usize, id: &str, t0: Instant) -> Vec<usize> {
+        let frame = play_emote_frame(m, slot, id);
+        m.on_c2s(slot, &frame, t0).iter().map(|(v, _)| *v).collect()
+    }
+
+    /// Tracker #678: Guffaw is released (the #638 ban lifted) and relays to both
+    /// players by default, like any emote.
     #[test]
-    fn guffaw_emote_is_dropped_but_other_emotes_still_relay() {
+    fn guffaw_relays_to_both_players_by_default() {
         let (mut m, t0) = live_inst(2);
-        let emote = |m: &MatchInstance, id: &str| {
-            let mut w = arena_proto::NetDataWriter::new();
-            w.int(0, m.combat.fighters[0].net_object_id)
-                .byte(1, 55)
-                .byte(2, 3)
-                .byte(3, 72) // PlayEmote
-                .string(4, id);
-            let mut f = messages::frame_for_test(w.finish());
-            f[0] = 0x84; // c2s marker
-            f
-        };
         let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
-        assert!(crate::global_shop::DISABLE_GUFFAW_EMOTE_638);
-        let frame = emote(&m, &guffaw);
+        m.guffaw_kill_switch = false;
+        assert_eq!(emote_viewers(&mut m, 0, &guffaw, t0), vec![0, 1]);
+        assert_eq!(m.phase(), FlowState::StateTimeout);
+    }
+
+    /// Tracker #678: a viewer who opted out is not sent the opponent's Guffaw; the
+    /// emoter still gets its echo, the other direction is untouched, and every
+    /// other emote still reaches the opted-out viewer.
+    #[test]
+    fn an_opted_out_viewer_does_not_receive_the_opponents_guffaw() {
+        let (mut m, t0) = live_inst(2);
+        m.set_slot_hides_guffaw(1, true);
+        let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
+        assert_eq!(
+            emote_viewers(&mut m, 0, &guffaw, t0),
+            vec![0],
+            "slot 1 hides Guffaw: only the emoter's own echo goes out"
+        );
+        assert_eq!(
+            emote_viewers(&mut m, 0, &guffaw.to_uppercase(), t0),
+            vec![0],
+            "the id is matched case-insensitively"
+        );
+        assert_eq!(
+            emote_viewers(&mut m, 1, &guffaw, t0),
+            vec![1, 0],
+            "the opted-out player's OWN Guffaw still echoes to them and reaches the opponent, who did not opt out"
+        );
+        let heart = crate::global_shop::HEART_EMOTE_TEMPLATE.to_string();
+        assert_eq!(
+            emote_viewers(&mut m, 0, &heart, t0),
+            vec![0, 1],
+            "other emotes still reach the opted-out viewer"
+        );
+        assert_eq!(emote_viewers(&mut m, 0, "emote_wave", t0), vec![0, 1]);
+    }
+
+    /// Tracker #678: both opted out — each still sees only their own Guffaw.
+    #[test]
+    fn two_opted_out_players_each_see_only_their_own_guffaw() {
+        let (mut m, t0) = live_inst(2);
+        m.set_slot_hides_guffaw(0, true);
+        m.set_slot_hides_guffaw(1, true);
+        let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
+        assert_eq!(emote_viewers(&mut m, 0, &guffaw, t0), vec![0]);
+        assert_eq!(emote_viewers(&mut m, 1, &guffaw, t0), vec![1]);
+    }
+
+    /// The #638 kill switch still swallows every Guffaw, the emoter's echo
+    /// included, whatever the viewers chose; other emotes are untouched.
+    #[test]
+    fn the_guffaw_kill_switch_still_drops_it_for_everyone() {
+        let (mut m, t0) = live_inst(2);
+        m.guffaw_kill_switch = true;
+        let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
         assert!(
-            m.on_c2s(0, &frame, t0).is_empty(),
+            emote_viewers(&mut m, 0, &guffaw, t0).is_empty(),
             "Guffaw must be relayed to neither the emoter nor the opponent"
         );
         let heart = crate::global_shop::HEART_EMOTE_TEMPLATE.to_string();
-        let frame = emote(&m, &heart);
-        let out = m.on_c2s(0, &frame, t0);
-        let viewers: Vec<usize> = out.iter().map(|(v, _)| *v).collect();
-        assert_eq!(viewers, vec![0, 1], "the Heart still reaches both players");
+        assert_eq!(
+            emote_viewers(&mut m, 0, &heart, t0),
+            vec![0, 1],
+            "the Heart still reaches both players"
+        );
         assert_eq!(m.phase(), FlowState::StateTimeout);
     }
 

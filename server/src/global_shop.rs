@@ -705,17 +705,28 @@ pub(crate) const HEART_EMOTE_TEMPLATE: Uuid = uuid::uuid!("63f67d8a-88cb-4540-b7
 /// plays emotes; town and shop only hold or sell them.
 ///
 /// NOT RETAIL. REVERT SWITCH: `false` relays Guffaw again.
-pub(crate) const DISABLE_GUFFAW_EMOTE_638: bool = true;
+///
+/// LIFTED by HauDrauf's tracker #678 (2026-11-30): "if I don't want to see it, it
+/// doesn't reach me." Each player now chooses on the website whether Guffaw
+/// reaches THEIR screen ([`crate::arena::hide_guffaw`]); the arena withholds it
+/// only from viewers who opted out. This switch stays as the global kill switch:
+/// `true` swallows every Guffaw again, the emoter's echo included.
+pub(crate) const DISABLE_GUFFAW_EMOTE_638: bool = false;
 
 /// The Guffaw emote template ("Guffaw", `UI.Emote.Legendary.001`), what
 /// `IAP_Emote_Guffaw` granted and the id a client's op72 `PlayEmote` carries when
 /// a player presses it (33 such presses in the 14 days of arena logs before #638).
 pub(crate) const GUFFAW_EMOTE_TEMPLATE: Uuid = uuid::uuid!("4b3e079c-cb7a-4f12-bee6-9bacbfaf87ab");
 
-/// Whether the arena must swallow a `PlayEmote` carrying `emote_id` (#638).
-pub(crate) fn emote_is_disabled(emote_id: &str) -> bool {
-    DISABLE_GUFFAW_EMOTE_638
-        && Uuid::parse_str(emote_id.trim()).is_ok_and(|id| id == GUFFAW_EMOTE_TEMPLATE)
+/// Whether a `PlayEmote`'s `emote_id` is Guffaw (any case; junk is not).
+pub(crate) fn is_guffaw_emote(emote_id: &str) -> bool {
+    Uuid::parse_str(emote_id.trim()).is_ok_and(|id| id == GUFFAW_EMOTE_TEMPLATE)
+}
+
+/// Whether the arena must swallow a `PlayEmote` carrying `emote_id` for
+/// everyone, given the kill switch `killed` ([`DISABLE_GUFFAW_EMOTE_638`]).
+pub(crate) fn emote_is_disabled_when(killed: bool, emote_id: &str) -> bool {
+    killed && is_guffaw_emote(emote_id)
 }
 
 /// What buying [`HEART_EMOTE_OFFER`] grants: one Heart, as a backpack stackable,
@@ -6928,12 +6939,20 @@ mod report638_heart_emote_tests {
             offer["contents"][0]["itemTemplateId"],
             GUFFAW_EMOTE_TEMPLATE.to_string()
         );
-        assert!(emote_is_disabled(&GUFFAW_EMOTE_TEMPLATE.to_string()));
-        assert!(emote_is_disabled(
+        assert!(is_guffaw_emote(&GUFFAW_EMOTE_TEMPLATE.to_string()));
+        assert!(is_guffaw_emote(
             &GUFFAW_EMOTE_TEMPLATE.to_string().to_uppercase()
         ));
-        assert!(!emote_is_disabled(&HEART_EMOTE_TEMPLATE.to_string()));
-        assert!(!emote_is_disabled(""), "an undecodable emote still relays");
+        assert!(!is_guffaw_emote(&HEART_EMOTE_TEMPLATE.to_string()));
+        assert!(!is_guffaw_emote(""), "an undecodable emote is not Guffaw");
+        // The kill switch swallows Guffaw only, and only when thrown.
+        let guffaw = GUFFAW_EMOTE_TEMPLATE.to_string();
+        assert!(emote_is_disabled_when(true, &guffaw));
+        assert!(!emote_is_disabled_when(false, &guffaw));
+        assert!(!emote_is_disabled_when(
+            true,
+            &HEART_EMOTE_TEMPLATE.to_string()
+        ));
     }
 
     #[test]
