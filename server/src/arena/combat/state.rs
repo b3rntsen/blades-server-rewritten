@@ -2366,10 +2366,10 @@ pub struct NegationPool {
     /// All three were read by nobody, so those three maneuvers were identical to a
     /// plain Dodging Strike — they cost their stamina and gave only the dodge.
     ///
-    /// These are authored as CAPS. The shipped data has no proximity curve ("the
-    /// closer you are to being hit, the more you get"), so the cap is granted whole
-    /// on a dodge that connects: it is the only number the data actually contains,
-    /// and awarding nothing was the bug.
+    /// These are authored as CAPS: the payout is `cap × dodge_payout_factor(t) ×
+    /// effectiveness`, where `t` is the time from the dodge's start to the first hit
+    /// it eats (`AbilityDoDodgingStrike$$DodgeBonusFactor@0x1e929a0`, combat-spec 04
+    /// §3). Adrenaline's heal also takes Fortify Healing's flat X (11 §3.1).
     pub on_absorb_restore: (f32, f32, f32),
     /// When a dodge began, for its 15-window payout curve. None for non-dodge pools.
     pub dodge_started_at: Option<Instant>,
@@ -4318,6 +4318,7 @@ impl Fighter {
         let mut restore_cooldown_secs = 0.0;
         let mut absorbed = false;
         let mut spellbreaker_broke = false;
+        let fortify_healing = self.loadout.fortify_healing.max(0.0);
         for pool in self.negation_pools.iter_mut() {
             let is_dodge = pool.source == DamageNegationSource::Dodge;
             if (is_dodge && !include_dodge) || (!is_dodge && !include_non_dodge) {
@@ -4430,6 +4431,15 @@ impl Fighter {
                 if eaten_total > 0.0 {
                     let (h, m, c) = std::mem::take(&mut pool.on_absorb_restore);
                     heal += h * dodge_factor;
+                    // Adrenaline Dodge heals through `Actor$$RestoreStat@0x1c52ff4`
+                    // with source Restoration (3), non-periodic, so Fortify Healing's
+                    // flat X joins the curve's amount — whole, and even when the curve
+                    // has fallen to 0 (`AbilityDoRestoringDodge$$OnDodge@0x1e989b4`
+                    // calls `RestoreStat` on every connected dodge). The racial
+                    // multiplier is applied to the sum in `emit_damage` (11 §3.1, #663).
+                    if h > 0.0 {
+                        heal += fortify_healing;
+                    }
                     restore_magicka += m * dodge_factor;
                     restore_cooldown_secs += c * dodge_factor;
                 }
@@ -6293,6 +6303,61 @@ mod absorb_fraction_tests {
         let r = f.apply_negation_pools(&mut second);
         assert_eq!(second[0].1, 200.0, "the next hit lands in full");
         assert!(!r.negated);
+    }
+
+    /// #663: Adrenaline Dodge heals through `Actor$$RestoreStat@0x1c52ff4` with source
+    /// Restoration (3), non-periodic, so Fortify Healing's flat X is added to the
+    /// curve's amount — whole, and still paid when the curve has fallen to 0 (a hit
+    /// more than a second into the dodge). Renewing's Magicka gets no X: Fortify
+    /// Healing is Health-only.
+    #[test]
+    fn report_663_an_adrenaline_dodge_heal_takes_fortify_healing() {
+        let start = Instant::now();
+        let pool = |restore: (f32, f32, f32), ago: std::time::Duration| NegationPool {
+            source: DamageNegationSource::Dodge,
+            remaining: 500.0,
+            expires_at: start + std::time::Duration::from_secs(3),
+            restoration_factor: 0.0,
+            absorb_fraction: 1.0,
+            elemental_only: false,
+            consumes_overflow: false,
+            on_absorb_restore: restore,
+            dodge_started_at: Some(start - ago),
+            dodge_status_expires_at: Some(start - ago + std::time::Duration::from_secs(1)),
+            dodge_effectiveness: 1.0,
+            bypass_types: &[],
+            breaks_into_stagger: false,
+        };
+        let hit = |f: &mut Fighter| {
+            let mut c = vec![(DamageType::Frost, 30.0)];
+            f.apply_negation_pools_for_source(DamageSource::ContinuousSpell, &mut c, start)
+        };
+        let mut lo = loadout::starter();
+        lo.fortify_healing = 10.0;
+
+        // At the dodge's start the curve pays the whole cap, plus X.
+        let mut f = Fighter::new(0, 1, lo.clone(), start);
+        f.negation_pools
+            .push(pool((43.5, 0.0, 0.0), std::time::Duration::ZERO));
+        let r = hit(&mut f);
+        assert!((r.heal - 53.5).abs() < 1e-3, "43.5 + X, got {}", r.heal);
+
+        // 1.2 s in (a late Frostbite tick): the curve is 0, X is still paid.
+        let mut f = Fighter::new(0, 1, lo.clone(), start);
+        f.negation_pools.push(pool(
+            (43.5, 0.0, 0.0),
+            std::time::Duration::from_millis(1200),
+        ));
+        let r = hit(&mut f);
+        assert!((r.heal - 10.0).abs() < 1e-3, "X alone, got {}", r.heal);
+
+        // Renewing Dodge restores Magicka only; Fortify Healing adds nothing.
+        let mut f = Fighter::new(0, 1, lo, start);
+        f.negation_pools
+            .push(pool((0.0, 338.0, 0.0), std::time::Duration::ZERO));
+        let r = hit(&mut f);
+        assert_eq!(r.heal, 0.0);
+        assert!((r.restore_magicka - 338.0).abs() < 1e-3);
     }
 
     /// Adrenaline / Renewing / Focusing Dodge each ship a restoration the server read
