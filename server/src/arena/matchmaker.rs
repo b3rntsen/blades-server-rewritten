@@ -5602,10 +5602,19 @@ async fn resolve(
         0
     };
     // Tracker #678: each player's "hide Guffaw" choice, read here (before the
-    // match exists) so the engine never waits on the database.
-    let mut hides_guffaw = Vec::with_capacity(tickets.len());
-    for t in tickets.iter() {
-        hides_guffaw.push(crate::arena::hide_guffaw::hides_guffaw(db, t.user_id).await);
+    // match exists) so the engine never waits on the database. Only a human
+    // opponent can emote, so a bot match skips the read; bounded like the
+    // loadout reads so a starved pool cannot stall the matchmaker loop.
+    let mut hides_guffaw = vec![false; tickets.len()];
+    if bots == 0 {
+        for (slot, t) in tickets.iter().enumerate() {
+            hides_guffaw[slot] = tokio::time::timeout(
+                Duration::from_millis(1500),
+                crate::arena::hide_guffaw::hides_guffaw(db, t.user_id),
+            )
+            .await
+            .unwrap_or(false);
+        }
     }
     if !registry.allocate_with_bots_and_peer_ips(
         &psids,

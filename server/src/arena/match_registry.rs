@@ -1524,8 +1524,6 @@ impl MatchRegistry {
         }
     }
 
-    /// Tell match `game_session_id` which account holds each ticket slot (#506),
-    /// in ticket order (the order its `player_session_ids` were allocated in).
     /// Which fighter slots opted out of seeing Guffaw (tracker #678): slot `i` is
     /// ticket `i`, as for [`Self::set_slot_accounts`].
     pub fn set_slot_hides_guffaw(&self, game_session_id: Uuid, hides: &[bool]) {
@@ -1536,6 +1534,8 @@ impl MatchRegistry {
         }
     }
 
+    /// Tell match `game_session_id` which account holds each ticket slot (#506),
+    /// in ticket order (the order its `player_session_ids` were allocated in).
     pub fn set_slot_accounts(&self, game_session_id: Uuid, accounts: &[Option<Uuid>]) {
         if let Some(m) = self.matches.lock().unwrap().get_mut(&game_session_id) {
             for (slot, account) in accounts.iter().enumerate().take(m.slot_accounts.len()) {

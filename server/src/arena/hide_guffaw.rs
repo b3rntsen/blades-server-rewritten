@@ -2,8 +2,8 @@
 //!
 //! > "if I don't want to see it, it doesn't reach me"
 //!
-//! With it on, the arena does not relay an OPPONENT's Guffaw (op72 `PlayEmote`
-//! → op73) to this account's client. The emoter still gets their own echo and
+//! With it on, the arena does not relay an OPPONENT's Guffaw (the op72 `PlayEmote`
+//! relay) to this account's client. The emoter still gets their own echo and
 //! every other viewer still sees it; other emotes are untouched. It replaces the
 //! global ban of #638 ([`crate::global_shop::DISABLE_GUFFAW_EMOTE_638`], kept as
 //! a kill switch) with a choice each viewer makes for themselves.

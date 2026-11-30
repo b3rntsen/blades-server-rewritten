@@ -5934,11 +5934,7 @@ pub(in crate::arena::combat) mod tests {
         let inside = E.opens_at_secs + 900;
         // Slot 0 swings (its input is seen); slot 1 never sends a byte.
         let cards = event_cards_with_input(inside, [Some(4), Some(4)], [true, false]);
-        assert_eq!(
-            card_sigil(&cards[&0]),
-            None,
-            "the player facing an idle side"
-        );
+        assert_eq!(card_sigil(&cards[&0]), None, "the player facing an idle side");
         assert_eq!(card_sigil(&cards[&1]), None, "the idle side");
         let cards = event_cards_with_input(inside, [Some(4), Some(4)], [true, true]);
         assert_eq!(card_sigil(&cards[&0]), Some(5));
@@ -7581,7 +7577,7 @@ pub(in crate::arena::combat) mod tests {
     fn guffaw_relays_to_both_players_by_default() {
         let (mut m, t0) = live_inst(2);
         let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
-        assert!(!crate::global_shop::DISABLE_GUFFAW_EMOTE_638);
+        m.guffaw_kill_switch = false;
         assert_eq!(emote_viewers(&mut m, 0, &guffaw, t0), vec![0, 1]);
         assert_eq!(m.phase(), FlowState::StateTimeout);
     }

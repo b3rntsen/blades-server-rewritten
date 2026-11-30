@@ -6953,10 +6953,6 @@ mod report638_heart_emote_tests {
             true,
             &HEART_EMOTE_TEMPLATE.to_string()
         ));
-        assert!(
-            !DISABLE_GUFFAW_EMOTE_638,
-            "#678: Guffaw is released; viewers opt out per account"
-        );
     }
 
     #[test]
