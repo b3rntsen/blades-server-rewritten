@@ -1897,6 +1897,10 @@ pub struct OfferContents {
     pub contents: Vec<OfferContentEntry>,
     #[serde(default)]
     pub town_xp: u64,
+    /// The APK `GlobalShopProduct._editorName` (`SigilShop_Ultimate_Witsplinter`).
+    /// The #700 Sigil rotation reads it to tell the Ultimate highlights apart.
+    #[serde(default)]
+    pub editor_name: String,
 }
 
 /// The shape of `global_shop_offer_contents.json`.
