@@ -5613,7 +5613,8 @@ async fn resolve(
                 crate::arena::hide_guffaw::hides_guffaw(db, t.user_id),
             )
             .await
-            .unwrap_or(false);
+            // A timed-out read falls back to the default, which is hidden.
+            .unwrap_or(true);
         }
     }
     if !registry.allocate_with_bots_and_peer_ips(
