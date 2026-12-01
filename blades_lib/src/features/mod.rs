@@ -33,4 +33,5 @@ pub mod revive;
 pub mod salvage;
 pub mod sigil_grades;
 pub mod smithing_inputs;
+pub mod tempering_inputs;
 pub mod store_bundles;

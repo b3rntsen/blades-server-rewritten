@@ -10,7 +10,10 @@
 //! * **Forge (Smithing) craft**: the APK recipe's `_inputs` (materials + gold, × batch
 //!   size), charged when the craft STARTS, all or nothing — see
 //!   [`blades_lib::features::smithing_inputs`].
-//! * **Alchemy / decoration craft and temper**: still LENIENT — nothing is charged.
+//! * **Temper**: the TemperingRecipe's inputs for the target level (materials + gold),
+//!   charged when the temper STARTS, all or nothing — see
+//!   [`blades_lib::features::tempering_inputs`].
+//! * **Alchemy / decoration craft**: still LENIENT — nothing is charged.
 //!   TODO: those recipe inputs are not extracted yet.
 //!
 //! ## Temper / enchant
@@ -491,8 +494,24 @@ async fn start_craft(
         // ── temper / enchant: modify an existing backpack item ──
         let existing = remove_backpack_item(&mut entry.inventory.0, item_id, &mut tracker)
             .map_err(BladeApiError::from_economy)?;
+        // A temper is PAID here, as retail charged it when the temper started: the
+        // TemperingRecipe's inputs for the target level (gold + materials), all or
+        // nothing. An unaffordable temper is refused with the economy 400 and nothing
+        // changes (the handler's transaction rolls back the item's removal above).
+        // Level 0 is an enchant and has no tempering row.
+        if let Some(inputs) =
+            blades_lib::features::tempering_inputs::inputs_for(&recipe_id, tempering_level)
+        {
+            pay_craft_inputs(
+                &inputs,
+                &mut entry.wallet.0,
+                &mut entry.inventory.0,
+                &mut tracker,
+                req.gems_payment,
+            )?;
+        }
         // An enchant is PAID here, before the roll: an unaffordable one is refused
-        // with nothing rolled, stored or debited. A temper charges nothing (as before).
+        // with nothing rolled, stored or debited.
         charge_enchant_inputs(
             tempering_level,
             recipe_id,
@@ -6635,8 +6654,11 @@ mod tests {
             );
         }
 
+        /// A temper whose recipe id is not a retail TemperingRecipe (here an enchant
+        /// recipe sent with a level) has no table row, so it stays uncharged rather
+        /// than refused: refusing would break a temper that works today.
         #[tokio::test]
-        async fn a_temper_start_is_unchanged_and_charges_nothing() {
+        async fn a_temper_with_no_tempering_recipe_charges_nothing() {
             let mut conn = db!();
             let sd = static_data_from_deploy();
             let rd = repair_data_from_deploy();
@@ -6661,6 +6683,120 @@ mod tests {
             let job = &after.server_state.0.craft_jobs[0];
             assert_eq!(job.crafting_type_id, item_mod_crafting_type(10));
             assert_eq!(job.results["items"][0]["temperingLevel"], 10);
+        }
+
+        /// The retail TemperingRecipe for [`TEMPER_419_TEMPLATE`], and its level-9
+        /// inputs from the client's `TemperingRecipeList` (`_levels[8]._inputs`).
+        const TEMPER_419_RECIPE: &str = "15c31327-435a-426f-b3b4-96d39b498c0a";
+        const TEMPER_419_L9_GOLD: u64 = 25_003;
+        const TEMPER_419_L9_MATERIALS: [(&str, u64); 3] = [
+            ("32ef7be4-88aa-4a0b-a198-fa88d484a41d", 3),
+            ("70f2c013-813e-4f63-8b29-7a54a13b5e58", 4),
+            ("f9181a67-b094-4c37-a145-ced9dfe610d6", 205),
+        ];
+
+        fn temper_request(item_id: Uuid, recipe: &str, level: u64) -> CreateCraftRequest {
+            serde_json::from_value(serde_json::json!({
+                "recipeId": recipe,
+                "itemId": item_id,
+                "buildingId": "561e3e1f-d941-40e2-899d-d11f125cd9ef",
+                "temperingLevel": level,
+                "gemsPayment": false,
+                "batchSize": 1
+            }))
+            .unwrap()
+        }
+
+        async fn give_temper_419_materials(conn: &mut AsyncPgConnection, s: &Seeded) {
+            let mut row = stored(conn, s).await;
+            for (t, n) in TEMPER_419_L9_MATERIALS {
+                row.inventory.0.backpack.stackable_items.add(uuid(t), n);
+            }
+            write_back(conn, row).await.unwrap();
+        }
+
+        /// The T2 Smithy gate (2026-12-01): a temper on this server took no gold and no
+        /// materials. Retail takes the TemperingRecipe's inputs for the target level when
+        /// the temper starts; at exactly enough, everything it needs is gone afterwards.
+        #[tokio::test]
+        async fn a_temper_charges_the_retail_level_inputs() {
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, TEMPER_419_L9_GOLD).await;
+            seed_plus_eight(&mut conn, &s).await;
+            give_temper_419_materials(&mut conn, &s).await;
+            let before = stored(&mut conn, &s).await;
+            for (t, n) in TEMPER_419_L9_MATERIALS {
+                assert_eq!(
+                    before.inventory.0.backpack.stackable_items.count(uuid(t)),
+                    n
+                );
+            }
+
+            let resp = start_craft(
+                &mut conn,
+                &sd,
+                rd,
+                deploy_items(),
+                s.user_id,
+                s.character_id,
+                temper_request(s.item_id, TEMPER_419_RECIPE, 9),
+            )
+            .await
+            .expect("an affordable temper starts");
+            assert_eq!(
+                resp.wallet.balance(GOLD),
+                0,
+                "the response carries the charge"
+            );
+            let after = stored(&mut conn, &s).await;
+            assert_eq!(gold_of(&after), 0);
+            for (t, _) in TEMPER_419_L9_MATERIALS {
+                assert_eq!(
+                    after.inventory.0.backpack.stackable_items.count(uuid(t)),
+                    0,
+                    "{t}"
+                );
+            }
+            assert_eq!(after.server_state.0.craft_jobs.len(), 1);
+            assert_eq!(
+                after.server_state.0.craft_jobs[0].results["items"][0]["temperingLevel"],
+                9
+            );
+        }
+
+        /// Short by one gold: refused with the economy 400, and nothing changes — the
+        /// item is still in the backpack at +8, no material is taken, no job is stored.
+        #[tokio::test]
+        async fn an_unaffordable_temper_is_refused_and_changes_nothing() {
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, TEMPER_419_L9_GOLD - 1).await;
+            seed_plus_eight(&mut conn, &s).await;
+            give_temper_419_materials(&mut conn, &s).await;
+            let before = stored(&mut conn, &s).await;
+
+            let err = start_craft(
+                &mut conn,
+                &sd,
+                rd,
+                deploy_items(),
+                s.user_id,
+                s.character_id,
+                temper_request(s.item_id, TEMPER_419_RECIPE, 9),
+            )
+            .await;
+            assert!(err.is_err(), "one gold short must be refused");
+            let after = stored(&mut conn, &s).await;
+            assert_eq!(gold_of(&after), TEMPER_419_L9_GOLD - 1);
+            assert_eq!(counts(&after.inventory.0), counts(&before.inventory.0));
+            assert_eq!(
+                after.inventory.0.backpack.items.0[&s.item_id].tempering_level,
+                8
+            );
+            assert!(after.server_state.0.craft_jobs.is_empty());
         }
 
         /// The template behind this server's own pre-fix temper captures (343548 /
@@ -6876,6 +7012,19 @@ mod tests {
             // #436: half of the APK's 900 s (tL 1) and 17,400 s (tL 10).
             for (level, want) in [(1u64, 450i64), (10, 8_700)] {
                 let s = seed(&mut conn, 0).await;
+                // A real temper is paid (the T2 Smithy gate fix): fund exactly its inputs.
+                let mut row = stored(&mut conn, &s).await;
+                for (t, n) in
+                    blades_lib::features::tempering_inputs::inputs_for(&uuid(TEMPER_RECIPE), level)
+                        .expect("a retail tempering recipe")
+                {
+                    if t == GOLD {
+                        row.wallet.0.credit(t, n);
+                    } else {
+                        row.inventory.0.backpack.stackable_items.add(t, n);
+                    }
+                }
+                write_back(&mut conn, row).await.unwrap();
                 let mut req = request(s.item_id, level);
                 req.recipe_id = uuid(TEMPER_RECIPE);
                 let started = start_craft(
