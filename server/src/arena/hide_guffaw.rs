@@ -10,7 +10,9 @@
 //!
 //! STORAGE. `arena_account_preferences (user_id)`. Per account, not per alt like
 //! [`crate::arena::fight_ai`]: what a player is willing to watch does not change
-//! with the alt they are playing. No row = Guffaw shown.
+//! with the alt they are playing. No row = Guffaw HIDDEN: HauDrauf asked (#678,
+//! 2026-12-01) that the box be ticked for everyone, so a player must choose to
+//! see it. An explicit `false` row (the player unticked it) shows it.
 //!
 //! READ once per match, when the matchmaker allocates it
 //! ([`crate::arena::match_registry::MatchRegistry::set_slot_hides_guffaw`]), so
@@ -54,7 +56,7 @@ struct Row {
     hide_guffaw: bool,
 }
 
-/// Whether `user_id` has opted out of seeing Guffaw (`false` when no row).
+/// Whether `user_id` has Guffaw hidden (`true` when no row: hidden by default).
 pub async fn get_hide_guffaw(
     conn: &mut AsyncPgConnection,
     user_id: Uuid,
@@ -63,7 +65,7 @@ pub async fn get_hide_guffaw(
         .bind::<SqlUuid, _>(user_id)
         .load(conn)
         .await?;
-    Ok(rows.into_iter().next().is_some_and(|r| r.hide_guffaw))
+    Ok(rows.into_iter().next().is_none_or(|r| r.hide_guffaw))
 }
 
 /// Store `user_id`'s choice.
@@ -82,19 +84,19 @@ pub async fn set_hide_guffaw(
 
 /// Does the player in a match being allocated now want Guffaw hidden?
 ///
-/// `false` (show it) on ANY failure: no database, a missing table on a box whose
-/// migration has not run. Losing the opt-out degrades to the default; nothing
-/// about a match depends on it.
+/// `true` (hide it, the default) on ANY failure: no database, a missing table on a
+/// box whose migration has not run. A failed lookup degrades to the default;
+/// nothing about a match depends on it.
 pub async fn hides_guffaw(pool: &Option<crate::DbPool>, user_id: Uuid) -> bool {
-    let Some(pool) = pool else { return false };
+    let Some(pool) = pool else { return true };
     let Ok(mut conn) = pool.get().await else {
-        return false;
+        return true;
     };
     match get_hide_guffaw(&mut conn, user_id).await {
         Ok(hide) => hide,
         Err(e) => {
-            log::warn!("hide-guffaw: lookup for user {user_id} failed ({e}) — showing Guffaw");
-            false
+            log::warn!("hide-guffaw: lookup for user {user_id} failed ({e}) — hiding Guffaw (the default)");
+            true
         }
     }
 }
@@ -195,28 +197,28 @@ mod tests {
         Some(conn)
     }
 
-    /// No row shows Guffaw; the stored choice round-trips and can be undone, and
+    /// No row hides Guffaw (#678: ticked by default); the stored choice round-trips and can be undone, and
     /// one account's choice never reads as another's.
     #[tokio::test]
-    async fn hide_guffaw_defaults_off_round_trips_and_is_per_account() {
+    async fn hide_guffaw_defaults_on_round_trips_and_is_per_account() {
         let Some(mut c) = fixture().await else {
             eprintln!("SKIP: TEST_DATABASE_URL unset — hide-guffaw DB test NOT verified");
             return;
         };
         let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
         assert!(
-            !get_hide_guffaw(&mut c, me).await.unwrap(),
-            "default = shown"
+            get_hide_guffaw(&mut c, me).await.unwrap(),
+            "default = hidden"
         );
-        set_hide_guffaw(&mut c, me, true).await.unwrap();
-        assert!(get_hide_guffaw(&mut c, me).await.unwrap());
-        assert!(!get_hide_guffaw(&mut c, other).await.unwrap());
         set_hide_guffaw(&mut c, me, false).await.unwrap();
         assert!(!get_hide_guffaw(&mut c, me).await.unwrap());
+        assert!(get_hide_guffaw(&mut c, other).await.unwrap());
+        set_hide_guffaw(&mut c, me, true).await.unwrap();
+        assert!(get_hide_guffaw(&mut c, me).await.unwrap());
     }
 
     #[tokio::test]
-    async fn no_database_shows_guffaw() {
-        assert!(!hides_guffaw(&None, Uuid::new_v4()).await);
+    async fn no_database_hides_guffaw() {
+        assert!(hides_guffaw(&None, Uuid::new_v4()).await);
     }
 }
