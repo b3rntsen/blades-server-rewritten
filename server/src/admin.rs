@@ -1192,6 +1192,20 @@ fn import_is_another_alt(live_alt: Option<Uuid>, incoming_alt: Option<Uuid>) -> 
     matches!((live_alt, incoming_alt), (Some(live), Some(incoming)) if live != incoming)
 }
 
+/// The alt the live row is, for [`import_is_another_alt`]: its own stamp, else
+/// the caller's `outgoing_alt_uuid` hint — the same hint the snapshot is filed
+/// under ([`snapshot_fallback_alt`]), and ignored the same way when it names the
+/// alt arriving. Without it an unstamped main replaced by another alt kept its
+/// snapshot under the right alt but left its guild seat and ledgers on the row
+/// for the newcomer, and came back without them (#697).
+fn import_outgoing_alt(
+    live_alt: Option<Uuid>,
+    outgoing_hint: Option<Uuid>,
+    incoming_alt: Option<Uuid>,
+) -> Option<Uuid> {
+    live_alt.or(outgoing_hint.filter(|o| Some(*o) != incoming_alt))
+}
+
 /// Give the live row the incoming alt's own server state and alt-owned rows:
 /// from its newest kept version if it has one, fresh otherwise. The parked
 /// quest and event keys are stripped and not restored — an import seeds its
@@ -1443,7 +1457,14 @@ pub async fn import_character(
                             }
                         }
                     }
-                    another_alt = import_is_another_alt(live_alt, incoming_alt);
+                    // An unstamped live row is known by the caller's hint (#697):
+                    // the website names the main it is about to replace, so an
+                    // import of ANOTHER alt over it parks the main's guild seat
+                    // and ledgers with it instead of handing them to the newcomer.
+                    another_alt = import_is_another_alt(
+                        import_outgoing_alt(live_alt, body.outgoing_alt_uuid, incoming_alt),
+                        incoming_alt,
+                    );
                     let _ = snapshot_character_parking(
                         &mut conn,
                         character_id,
@@ -8657,7 +8678,7 @@ mod tests {
         /// standings and season rewards all follow the alt that made them.
         mod alts_are_separate_characters {
             use super::super::super::{
-                apply_restore, award_belongs_to_alt_for_tests, import_is_another_alt,
+                apply_restore, award_belongs_to_alt_for_tests, import_is_another_alt, import_outgoing_alt,
                 restore_incoming_alt_state, snapshot_character_parking,
             };
             use super::*;
@@ -9789,6 +9810,28 @@ mod tests {
                 );
                 assert!(!import_is_another_alt(a, None));
                 assert!(!import_is_another_alt(None, None));
+            }
+
+            /// #697: an unstamped main is known by the website's outgoing hint, so
+            /// an import of another alt over it counts as another character; a
+            /// hint naming the alt arriving is a re-import and does not.
+            #[test]
+            fn an_unstamped_main_named_by_the_hint_is_another_alt() {
+                let (main, other) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+                assert!(import_is_another_alt(import_outgoing_alt(None, main, other), other));
+                assert!(
+                    !import_is_another_alt(import_outgoing_alt(None, other, other), other),
+                    "a hint naming the incoming alt is the same character"
+                );
+                assert!(
+                    !import_is_another_alt(import_outgoing_alt(None, None, other), other),
+                    "no hint: unknown, keep its state as before"
+                );
+                assert_eq!(
+                    import_outgoing_alt(main, other, other),
+                    main,
+                    "the row's own stamp wins over any hint"
+                );
             }
 
             /// #349: the import never wrote `server_state`, so an alt arriving by
