@@ -1708,14 +1708,6 @@ impl MatchInstance {
         }
     }
 
-    /// Should the pending MatchState be emitted NOW? `hold_elapsed` is the walk's own
-    /// timer verdict; a latched c2s `SkipCurrentState`(57) forces a yes and is consumed.
-    ///
-    /// Consuming the latch here — at the one place a walk decides to emit — is what keeps
-    /// a Ready press from banking: one op57 advances exactly one state. Votes are scoped
-    /// to the state they were cast in, so the set is cleared whenever a state is
-    /// emitted — by a unanimous skip OR by its timer. (It used to survive a timed-out
-    /// state, which let a stale press complete the NEXT state's vote: report #506.)
     /// [`take_skip_request`] for the one step where a single press is enough: leaving
     /// the Victory(15) screen for PostMatch(16).
     ///
@@ -1746,6 +1738,14 @@ impl MatchInstance {
         true
     }
 
+    /// Should the pending MatchState be emitted NOW? `hold_elapsed` is the walk's own
+    /// timer verdict; a latched c2s `SkipCurrentState`(57) forces a yes and is consumed.
+    ///
+    /// Consuming the latch here — at the one place a walk decides to emit — is what keeps
+    /// a Ready press from banking: one op57 advances exactly one state. Votes are scoped
+    /// to the state they were cast in, so the set is cleared whenever a state is
+    /// emitted — by a unanimous skip OR by its timer. (It used to survive a timed-out
+    /// state, which let a stale press complete the NEXT state's vote: report #506.)
     fn take_skip_request(&mut self, hold_elapsed: bool) -> bool {
         if hold_elapsed {
             // The state advances on its timer: every Ready vote cast for it is spent.
