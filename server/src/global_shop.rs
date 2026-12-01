@@ -586,33 +586,62 @@ pub(crate) fn current_catalog(
     static_data: &blades_lib::static_data::StaticData,
     now: i64,
 ) -> Value {
-    catalog_with(static_data, now, ONE_DAY_WINDOWS_440)
+    catalog_with_switches(
+        static_data,
+        now,
+        ONE_DAY_WINDOWS_440,
+        STORE_CHESTS_NO_COUNTDOWN_507,
+        sigil_rotation_enabled(),
+    )
 }
 
-/// [`current_catalog`] with the #440 one-day windows on or off; tests read the
-/// retail-shaped replay underneath it with `one_day` false.
+/// [`current_catalog`] with the #440 one-day windows on or off and the #700 Sigil
+/// rotation OFF; tests read the retail-shaped replay underneath it with `one_day`
+/// false.
+#[cfg(test)]
 fn catalog_with(
     static_data: &blades_lib::static_data::StaticData,
     now: i64,
     one_day: bool,
 ) -> Value {
-    catalog_with_chest_switch(static_data, now, one_day, STORE_CHESTS_NO_COUNTDOWN_507)
+    catalog_with_switches(
+        static_data,
+        now,
+        one_day,
+        STORE_CHESTS_NO_COUNTDOWN_507,
+        false,
+    )
 }
 
 /// [`catalog_with`] with the #507 store-chest switch passed explicitly.
+#[cfg(test)]
 fn catalog_with_chest_switch(
     static_data: &blades_lib::static_data::StaticData,
     now: i64,
     one_day: bool,
     chests_no_countdown: bool,
 ) -> Value {
-    let replayed = replay_calendar_with(
+    catalog_with_switches(static_data, now, one_day, chests_no_countdown, false)
+}
+
+/// The catalogue with every NOT-RETAIL switch passed explicitly.
+fn catalog_with_switches(
+    static_data: &blades_lib::static_data::StaticData,
+    now: i64,
+    one_day: bool,
+    chests_no_countdown: bool,
+    sigil_rotation: bool,
+) -> Value {
+    let mut replayed = replay_calendar_with(
         &static_data.global_shop_windows,
         now,
         one_day,
         chests_no_countdown,
     )
     .unwrap_or_else(|| shift_to_now(&static_data.global_shop_overrides, now));
+    if sigil_rotation {
+        apply_sigil_rotation(&mut replayed, static_data, now);
+    }
     apply_level_up_offer_price(
         uncap_sigil_materials(apply_raised_window_caps(apply_authored(
             replayed,
@@ -621,6 +650,222 @@ fn catalog_with_chest_switch(
         &static_data.level_up_offers,
         &static_data.global_shop_grants,
     )
+}
+
+/// The Sigil currency id: the price of every Sigil-shop offer.
+const SIGIL_CURRENCY: &str = "c64bcb53-41f4-41ba-892a-fe2cca423caa";
+
+/// Days in one #700 Sigil rotation cycle. Every non-highlight Sigil offer is on
+/// sale on exactly one day of each cycle.
+///
+/// WHY 7. HauDrauf asked for about 66 offers a day, the whole catalogue spread so
+/// it comes out even, two highlights on top. The catalogue holds 493 Sigil offers
+/// (every one with known contents): 41 Ultimate highlights and 452 others.
+/// 452 = 2 * 2 * 113 has no divisor anywhere near 66, so no day count splits it
+/// into identical days; the closest even split is one where day sizes differ by at
+/// most one. 452 / 7 = 64.6, so 7 days give 65, 65, 65, 65, 64, 64, 64 regular
+/// offers plus the two highlights: 66 or 67 a day. 6 days would be 77-78 a day and
+/// 8 days 58-59. Seven is also a week, so an offer comes back on the same weekday.
+///
+/// The highlights cycle on their own, two a day (see [`sigil_rotation_day`]): 41
+/// of them cannot fill two slots on each of 7 days without leaving 27 out, and
+/// cannot share one cycle with the rest at about 66 a day (that needs 20.5 days).
+pub(crate) const SIGIL_ROTATION_DAYS: i64 = 7;
+
+/// Highlight (Ultimate) offers on sale each day of the #700 rotation, listed
+/// first. Retail showed two at a time as well.
+pub(crate) const SIGIL_HIGHLIGHTS_PER_DAY: usize = 2;
+
+/// Day 0 of the #700 rotation: 2026-07-01 16:00 UTC ([`CALENDAR_END`]). Fixed so
+/// the order is the same on every server and after every restart; a day runs
+/// 16:00 to 16:00 UTC, the time retail's daily block turned over.
+pub(crate) const SIGIL_ROTATION_EPOCH: i64 = CALENDAR_END;
+
+/// The #700 rotation's default when `SIGIL_SHOP_ROTATION` is unset.
+pub(crate) const SIGIL_ROTATION_DEFAULT_700: bool = true;
+
+/// Whether the #700 Sigil rotation replaces retail's replayed Sigil schedule.
+///
+/// NOT RETAIL. Tracker #700 (HauDrauf, msg 4305): "spread the whole offer so it
+/// comes out even, so many days with so many items; two of the highlights per day
+/// at the very top; everything for 24 hours and without a limit; just nothing new
+/// that we give away." Shipped under the owner's standing rule for HauDrauf's
+/// reversible common-good economy requests.
+///
+/// REVERT: `SIGIL_SHOP_ROTATION=0` (or `off`/`false`/`retail`) in the arena env
+/// and recreate `arena-server`; the Sigil shop goes back to the 42-day retail
+/// replay. Read once per process.
+pub(crate) fn sigil_rotation_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sigil_rotation_from_env(std::env::var("SIGIL_SHOP_ROTATION").ok()))
+}
+
+fn sigil_rotation_from_env(raw: Option<String>) -> bool {
+    match raw.as_deref().map(str::trim).map(str::to_ascii_lowercase) {
+        Some(v) if ["0", "off", "false", "no", "retail"].contains(&v.as_str()) => false,
+        Some(v) if ["1", "on", "true", "yes"].contains(&v.as_str()) => true,
+        _ => SIGIL_ROTATION_DEFAULT_700,
+    }
+}
+
+/// The offers the #700 rotation deals out, in its fixed order.
+#[derive(Debug)]
+pub(crate) struct SigilPool {
+    /// The Ultimate offers (`SigilShop_Ultimate_*`, `SigilShop_LTUltimate_*`),
+    /// the ones retail scheduled in its separate 05:00 slot.
+    pub highlights: Vec<String>,
+    /// Every other Sigil offer.
+    pub regular: Vec<String>,
+}
+
+/// Group key that interleaves categories across the days: `Weapon`, `Armor`,
+/// `Jewelry`, ... and every `SigilShop_Divine*` item as one `Divine` group.
+fn sigil_category(editor_name: &str) -> &str {
+    let rest = editor_name
+        .strip_prefix("SigilShop_")
+        .unwrap_or(editor_name);
+    if rest.starts_with("Divine") {
+        return "Divine";
+    }
+    rest.split('_').next().unwrap_or(rest)
+}
+
+/// Every offer retail ever priced in Sigils whose contents are known (it has a
+/// `global_shop_offer_contents` entry, so its purchase can be delivered). Nothing
+/// outside retail's own calendar enters, so nothing new is given away.
+pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> SigilPool {
+    let mut highlights: Vec<(&str, String)> = Vec::new();
+    let mut regular: Vec<(&str, &str, String)> = Vec::new();
+    let Some(calendar) = static_data
+        .global_shop_windows
+        .get("globalShopWindows")
+        .and_then(Value::as_object)
+    else {
+        return SigilPool {
+            highlights: Vec::new(),
+            regular: Vec::new(),
+        };
+    };
+    for (id, list) in calendar {
+        let Ok(uuid) = Uuid::parse_str(id) else {
+            continue;
+        };
+        let sigil_priced = list.as_array().into_iter().flatten().any(|e| {
+            e.get("prices")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|p| p.get("currencyId").and_then(Value::as_str) == Some(SIGIL_CURRENCY))
+        });
+        let Some(contents) = static_data.global_shop_offer_contents.get(&uuid) else {
+            continue;
+        };
+        if !sigil_priced {
+            continue;
+        }
+        let name = contents.editor_name.as_str();
+        if name.contains("Ultimate") {
+            highlights.push((name, id.clone()));
+        } else {
+            regular.push((sigil_category(name), name, id.clone()));
+        }
+    }
+    highlights.sort();
+    regular.sort();
+    SigilPool {
+        highlights: highlights.into_iter().map(|h| h.1).collect(),
+        regular: regular.into_iter().map(|r| r.2).collect(),
+    }
+}
+
+/// The offers on sale on rotation day `day` (days since [`SIGIL_ROTATION_EPOCH`]),
+/// highlights first.
+///
+/// Regular offers are dealt round-robin in the pool's (category, name) order:
+/// offer `i` is on day `i mod 7` of every cycle, so each day gets a mix of every
+/// category and the day sizes differ by at most one. Highlights take two
+/// consecutive places of their own list per day, wrapping: day `d` shows
+/// highlights `2d` and `2d+1` (mod 41). Over any 41 days each highlight is shown
+/// exactly twice, and never on two days running.
+pub(crate) fn sigil_rotation_day(pool: &SigilPool, day: i64) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    let h = pool.highlights.len() as i64;
+    if h > 0 {
+        for j in 0..(SIGIL_HIGHLIGHTS_PER_DAY as i64).min(h) {
+            let i = (day * SIGIL_HIGHLIGHTS_PER_DAY as i64 + j).rem_euclid(h);
+            out.push(pool.highlights[i as usize].as_str());
+        }
+    }
+    let slot = day.rem_euclid(SIGIL_ROTATION_DAYS);
+    out.extend(
+        pool.regular
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i as i64 % SIGIL_ROTATION_DAYS == slot)
+            .map(|(_, id)| id.as_str()),
+    );
+    out
+}
+
+/// #700: replace every Sigil offer's replayed window with its place in the
+/// rotation. An offer on sale today gets today's 24-hour window; any other gets
+/// the next day it is on sale (the catalogue keeps one entry per offer, and
+/// [`served_catalog`] cuts it to what is live). Prices are the offer's last retail
+/// window's (the farewell 1 Sigil); every purchase limit is 0, unlimited, which is
+/// how retail served its uncapped offers. The windowed tracking ids carry the new
+/// window start. Offers outside the pool, and authored windows applied after this,
+/// are untouched.
+fn apply_sigil_rotation(
+    catalog: &mut Value,
+    static_data: &blades_lib::static_data::StaticData,
+    now: i64,
+) {
+    let pool = sigil_pool(static_data);
+    let Some(calendar) = static_data
+        .global_shop_windows
+        .get("globalShopWindows")
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    let Some(map) = catalog
+        .get_mut("globalShopOverrides")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let today = (now - SIGIL_ROTATION_EPOCH).div_euclid(DAY);
+    // Long enough for every regular offer (7 days) and every highlight (each is
+    // shown twice in `highlights.len()` days).
+    let horizon = SIGIL_ROTATION_DAYS.max(pool.highlights.len() as i64) + 1;
+    let mut first_day: HashMap<&str, i64> = HashMap::new();
+    for d in today..today + horizon {
+        for id in sigil_rotation_day(&pool, d) {
+            first_day.entry(id).or_insert(d);
+        }
+    }
+    for (id, day) in first_day {
+        let Some(src) = calendar.get(id).and_then(Value::as_array).and_then(|l| {
+            l.iter()
+                .filter_map(|e| window_of(e).map(|w| (w.0, e)))
+                .max_by_key(|(s, _)| *s)
+        }) else {
+            continue;
+        };
+        let start = SIGIL_ROTATION_EPOCH + day * DAY;
+        let mut e = src.1.clone();
+        shift_entry_in_place(&mut e, start - src.0);
+        e["activeStartDate"] = Value::from(start);
+        e["activeEndDate"] = Value::from(start + DAY);
+        e["isActive"] = Value::from(true);
+        if let Some(limits) = e.get_mut("maxPurchaseLimits").and_then(Value::as_array_mut) {
+            for lim in limits {
+                lim["limit"] = Value::from(0u64);
+            }
+        }
+        e["maxPurchases"] = Value::from(0u64);
+        map.insert(id.to_string(), e);
+    }
 }
 
 /// The Gem price of every player level-up offer (`level_up_offers.json`, the
@@ -3002,7 +3247,14 @@ mod replay_tests {
         let product = Uuid::parse_str("bcc83fac-5a47-4ba9-8627-3b10d4eece9c").unwrap();
         let now = 1_783_000_000 + 400 * 86_400;
 
-        assert_eq!(lifetime_purchase_cap(&sd, product, now), Some(1));
+        // #700: the shield is a Sigil Ultimate, sold without a limit while the
+        // Sigil rotation is on. The tracking id still has to go out.
+        let expected_cap = if sigil_rotation_enabled() {
+            None
+        } else {
+            Some(1)
+        };
+        assert_eq!(lifetime_purchase_cap(&sd, product, now), expected_cap);
         let tracking_ids = current_product_purchase_tracking_ids(&sd, product, now);
         let bare_key =
             "bcc83fac-5a47-4ba9-8627-3b10d4eece9c::override::834a1e14-10f4-4f0e-a9ec-719c4f479905";
@@ -3027,9 +3279,12 @@ mod replay_tests {
                 .any(|e| e.id == product.to_string() && e.quantity == 1),
             "the lifetime product count still goes out"
         );
-        assert!(
+        // #700: uncapped, so the bare override count must NOT go out — it would
+        // gray the shield out after one purchase.
+        assert_eq!(
             list.iter().any(|e| e.id == bare_key && e.quantity == 1),
-            "the client needs this override count to gray out the shield"
+            !sigil_rotation_enabled(),
+            "the client grays the shield out exactly when it is capped"
         );
     }
 
@@ -3358,6 +3613,7 @@ mod offer_contents_fallback {
             kind,
             contents,
             town_xp: 0,
+            editor_name: String::new(),
         }
     }
 
@@ -3672,6 +3928,7 @@ mod offer_contents_fallback {
         let arcane_no_grading = OfferContents {
             kind: OfferContentsKind::NeedsRoll,
             town_xp: 0,
+            editor_name: String::new(),
             contents: vec![OfferContentEntry {
                 // Jewellery, because only jewellery is graded. This fixture used
                 // to be ARCANE_GAUNTLETS, which is how rolling a grade onto gear
@@ -3791,6 +4048,7 @@ mod offer_contents_fallback {
         let gauntlets = OfferContents {
             kind: OfferContentsKind::NeedsRoll,
             town_xp: 0,
+            editor_name: String::new(),
             contents: vec![OfferContentEntry {
                 item_template_id: ARCANE_GAUNTLETS,
                 quantity: 1,
@@ -3817,6 +4075,7 @@ mod offer_contents_fallback {
         let ring = OfferContents {
             kind: OfferContentsKind::NeedsRoll,
             town_xp: 0,
+            editor_name: String::new(),
             contents: vec![OfferContentEntry {
                 item_template_id: EBONY_FAERITE_RING,
                 quantity: 1,
@@ -4144,6 +4403,7 @@ mod report184_unclassified_tests {
         let contents = OfferContents {
             kind: OfferContentsKind::Unclassified,
             town_xp: 0,
+            editor_name: String::new(),
             contents: vec![OfferContentEntry {
                 item_template_id: unknown,
                 quantity: 1,
@@ -6152,6 +6412,21 @@ mod raised_window_cap_tests {
             .map(|(id, _)| *id)
             .chain(UNCAPPED_SIGIL_MATERIAL_OFFERS.iter().copied())
             .collect();
+        // #700 re-dates and uncaps every Sigil offer; its own tests cover that.
+        let pool = sigil_pool(&sd);
+        let raised: HashSet<&str> = if sigil_rotation_enabled() {
+            raised
+                .into_iter()
+                .chain(
+                    pool.highlights
+                        .iter()
+                        .chain(&pool.regular)
+                        .map(String::as_str),
+                )
+                .collect()
+        } else {
+            raised
+        };
         for now in (BASE..BASE + 7 * 86_400).step_by(6 * 3_600) {
             let got = current_catalog(&sd, now);
             let want = unraised(&sd, now);
@@ -6314,12 +6589,18 @@ mod report_435_sigil_materials_unlimited {
         }
     }
 
-    /// THE CONTROL: other Sigil offers keep retail's limit.
+    /// THE CONTROL: other Sigil offers keep retail's limit — unless the #700
+    /// rotation is on, which sells every Sigil offer without a limit.
     #[test]
     fn a_non_material_sigil_offer_is_still_limited() {
         let sd = sd();
+        let expected = if sigil_rotation_enabled() {
+            None
+        } else {
+            Some(2)
+        };
         for product in [EBONY_MACE, GOLD_20K] {
-            assert_eq!(buy(&sd, product, 5), Some(2), "{product}: 1 per window");
+            assert_eq!(buy(&sd, product, 5), expected, "{product}");
         }
     }
 }
@@ -7036,5 +7317,347 @@ mod report638_heart_emote_tests {
             .expect("parsed.json names the Heart");
         assert_eq!(item.name, "UI.Emote.Additional.008.Name");
         assert_eq!(item.r#type, 14, "type 14 is an emote, as Guffaw's is");
+    }
+}
+
+#[cfg(test)]
+mod report700_sigil_rotation {
+    use super::*;
+
+    /// 2026-12-01 20:00 UTC, four hours into a rotation day.
+    const T: i64 = 1_764_619_200;
+
+    fn sd() -> blades_lib::static_data::StaticData {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
+        crate::static_loader::load(&dir)
+    }
+
+    fn rotation(sd: &blades_lib::static_data::StaticData, now: i64) -> Value {
+        catalog_with_switches(
+            sd,
+            now,
+            ONE_DAY_WINDOWS_440,
+            STORE_CHESTS_NO_COUNTDOWN_507,
+            true,
+        )
+    }
+
+    fn retail(sd: &blades_lib::static_data::StaticData, now: i64) -> Value {
+        catalog_with_switches(
+            sd,
+            now,
+            ONE_DAY_WINDOWS_440,
+            STORE_CHESTS_NO_COUNTDOWN_507,
+            false,
+        )
+    }
+
+    fn is_sigil(e: &Value) -> bool {
+        e["prices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|p| p["currencyId"].as_str() == Some(SIGIL_CURRENCY))
+    }
+
+    /// The Sigil offers live at `now`, as `GET /catalogoverrides/globalshop` serves
+    /// them.
+    fn live_sigil(cat: &Value, now: i64) -> Vec<(String, Value)> {
+        let mut out: Vec<(String, Value)> = cat["globalShopOverrides"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, e)| {
+                is_sigil(e)
+                    && e["isActive"].as_bool() == Some(true)
+                    && window_of(e).is_some_and(|(s, en)| s <= now && now <= en)
+            })
+            .map(|(k, e)| (k.clone(), e.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Four hours into rotation day `d` after the day of [`T`].
+    fn day_time(d: i64) -> i64 {
+        let today = (T - SIGIL_ROTATION_EPOCH).div_euclid(DAY);
+        SIGIL_ROTATION_EPOCH + (today + d) * DAY + 4 * 3_600
+    }
+
+    #[test]
+    fn the_pool_is_the_whole_sigil_catalogue_with_known_contents() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        assert_eq!(pool.highlights.len(), 41, "Ultimate + LTUltimate offers");
+        assert_eq!(pool.regular.len(), 452);
+        let all: HashSet<&String> = pool.highlights.iter().chain(&pool.regular).collect();
+        assert_eq!(all.len(), 493, "no offer is in the pool twice");
+        for id in &all {
+            assert!(
+                sd.global_shop_offer_contents
+                    .contains_key(&Uuid::parse_str(id).unwrap()),
+                "{id} has no known contents"
+            );
+        }
+    }
+
+    /// Identity test for the highlight rule: the offers named `*Ultimate*` are
+    /// exactly the ones retail scheduled in its separate 05:00 UTC slot.
+    #[test]
+    fn the_highlights_are_retails_0500_slot() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let calendar = sd.global_shop_windows["globalShopWindows"]
+            .as_object()
+            .unwrap();
+        let at_five: HashSet<&str> = calendar
+            .iter()
+            .filter(|(_, l)| {
+                l.as_array().unwrap().iter().any(|e| {
+                    is_sigil(e)
+                        && e["activeStartDate"].as_i64().unwrap().rem_euclid(DAY) == 5 * 3_600
+                })
+            })
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let highlights: HashSet<&str> = pool.highlights.iter().map(String::as_str).collect();
+        assert_eq!(highlights, at_five);
+    }
+
+    #[test]
+    fn about_66_sigil_offers_are_live_every_day() {
+        let sd = sd();
+        let mut sizes = Vec::new();
+        for d in 0..SIGIL_ROTATION_DAYS {
+            let t = day_time(d);
+            let n = live_sigil(&rotation(&sd, t), t).len();
+            assert!((66..=67).contains(&n), "day {d}: {n} live Sigil offers");
+            sizes.push(n);
+        }
+        assert_eq!(
+            sizes.iter().sum::<usize>(),
+            452 + SIGIL_ROTATION_DAYS as usize * SIGIL_HIGHLIGHTS_PER_DAY,
+            "{sizes:?}"
+        );
+    }
+
+    #[test]
+    fn every_regular_offer_is_on_sale_exactly_once_per_cycle() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for d in 0..SIGIL_ROTATION_DAYS {
+            let t = day_time(d);
+            for (id, _) in live_sigil(&rotation(&sd, t), t) {
+                *seen.entry(id).or_default() += 1;
+            }
+        }
+        for id in &pool.regular {
+            assert_eq!(
+                seen.get(id),
+                Some(&1),
+                "{id} over one {SIGIL_ROTATION_DAYS}-day cycle"
+            );
+        }
+        // The next cycle repeats the first.
+        for d in 0..SIGIL_ROTATION_DAYS {
+            assert_eq!(
+                sigil_rotation_day(&pool, d)[SIGIL_HIGHLIGHTS_PER_DAY..],
+                sigil_rotation_day(&pool, d + SIGIL_ROTATION_DAYS)[SIGIL_HIGHLIGHTS_PER_DAY..]
+            );
+        }
+    }
+
+    #[test]
+    fn every_highlight_is_shown_twice_in_41_days_and_never_two_days_running() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let h = pool.highlights.len() as i64;
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        let mut yesterday: Vec<&str> = Vec::new();
+        for d in 0..h {
+            let today: Vec<&str> =
+                sigil_rotation_day(&pool, d)[..SIGIL_HIGHLIGHTS_PER_DAY].to_vec();
+            assert_ne!(today[0], today[1]);
+            assert!(
+                today.iter().all(|x| !yesterday.contains(x)),
+                "day {d} repeats"
+            );
+            for x in &today {
+                *seen.entry(x).or_default() += 1;
+            }
+            yesterday = today;
+        }
+        assert_eq!(seen.len(), pool.highlights.len());
+        assert!(seen.values().all(|&n| n == 2));
+    }
+
+    #[test]
+    fn two_highlights_are_live_each_day_and_listed_first() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let highlights: HashSet<&str> = pool.highlights.iter().map(String::as_str).collect();
+        for d in 0..SIGIL_ROTATION_DAYS {
+            let day = sigil_rotation_day(&pool, d);
+            assert!(day[..2].iter().all(|id| highlights.contains(id)), "day {d}");
+            assert!(
+                day[2..].iter().all(|id| !highlights.contains(id)),
+                "day {d}"
+            );
+            let t = day_time(d);
+            let live = live_sigil(&rotation(&sd, t), t);
+            let n = live
+                .iter()
+                .filter(|(id, _)| highlights.contains(id.as_str()))
+                .count();
+            assert_eq!(n, SIGIL_HIGHLIGHTS_PER_DAY, "day {d}");
+        }
+    }
+
+    #[test]
+    fn every_live_sigil_offer_is_a_16_00_to_16_00_window() {
+        let sd = sd();
+        for d in 0..SIGIL_ROTATION_DAYS {
+            let t = day_time(d);
+            for (id, e) in live_sigil(&rotation(&sd, t), t) {
+                let (s, en) = window_of(&e).unwrap();
+                assert_eq!(s.rem_euclid(DAY), 16 * 3_600, "{id} starts at 16:00 UTC");
+                assert_eq!(en - s, DAY, "{id} lasts 24 hours");
+            }
+        }
+    }
+
+    #[test]
+    fn no_live_sigil_offer_has_a_purchase_limit() {
+        let sd = sd();
+        let t = day_time(0);
+        let live = live_sigil(&rotation(&sd, t), t);
+        assert!(!live.is_empty());
+        for (id, e) in &live {
+            assert_eq!(e["maxPurchases"].as_u64(), Some(0), "{id}");
+            for lim in e["maxPurchaseLimits"].as_array().into_iter().flatten() {
+                assert_eq!(lim["limit"].as_u64(), Some(0), "{id}: {lim}");
+            }
+            assert_eq!(
+                e["prices"],
+                serde_json::json!([{ "currencyId": SIGIL_CURRENCY, "quantity": 1 }]),
+                "{id} keeps the farewell 1-Sigil price"
+            );
+        }
+    }
+
+    /// The purchase handler's cap readers, on the production path (env unset =
+    /// rotation on), agree there is no cap.
+    #[test]
+    fn the_purchase_handler_sees_no_cap_and_the_1_sigil_price() {
+        if !sigil_rotation_enabled() {
+            return; // SIGIL_SHOP_ROTATION=0: retail's caps apply, by design.
+        }
+        let sd = sd();
+        let t = day_time(0);
+        for (id, _) in live_sigil(&current_catalog(&sd, t), t) {
+            let uuid = Uuid::parse_str(&id).unwrap();
+            assert_eq!(lifetime_purchase_cap(&sd, uuid, t), None, "{id}");
+            assert_eq!(window_purchase_cap(&sd, uuid, t), None, "{id}");
+            let price: Vec<Price> = serde_json::from_value(
+                serde_json::json!([{ "currencyId": SIGIL_CURRENCY, "quantity": 1 }]),
+            )
+            .unwrap();
+            assert!(
+                validate_purchase_prices(&sd, uuid, &price, t).is_ok(),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_flag_off_serves_the_retail_replay() {
+        let sd = sd();
+        let t = day_time(0);
+        let off = retail(&sd, t);
+        let replay =
+            catalog_with_chest_switch(&sd, t, ONE_DAY_WINDOWS_440, STORE_CHESTS_NO_COUNTDOWN_507);
+        assert_eq!(off, replay);
+        // Retail's replay is the ~57-a-day shop, with its 05:00 highlights and caps.
+        let n = live_sigil(&off, t).len();
+        assert!(n < 66, "retail replay has {n} live Sigil offers");
+        assert_ne!(off, rotation(&sd, t));
+    }
+
+    #[test]
+    fn the_env_switch_parses_and_defaults_on() {
+        assert!(sigil_rotation_from_env(None));
+        assert!(SIGIL_ROTATION_DEFAULT_700);
+        for off in ["0", "off", "false", "retail", " OFF "] {
+            assert!(!sigil_rotation_from_env(Some(off.into())), "{off}");
+        }
+        for on in ["1", "on", "true", "garbage"] {
+            assert!(sigil_rotation_from_env(Some(on.into())), "{on}");
+        }
+    }
+
+    #[test]
+    fn offers_outside_the_sigil_pool_are_untouched() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let ids: HashSet<&str> = pool
+            .highlights
+            .iter()
+            .chain(&pool.regular)
+            .map(String::as_str)
+            .collect();
+        for d in [0, 3] {
+            let t = day_time(d);
+            let on = rotation(&sd, t);
+            let off = retail(&sd, t);
+            let (on, off) = (
+                on["globalShopOverrides"].as_object().unwrap(),
+                off["globalShopOverrides"].as_object().unwrap(),
+            );
+            assert_eq!(on.len(), off.len(), "same offers in the catalogue");
+            for (id, e) in off {
+                if !ids.contains(id.as_str()) {
+                    assert_eq!(on.get(id), Some(e), "{id} changed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_authored_window_still_wins_over_the_rotation() {
+        let mut sd = sd();
+        let pool = sigil_pool(&sd);
+        let t = day_time(0);
+        let id = pool.regular[0].clone();
+        let mut authored = sd.global_shop_windows["globalShopWindows"][&id][0].clone();
+        authored["activeStartDate"] = Value::from(t - 60);
+        authored["activeEndDate"] = Value::from(t + 60);
+        sd.global_shop_authored =
+            serde_json::json!({ "globalShopOverrides": { id.clone(): authored } });
+        let cat = rotation(&sd, t);
+        assert_eq!(
+            window_of(&cat["globalShopOverrides"][&id]),
+            Some((t - 60, t + 60))
+        );
+    }
+
+    #[test]
+    fn the_order_is_fixed_by_the_epoch() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        assert_eq!(SIGIL_ROTATION_EPOCH.rem_euclid(DAY), 16 * 3_600);
+        // Day 0 is the epoch day; the same instant always yields the same shop.
+        let a = rotation(&sd, SIGIL_ROTATION_EPOCH + 3_600);
+        let b = rotation(&sd, SIGIL_ROTATION_EPOCH + 3_600);
+        assert_eq!(a, b);
+        let live: HashSet<String> = live_sigil(&a, SIGIL_ROTATION_EPOCH + 3_600)
+            .into_iter()
+            .map(|x| x.0)
+            .collect();
+        let day0: HashSet<String> = sigil_rotation_day(&pool, 0)
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(live, day0);
     }
 }
