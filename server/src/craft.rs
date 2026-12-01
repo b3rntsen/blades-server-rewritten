@@ -13,8 +13,9 @@
 //! * **Temper**: the TemperingRecipe's inputs for the target level (materials + gold),
 //!   charged when the temper STARTS, all or nothing — see
 //!   [`blades_lib::features::tempering_inputs`].
-//! * **Alchemy / decoration craft**: still LENIENT — nothing is charged.
-//!   TODO: those recipe inputs are not extracted yet.
+//! * **Alchemy / decoration craft**: the retail recipe's `_inputs` (materials + gold,
+//!   × batch size), charged when the craft STARTS, all or nothing — see
+//!   [`blades_lib::features::craft_inputs`].
 //!
 //! ## Temper / enchant
 //! A `POST /crafts` request that carries an `itemId` MODIFIES an existing backpack item
@@ -411,7 +412,8 @@ struct CreateCraftResponse {
 ///   [`roll_enchant`]), once, here, after charging the recipe's inputs (see
 ///   [`charge_enchant_inputs`]). `/finish` re-adds the stored item.
 ///
-/// TODO: plain-craft and temper inputs are not charged yet (lenient).
+/// Every plain craft and temper is charged its retail inputs when it starts (see the
+/// module docs); an unaffordable one is refused with the economy 400.
 #[post("/blades.bgs.services/api/game/v1/public/characters/{character_id}/crafts")]
 pub async fn create_craft(
     session: SessionLookedUpMaybe,
@@ -608,10 +610,12 @@ async fn start_craft(
         //
         // A forge (Smithing) craft is PAID first, from the APK's `Recipe._inputs`
         // (materials + gold, × batch size), exactly as retail charged it. Unaffordable
-        // → the economy 400 with nothing minted or stored. Alchemy / decoration
-        // inputs are not extracted yet and stay free.
+        // → the economy 400 with nothing minted or stored. An alchemy brew or a
+        // Workshop decoration is paid the same way from its own retail recipe list
+        // (`craft_inputs`); a recipe is in at most one of the two tables.
         if let Some(inputs) =
             blades_lib::features::smithing_inputs::inputs_for(&recipe_id, batch_size)
+                .or_else(|| blades_lib::features::craft_inputs::inputs_for(&recipe_id, batch_size))
         {
             pay_craft_inputs(
                 &inputs,
@@ -714,8 +718,9 @@ async fn start_craft(
                         // an undeliverable shop product returns, shipped for #170 and
                         // live since, replacing a 404 that bricked the client.
                         //
-                        // The player loses nothing: materials are not charged here
-                        // (see the TODO at the top of this module), and a craft that
+                        // The player loses nothing: a recipe outside the APK tables has
+                        // no inputs to charge, the refusal rolls the transaction back
+                        // either way, and a craft that
                         // never starts is recoverable in a way an unloadable save is
                         // not.
                         log::warn!(
@@ -6297,6 +6302,10 @@ mod tests {
             let sd = static_data_from_deploy();
             let rd = repair_data_from_deploy();
             let s = seed(&mut conn, 1_000).await;
+            // A brew of 5 costs five batch units of the recipe's retail inputs.
+            for _ in 0..5 {
+                stock_inputs(&mut conn, &s, &[MALIGN_AVERSION_TO_FROST]).await;
+            }
             let template =
                 blades_lib::features::recipe_outputs::output_for(&uuid(MALIGN_AVERSION_TO_FROST))
                     .unwrap()
@@ -6930,12 +6939,14 @@ mod tests {
             );
         }
 
-        /// Credit a seeded character with exactly the APK inputs of `recipes`.
+        /// Credit a seeded character with exactly the retail inputs of one batch unit of
+        /// each of `recipes` (forge, alchemy or decoration).
         async fn stock_inputs(conn: &mut AsyncPgConnection, s: &Seeded, recipes: &[&str]) {
             let mut row = stored(conn, s).await;
             for r in recipes {
-                for (t, q) in
-                    blades_lib::features::smithing_inputs::inputs_for(&uuid(r), 1).unwrap()
+                for (t, q) in blades_lib::features::smithing_inputs::inputs_for(&uuid(r), 1)
+                    .or_else(|| blades_lib::features::craft_inputs::inputs_for(&uuid(r), 1))
+                    .unwrap()
                 {
                     if blades_lib::economy::is_currency(t) {
                         row.wallet.0.credit(t, q);
@@ -7159,6 +7170,122 @@ mod tests {
             assert!(after.server_state.0.craft_jobs.is_empty());
         }
 
+        /// A full alchemy brew (batch 5) consumes five times the recipe's retail inputs
+        /// when it starts. Retail capture 16538 brewed recipe e8034051 (batch 1) for
+        /// 6/4/2/8 materials and 1,090 gold; before this fix a brew was free.
+        #[tokio::test]
+        async fn a_full_alchemy_brew_consumes_five_batch_units_of_inputs() {
+            const BREW: &str = "e8034051-4d5d-4f2d-8213-ee10a9787c12";
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, 10_000).await;
+            for _ in 0..6 {
+                stock_inputs(&mut conn, &s, &[BREW]).await;
+            }
+            let before = stored(&mut conn, &s).await;
+            let mut req = plain_request(BREW);
+            req.batch_size = 5;
+            let started = start_craft(
+                &mut conn,
+                &sd,
+                rd,
+                deploy_items(),
+                s.user_id,
+                s.character_id,
+                req,
+            )
+            .await
+            .expect("an affordable brew starts");
+            assert_eq!(
+                started.craft["craftingTypeId"], ALCHEMY_CRAFTING_TYPE_ID,
+                "an Alchemy job"
+            );
+            let after = stored(&mut conn, &s).await;
+            for (t, q) in blades_lib::features::craft_inputs::inputs_for(&uuid(BREW), 1).unwrap() {
+                if blades_lib::economy::is_currency(t) {
+                    assert_eq!(gold_of(&before) - gold_of(&after), q * 5, "gold x 5");
+                } else {
+                    let n = |e: &CharacterDbEntryEconomy| {
+                        e.inventory.0.backpack.stackable_items.count(t)
+                    };
+                    assert_eq!(n(&before) - n(&after), q * 5, "{t} x 5");
+                }
+            }
+            assert_eq!(gold_of(&before) - gold_of(&after), 5 * 1090);
+        }
+
+        /// CONTROL: a Workshop decoration one material short is refused with the economy
+        /// 400 — nothing charged, nothing stored. With exactly its inputs it starts and
+        /// takes them all (retail capture 17250, the Ancient Tree: 25 + 10 materials and
+        /// 22,500 gold).
+        #[tokio::test]
+        async fn a_decoration_craft_charges_its_inputs_and_refuses_when_short() {
+            const ANCIENT_TREE_RECIPE: &str = "6d164b3d-6532-4c4b-adcc-b4b8bc75f2dd";
+            const SHORT: &str = "8ac9076c-cba9-4cf4-a8a5-d2303aab22b0";
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, 0).await;
+            stock_inputs(&mut conn, &s, &[ANCIENT_TREE_RECIPE]).await;
+            let mut row = stored(&mut conn, &s).await;
+            row.inventory
+                .0
+                .backpack
+                .stackable_items
+                .remove(uuid(SHORT), 1)
+                .unwrap();
+            write_back(&mut conn, row).await.unwrap();
+            let before = stored(&mut conn, &s).await;
+
+            let err = start_craft(
+                &mut conn,
+                &sd,
+                rd,
+                deploy_items(),
+                s.user_id,
+                s.character_id,
+                plain_request(ANCIENT_TREE_RECIPE),
+            )
+            .await;
+            assert!(err.is_err(), "one material short must refuse");
+            let after = stored(&mut conn, &s).await;
+            assert_eq!(gold_of(&after), gold_of(&before));
+            assert_eq!(counts(&after.inventory.0), counts(&before.inventory.0));
+            assert!(after.server_state.0.craft_jobs.is_empty());
+
+            let mut row = stored(&mut conn, &s).await;
+            row.inventory.0.backpack.stackable_items.add(uuid(SHORT), 1);
+            write_back(&mut conn, row).await.unwrap();
+            start_craft(
+                &mut conn,
+                &sd,
+                rd,
+                deploy_items(),
+                s.user_id,
+                s.character_id,
+                plain_request(ANCIENT_TREE_RECIPE),
+            )
+            .await
+            .expect("with exactly its inputs the decoration starts");
+            let spent = stored(&mut conn, &s).await;
+            let n = |e: &CharacterDbEntryEconomy, t: &str| {
+                e.inventory.0.backpack.stackable_items.count(uuid(t))
+            };
+            assert_eq!(
+                gold_of(&before) - gold_of(&spent),
+                22_500,
+                "22,500 gold taken"
+            );
+            // `before` was one short of 10; one was added back, then 10 were taken.
+            assert_eq!(n(&before, SHORT) + 1 - n(&spent, SHORT), 10);
+            assert_eq!(
+                n(&before, "b94c2028-dba7-44bd-b6f9-6f85ab0195b6")
+                    - n(&spent, "b94c2028-dba7-44bd-b6f9-6f85ab0195b6"),
+                25
+            );
+        }
+
         /// Tracker #353, the crafted half: collecting a decoration craft owes the town
         /// that decoration's prestige. Retail capture 17253 collected an Ancient Tree
         /// (recipe 6d164b3d) and the town went 87565 -> 87656, +91. Before the fix the
@@ -7171,6 +7298,7 @@ mod tests {
             let sd = static_data_from_deploy();
             let rd = repair_data_from_deploy();
             let s = seed(&mut conn, 100_000).await;
+            stock_inputs(&mut conn, &s, &[ANCIENT_TREE_RECIPE]).await;
 
             let started = start_craft(
                 &mut conn,
