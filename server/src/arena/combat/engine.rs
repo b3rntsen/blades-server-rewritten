@@ -1056,12 +1056,17 @@ impl MatchInstance {
                 out.push((sender, relay.clone()));
                 if let Some(opp) = self.combat.opponent_of(sender) {
                     // Tracker #678: a viewer who opted out of Guffaw is not sent the
-                    // opponent's. The emoter's own echo above is never withheld.
-                    if self.hides_guffaw.get(opp).copied().unwrap_or(false)
+                    // opponent's. #701 (HauDrauf approved): it works both ways, so a
+                    // player who hides Guffaw cannot send it either. The emoter's own
+                    // echo above is never withheld.
+                    let sender_hides = self.hides_guffaw.get(sender).copied().unwrap_or(false);
+                    let opp_hides = self.hides_guffaw.get(opp).copied().unwrap_or(false);
+                    if (sender_hides || opp_hides)
                         && crate::global_shop::is_guffaw_emote(&emote_id)
                     {
+                        let who = if opp_hides { "opponent" } else { "emoter" };
                         info!(
-                            "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") → echoed to emoter only: opponent slot {opp} hides Guffaw (#678)"
+                            "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") → echoed to emoter only: {who} hides Guffaw (#678/#701)"
                         );
                     } else {
                         info!(
@@ -7701,8 +7706,8 @@ pub(in crate::arena::combat) mod tests {
         );
         assert_eq!(
             emote_viewers(&mut m, 1, &guffaw, t0),
-            vec![1, 0],
-            "the opted-out player's OWN Guffaw still echoes to them and reaches the opponent, who did not opt out"
+            vec![1],
+            "#701: the opted-out player's OWN Guffaw echoes to them but does not reach the opponent"
         );
         let heart = crate::global_shop::HEART_EMOTE_TEMPLATE.to_string();
         assert_eq!(
