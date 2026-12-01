@@ -1480,9 +1480,18 @@ impl MatchInstance {
                     // between rounds — see the op57 handling in `on_c2s`. Without this
                     // the press was latched and then never consumed, so the victory
                     // screen always cost the full sixteen seconds of timers.
-                    if self.take_skip_request(
-                        now.duration_since(self.combat.phase_entered) >= hold_before,
-                    ) {
+                    //
+                    // Leaving the VICTORY screen (the pending state is PostMatch) takes
+                    // ONE player's Continue, not every player's — see
+                    // `take_victory_continue`. Report #691.
+                    let hold_elapsed =
+                        now.duration_since(self.combat.phase_entered) >= hold_before;
+                    let advance = if matches!(state, MatchState::PostMatch) {
+                        self.take_victory_continue(hold_elapsed)
+                    } else {
+                        self.take_skip_request(hold_elapsed)
+                    };
+                    if advance {
                         // Mirror the s506 +3s op79 "StateTimeout" flow heartbeat that
                         // rides between PostRound and BackendMatchEnd (only once, at the
                         // first terminal step).
@@ -1707,6 +1716,36 @@ impl MatchInstance {
     /// to the state they were cast in, so the set is cleared whenever a state is
     /// emitted — by a unanimous skip OR by its timer. (It used to survive a timed-out
     /// state, which let a stale press complete the NEXT state's vote: report #506.)
+    /// [`take_skip_request`] for the one step where a single press is enough: leaving
+    /// the Victory(15) screen for PostMatch(16).
+    ///
+    /// The match is decided and the card is on screen, so nobody is still choosing
+    /// anything — the reason the pre-match and between-rounds holds wait for EVERY
+    /// player (reports #113, #506) does not apply. Requiring both meant the winner's
+    /// Continue did nothing until the loser also pressed or the 6 s hold ran out,
+    /// and when the opponent had already left it could never count (report #691:
+    /// three presses, then the timer).
+    ///
+    /// Retail, measured in the capture corpus (15 sessions, 58 Victory→PostMatch
+    /// transitions): with nobody pressing the step takes its full 6 s (s1005, 12/12),
+    /// yet 25 transitions came in 1-4 s with no press from the captured client at all
+    /// — only the opponent's Continue can have moved those. The next step is never
+    /// skipped (PostMatch→Disconnecting is 5.0 s in 78/78), and that stays on
+    /// [`take_skip_request`].
+    fn take_victory_continue(&mut self, hold_elapsed: bool) -> bool {
+        if hold_elapsed {
+            self.skip_state_requested.clear();
+            return true;
+        }
+        if self.skip_state_requested.is_empty() {
+            return false;
+        }
+        let who: Vec<usize> = self.skip_state_requested.iter().copied().collect();
+        self.skip_state_requested.clear();
+        info!("combat FSM: Continue on the victory screen (op57) from slot(s) {who:?} — leaving Victory");
+        true
+    }
+
     fn take_skip_request(&mut self, hold_elapsed: bool) -> bool {
         if hold_elapsed {
             // The state advances on its timer: every Ready vote cast for it is spent.
@@ -4411,6 +4450,66 @@ pub(in crate::arena::combat) mod tests {
             MatchState::Victory,
             "BackendMatchEnd(17) → Victory(15): the Ready press skipped the remaining hold"
         );
+    }
+
+    /// Report #691: "The Continue button is not pressed after the battle ends."
+    ///
+    /// Prod (Pogagoga, gsid 6c953666, 2026-11-30): Victory at 00:56:19, his op57 at
+    /// :21, :22, :22 — and PostMatch only at :25, on the 6 s timer, because the
+    /// walk waited for BOTH players and his opponent never pressed. Retail leaves the
+    /// victory screen on one player's Continue (see `take_victory_continue`).
+    ///
+    /// Two-human fixture, ONE press, from either side. Controls: without the press the
+    /// screen holds, and a press on PostMatch still does not cut its 5 s short.
+    #[test]
+    fn one_players_continue_leaves_the_victory_screen() {
+        for presser in [0usize, 1] {
+            let (mut m, t0) = live_inst(2);
+            let (_d1, t1) = swing_until_death(&mut m, 0, t0);
+            let (_s1, live2) = drive_interround_to_live(&mut m, t1);
+            let (_d2, t2) = swing_until_death(&mut m, 0, live2);
+            assert_eq!(m.combat.rounds_won, [2, 0], "slot 0 took the match");
+
+            let mut now = t2;
+            for _ in 0..120 {
+                now += Duration::from_millis(100);
+                m.on_tick(2, now);
+                if m.match_state_for_test() == MatchState::Victory {
+                    break;
+                }
+            }
+            assert_eq!(m.match_state_for_test(), MatchState::Victory);
+
+            // CONTROL: 2 s into the 6 s dwell, nothing moves by itself.
+            now += Duration::from_secs(2);
+            m.on_tick(2, now);
+            assert_eq!(
+                m.match_state_for_test(),
+                MatchState::Victory,
+                "control: the victory screen holds without a press"
+            );
+
+            let op57 = c2s_handshake(m.combat.fighters[presser].player_net_object_id, 57);
+            assert!(m.on_c2s(presser, &op57, now).is_empty());
+            now += Duration::from_millis(100);
+            m.on_tick(2, now);
+            assert_eq!(
+                m.match_state_for_test(),
+                MatchState::PostMatch,
+                "slot {presser}'s Continue alone must leave Victory(15)"
+            );
+
+            // PostMatch → Disconnecting is a fixed 5 s in retail (78/78): one press
+            // there does not skip it.
+            assert!(m.on_c2s(presser, &op57, now).is_empty());
+            now += Duration::from_millis(100);
+            m.on_tick(2, now);
+            assert_eq!(
+                m.match_state_for_test(),
+                MatchState::PostMatch,
+                "one press on PostMatch must not cut its hold short"
+            );
+        }
     }
 
     #[test]
