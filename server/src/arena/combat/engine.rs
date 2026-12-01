@@ -1708,7 +1708,7 @@ impl MatchInstance {
         }
     }
 
-    /// [`take_skip_request`] for the one step where a single press is enough: leaving
+    /// Like [`take_skip_request`], but for the one step where a single press is enough: leaving
     /// the Victory(15) screen for PostMatch(16).
     ///
     /// The match is decided and the card is on screen, so nobody is still choosing
