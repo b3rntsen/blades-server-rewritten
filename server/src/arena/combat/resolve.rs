@@ -1016,6 +1016,9 @@ pub fn on_c2s_input(
             if let Some(cc) = sample.client_charge {
                 f.last_client_charge = Some(cc);
             }
+            // Report #738: the client's own charge clock decides whether the owner's
+            // copy of a gated wind-up goes out.
+            let mut owner_frame = confirm_owner_charge_frame(f, sample.client_charge);
             // Tracker #551: the touch client's attack cancel. Only a LIVE charge is
             // cancelled; the bit on a sample outside a hold means nothing.
             // Report #689: the first sample of a touch whose press found only the
@@ -1031,6 +1034,10 @@ pub fn on_c2s_input(
                     || f.charge_gate_pending)
             {
                 cancel_charge(combat, sender, now, "swipe_down");
+                owner_frame = None;
+            }
+            if let Some(frame) = owner_frame.take() {
+                return vec![(sender, frame)];
             }
             return Vec::new();
         }
@@ -1206,6 +1213,17 @@ pub fn on_c2s_input(
             f.last_input_block_zone = act.block_zone;
             if let Some(cc) = act.client_charge {
                 f.last_client_charge = Some(cc);
+            }
+            // Report #738: a release whose client clock is 0 was not charging either.
+            if !act.held {
+                if let Some(pending) = f.owner_charge_frame.as_mut() {
+                    if act
+                        .client_charge
+                        .is_some_and(|c| c <= OWNER_CHARGE_CLOCK_EPS_SECS)
+                    {
+                        pending.saw_idle_sample = true;
+                    }
+                }
             }
         }
         // ---- THE BLOCK TRIGGER ----
@@ -5586,6 +5604,91 @@ fn resume_held_attack(f: &mut super::state::Fighter, now: Instant) -> Option<Ins
     Some(ended)
 }
 
+/// Report #738: a client charge clock at or below this is "not charging". The first
+/// sample after the client's own gate already reads one frame (~0.017 s) in retail.
+const OWNER_CHARGE_CLOCK_EPS_SECS: f32 = 0.001;
+/// Report #738: how long a parked owner 45 waits before a client that is NOT
+/// streaming pointer samples gets it anyway (the #689 behaviour). One 30 Hz sample.
+const OWNER_CHARGE_CONFIRM_WINDOW: Duration = Duration::from_millis(30);
+/// Report #738: a client whose newest sample is younger than this is streaming, and
+/// its next sample will say whether it is charging; wait for it.
+const OWNER_CHARGE_STREAMING_AGE: Duration = Duration::from_millis(50);
+/// Report #738: the longest a parked owner 45 waits for a streaming client's verdict.
+const OWNER_CHARGE_CONFIRM_CAP: Duration = Duration::from_millis(200);
+
+/// Report #738: a pointer sample of the current touch against the owner's parked
+/// gmid 45. A running client charge clock means the client is in Charging too: the
+/// 45 is released (a no-op on that client, as retail's was). A clock of 0 means it is
+/// not — it is still in Recovery, waiting on a gate it judged differently — and the
+/// 45 would force it into a Charging it did not choose, restarting its charge and,
+/// on a side mismatch, its combo. That copy stays withheld.
+fn confirm_owner_charge_frame(
+    f: &mut super::state::Fighter,
+    client_charge: Option<f32>,
+) -> Option<Vec<u8>> {
+    let cc = client_charge?;
+    if !cc.is_finite() {
+        return None;
+    }
+    if cc > OWNER_CHARGE_CLOCK_EPS_SECS {
+        return f.owner_charge_frame.take().map(|p| p.frame);
+    }
+    if let Some(p) = f.owner_charge_frame.as_mut() {
+        p.saw_idle_sample = true;
+    }
+    None
+}
+
+/// Report #738: on the tick, release a parked owner 45 to a client that gives no
+/// verdict — one that streams no pointer samples (an older client, a bot harness),
+/// or a streaming one that stayed silent for [`OWNER_CHARGE_CONFIRM_CAP`]. A copy a
+/// sample refuted stays withheld until a later sample confirms it or Charging ends.
+fn settle_owner_charge_frames(combat: &mut MatchCombat, now: Instant) -> Vec<(usize, Vec<u8>)> {
+    let mut out = Vec::new();
+    for slot in 0..combat.fighters.len() {
+        let f = &mut combat.fighters[slot];
+        let Some(p) = f.owner_charge_frame.as_ref() else {
+            continue;
+        };
+        if f.actor_state() != ActorStateType::Charging {
+            // Left Charging with no drain to settle it (should not happen): drop.
+            f.owner_charge_frame = None;
+            continue;
+        }
+        if p.saw_idle_sample {
+            continue;
+        }
+        let waited = now.saturating_duration_since(p.entered);
+        let streaming = f
+            .last_input_at
+            .is_some_and(|at| now.saturating_duration_since(at) < OWNER_CHARGE_STREAMING_AGE);
+        if waited >= OWNER_CHARGE_CONFIRM_CAP
+            || (waited >= OWNER_CHARGE_CONFIRM_WINDOW && !streaming)
+        {
+            if let Some(p) = f.owner_charge_frame.take() {
+                out.push((slot, p.frame));
+            }
+        }
+    }
+    out
+}
+
+fn log_owner_charge_frame_withheld(
+    combat: &MatchCombat,
+    slot: usize,
+    pending: &super::state::OwnerChargeFrame,
+    now: Instant,
+    why: &str,
+) {
+    info!(
+        "combat attack_input: gsid={} input=player slot={slot} actor={} outcome=owner_charge_frame_withheld why={why} parked_ms={:.1} client_charge={:?}",
+        combat.game_session_id,
+        combat.fighters[slot].loadout.display_name,
+        now.saturating_duration_since(pending.entered).as_secs_f32() * 1000.0,
+        combat.fighters[slot].last_client_charge,
+    );
+}
+
 /// Report #689: a press held through the player's own swing enters Charging the
 /// moment the client's Recovery gate opens ([`super::state::Fighter::charge_gate`]),
 /// timed from that instant — the clock the client's `_chargeTime` runs on. Returns
@@ -5673,6 +5776,9 @@ fn resume_gated_charge(
     f.charge_side = side;
     f.clear_scheduled_states();
     f.set_actor_state(ActorStateType::Charging, at);
+    // Report #738: still held, so the client is entering this Charging on its own at
+    // its gate. Its copy of the 45 waits for its pointer stream to agree.
+    f.gated_charge_announce = !at_release;
     Some(at)
 }
 
@@ -7461,6 +7567,18 @@ pub fn drain_state_changes_for(
         // the side the swing was committed on, which is what `last_combo_side` holds
         // until the next swing replaces it.
         let swing_side = combat.fighters[slot].last_combo_side;
+        // Report #738: a parked owner copy from an earlier drain is settled before
+        // this slot's next state frame, so a 45 the client did confirm (or never
+        // refuted) still precedes the 52 that ends it, as on retail's wire.
+        if let Some(pending) = combat.fighters[slot].owner_charge_frame.take() {
+            if !pending.saw_idle_sample {
+                out.push((slot, pending.frame));
+            } else {
+                log_owner_charge_frame_withheld(combat, slot, &pending, now, "left_charging");
+            }
+        }
+        let gated_announce = std::mem::take(&mut combat.fighters[slot].gated_charge_announce);
+        let is_player = slot < combat.expected_peers;
         for change in changes {
             let ctx = StateFrame {
                 actor_net_object_id,
@@ -7526,6 +7644,23 @@ pub fn drain_state_changes_for(
                 "combat: slot {slot} actor state {:?} → {:?} (t_prev {t:.4}s) → gmid broadcast",
                 change.from, change.to,
             );
+            if gated_announce
+                && is_player
+                && change.from == ActorStateType::PlayerRecovery
+                && change.to == ActorStateType::Charging
+            {
+                // Report #738: the opponent sees the wind-up now; the owner's copy waits
+                // for its client's own charge clock (`OwnerChargeFrame`).
+                for viewer in (0..viewers).filter(|v| *v != slot) {
+                    out.push((viewer, bytes.clone()));
+                }
+                combat.fighters[slot].owner_charge_frame = Some(super::state::OwnerChargeFrame {
+                    frame: bytes,
+                    entered: now,
+                    saw_idle_sample: false,
+                });
+                continue;
+            }
             for viewer in 0..viewers {
                 out.push((viewer, bytes.clone()));
             }
@@ -8091,6 +8226,8 @@ pub fn on_tick(combat: &mut MatchCombat, now: Instant, debug_hold: bool) -> Vec<
     }
     resume_held_attacks(combat, now);
     let mut out = Vec::new();
+    // Report #738: release or keep the owner's copy of a gated wind-up.
+    out.extend(settle_owner_charge_frames(combat, now));
 
     // Land any swings whose FollowThrough beat has arrived, BEFORE the DoT ticks and
     // the bot's turn, so a swing thrown last tick resolves in the order it would have
@@ -14053,6 +14190,129 @@ mod phase4_tests {
             "the client is told: Idle"
         );
         assert!(c.pending_hits.is_empty(), "no hit was scheduled");
+    }
+
+    // -- Report #738: the owner's gated wind-up waits for its client's charge clock --
+
+    /// gmid 45 frames about slot 0's avatar delivered to `viewer`, with the time in
+    /// the previous state (prop 8).
+    fn charges_to(out: &[(usize, Vec<u8>)], viewer: usize) -> Vec<f32> {
+        out.iter()
+            .filter(|(v, f)| *v == viewer && messages::user_message_gmid(f) == Some(45))
+            .filter_map(|(_, f)| {
+                let nd = arena_proto::parse_netdata(&f[2..]);
+                match nd.get(8) {
+                    Some(arena_proto::NetDataValue::Float(t)) => Some(*t),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Drive slot 0 from `from` to `to` on the 2 ms tick, streaming a pointer sample of
+    /// the held left touch every 33 ms carrying `clock(t)`, the client's charge clock.
+    fn stream_left_samples(
+        c: &mut MatchCombat,
+        from: Instant,
+        to: Instant,
+        clock: impl Fn(Instant) -> f32,
+    ) -> Vec<(usize, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut t = from;
+        let mut next_sample = from;
+        while t < to {
+            if t >= next_sample {
+                out.extend(on_c2s_input(c, 0, &make_pos_frame(LEFT_X, 0.5, clock(t)), t));
+                next_sample = t + Duration::from_millis(33);
+            }
+            out.extend(on_tick(c, t, false));
+            t += Duration::from_millis(2);
+        }
+        out
+    }
+
+    /// Report #738 (Pogagoga: "the attack circle sometimes breaks and starts filling up
+    /// again"). The client enters a gated Charging itself, at its own Recovery gate,
+    /// and streams its charge clock in every pointer sample. A client still streaming
+    /// a clock of 0 after the server's gate is NOT charging — it judged its gate
+    /// differently — and a 45 would force it into Charging, restarting its charge
+    /// (`_chargeTime` = 0) and, on a side mismatch, its combo. In prod the clock on
+    /// every such failed release was the server's minus the player's RTT: the charge
+    /// began when our 45 arrived. The opponent still sees the wind-up; the owner is
+    /// not sent it while its own clock says it is not charging.
+    #[test]
+    fn report_738_a_gated_wind_up_does_not_force_a_client_that_is_not_charging() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        let press = release + Duration::from_millis(100);
+        tick_through(&mut c, release, press);
+        on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        assert!(c.fighters[0].charge_gate_pending, "precondition: press held");
+        // The server's gate is release + 167 ms; the client keeps reporting 0.
+        let out =
+            stream_left_samples(&mut c, press, release + Duration::from_millis(450), |_| 0.0);
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::Charging,
+            "precondition: the server entered Charging at its gate"
+        );
+        assert_eq!(
+            charges_to(&out, 1).len(),
+            1,
+            "the opponent sees the wind-up"
+        );
+        assert!(
+            charges_to(&out, 0).is_empty(),
+            "no 45 forced on a client whose own charge clock reads 0: {:?}",
+            charges_to(&out, 0)
+        );
+    }
+
+    /// Report #738: a client whose pointer stream shows its charge clock running is in
+    /// Charging already; it gets the 45 retail sent (a no-op on its side), at once,
+    /// with the transition's time in Recovery — the gate, as in #689.
+    #[test]
+    fn report_738_a_charging_client_gets_its_wind_up_at_its_first_running_clock() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        let press = release + Duration::from_millis(100);
+        tick_through(&mut c, release, press);
+        on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        // The client entered Charging at its own gate (release + 167 ms here too).
+        let client_gate = release + Duration::from_millis(167);
+        let gate_to_first_sample =
+            stream_left_samples(&mut c, press, release + Duration::from_millis(400), |t| {
+                t.saturating_duration_since(client_gate).as_secs_f32()
+            });
+        let own = charges_to(&gate_to_first_sample, 0);
+        assert_eq!(own.len(), 1, "exactly one 45 to the owner: {own:?}");
+        assert!((own[0] - 0.10).abs() < 0.0025, "time in Recovery is the gate: {}", own[0]);
+        assert_eq!(charges_to(&gate_to_first_sample, 1).len(), 1);
+    }
+
+    /// Report #738: a client that refused the wind-up and later charges on its own
+    /// (its neutral gate) is never sent the stale 45 once Charging ends: the release
+    /// that follows carries the ordinary swing frames only.
+    #[test]
+    fn report_738_a_refused_wind_up_is_dropped_when_charging_ends() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, _) = first_right_swing(&mut c, now);
+        let press = release + Duration::from_millis(100);
+        tick_through(&mut c, release, press);
+        on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press);
+        on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+        let mut out =
+            stream_left_samples(&mut c, press, release + Duration::from_millis(300), |_| 0.0);
+        let up = release + Duration::from_millis(300);
+        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), up));
+        out.extend(tick_through(&mut c, up, up + Duration::from_millis(100)));
+        assert!(charges_to(&out, 0).is_empty(), "{:?}", charges_to(&out, 0));
+        assert!(c.fighters[0].owner_charge_frame.is_none());
     }
 
     /// The decoders read the real prod NetData layout.

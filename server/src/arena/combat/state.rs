@@ -1593,6 +1593,30 @@ pub enum ChargeGate {
     AwaitingRecovery,
 }
 
+/// Report #738: the gmid 45 of a Charging entered at the client's Recovery gate,
+/// withheld from the OWNER until its client shows it is charging too.
+///
+/// The client enters that Charging itself, at its own gate
+/// (`PlayerRecoveryState$$OnLateUpdate@0x1d75800` -> `ChangeStateIfRequired`), and
+/// streams its charge clock in every pointer sample (`PlayerCombatInputPositionMessage
+/// ._clientChargeTime`, prop 7). Retail's 45 reached a client already charging, where
+/// `PvpAvatar$$CheckShouldForceServerState@0x1792864` ignores it (current state ==
+/// target). Ours reached clients that were NOT charging (prod 2026-12-02: on every
+/// failed gated release the client clock was the server's minus the player's RTT),
+/// so it forced a fresh Charging — `_chargeTime` back to 0, and with the side-flip
+/// branch of `PlayerChargingState$$OnLateUpdate@0x1d73fe4` a combo reset: the charge
+/// circle restarting.
+#[derive(Debug, Clone)]
+pub struct OwnerChargeFrame {
+    /// The owner's gmid 45 bytes, built at the transition (its history and time in
+    /// Recovery are the transition's).
+    pub frame: Vec<u8>,
+    /// When the Charging was entered on the server.
+    pub entered: Instant,
+    /// A sample of the current touch since then said the client's charge clock is 0.
+    pub saw_idle_sample: bool,
+}
+
 /// Whether a guard pressed now may go up (report #652). See [`Fighter::guard_gate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardGate {
@@ -2096,6 +2120,13 @@ pub struct Fighter {
     /// the client clock's anti-cheat bound is tied to this instead (see
     /// `resolve::judged_hold_secs_anchored`). Taken at the release.
     pub charge_gate_pressed_at: Option<Instant>,
+    /// Report #738: the gated Charging just entered by `resolve::resume_gated_charge`
+    /// while the press is still held. The drain sends its gmid 45 to the opponent at
+    /// once and parks the owner's copy here (see [`OwnerChargeFrame`]).
+    pub gated_charge_announce: bool,
+    /// Report #738: the owner's copy of a gated gmid 45, held until the client's own
+    /// pointer stream says it is charging. See `resolve::confirm_owner_charge_frame`.
+    pub owner_charge_frame: Option<OwnerChargeFrame>,
 
     // --- Conditioning / status-effect machinery (status-resistance-spec §5) ---
     /// Sliding per-element damage window: `DamageType → [(amount, recorded_at)]`. Each
@@ -2655,6 +2686,8 @@ impl Fighter {
             charge_gate_pending: false,
             attack_released_at: None,
             charge_gate_pressed_at: None,
+            gated_charge_announce: false,
+            owner_charge_frame: None,
             damage_history: HashMap::new(),
             can_be_paralyzed: true, // players can be paralysed (vs boss innate immunity)
             negation_pools: Vec::new(),
@@ -5196,6 +5229,8 @@ impl MatchCombat {
             f.charge_gate_pending = false;
             f.attack_released_at = None;
             f.charge_gate_pressed_at = None;
+            f.gated_charge_announce = false;
+            f.owner_charge_frame = None;
             f.damage_history.clear(); // ClearDamageHistory on round reset (§5.5)
             f.negation_pools.clear();
             f.transient_resistances.clear();
