@@ -4643,3 +4643,222 @@ pub(crate) mod fortify_primary_on_every_item {
         );
     }
 }
+
+/// Report #711 (Enchantment Synergy audit, part 07): physical damage mitigation,
+/// end to end, from real item and enchantment IDs.
+///
+/// Retail order (`Actor.<>c__DisplayClass328_0.<ResolveResistanceReduction>b__0
+/// @0x1fd1944`, per component, after the block stage):
+///
+/// ```text
+/// A   = (Σ ceil(piece rating, tempered) + Matching Set + Ward) × (1 + racial)
+///                                     // GetEquippedProtectionRating@0x1c55da4
+/// d1  = max(0.05·d, d − (d/Σphys) · max(0, A − attacker armour piercing) · 0.1)
+/// d2  = d1 × (1 − base resistance %)  // racial, _baseResistanceSources (+0x88)
+/// R   = innate + material + enchants + Mercy + Combat Focus/Willpower + potions
+/// out = max(0.05·d2, d2 − R)          // physical: no resistance piercing
+/// ```
+///
+/// Armour reads only physical components; resistance reads every type.
+#[cfg(test)]
+mod physical_mitigation_711 {
+    use super::super::damage::mitigate_components;
+    use super::super::state::{ActiveSide, DamageSource, Fighter};
+    use super::*;
+    use blades_lib::user_data::{
+        Backpack, Item, ItemPropertiesAll, ItemSingleProperty, SingleEquippedItem, Treasury,
+    };
+    use serde_json::json;
+    use std::time::Instant;
+
+    const ENCHANTMENT_SYNERGY: &str = "780b82d1-a371-4454-baea-e18389f315e5";
+    const MATCHING_SET: &str = "3dcb91c5-2279-4003-b6a6-53eac6fb86c8";
+    const RESIST_SLASHING: &str = "d12b80eb-1c2e-42a3-b939-b92e308f1b22";
+    const PHYSICAL_MERCY: &str = "10f57d40-98e9-4181-972b-d654f81afc27";
+
+    const HELMET: &str = "a0c419d0-613c-44fe-91a3-6e48f88e01cc"; // Daedric Mail, 118.8
+    const CUIRASS: &str = "769fdae8-2341-494f-931e-40d8a4468286"; // 207.9
+    const GAUNTLETS: &str = "9586ac2b-5ee1-4377-ae08-04bb61edfba7"; // 84.15
+    const BOOTS: &str = "919009b4-e38c-408b-a972-b873831204bf"; // 84.15
+    const NECKLACE: &str = "54a7fc91-93e7-4908-a29a-0667d0b07179";
+
+    fn item(template: &str, enchants: &[(&str, u64)]) -> Item {
+        Item {
+            item_template_id: Uuid::parse_str(template).unwrap(),
+            tempering_level: 0,
+            durability: 75.0,
+            grade: None,
+            arcane_tier: None,
+            properties: ItemPropertiesAll {
+                enchanting: enchants
+                    .iter()
+                    .map(|(id, tier)| ItemSingleProperty {
+                        id: Uuid::parse_str(id).unwrap(),
+                        tier: *tier,
+                    })
+                    .collect(),
+                grading: vec![],
+            },
+        }
+    }
+
+    fn wear(items: Vec<Item>, perks: Value) -> Loadout {
+        let mut lo = blades_lib::user_data::Loadout::default();
+        for (i, item) in items.into_iter().enumerate() {
+            let slot = Uuid::from_u128(1000 + i as u128);
+            lo.equipped_items.0.insert(
+                slot,
+                SingleEquippedItem {
+                    id: Uuid::from_u128(2000 + i as u128),
+                    slot,
+                    item,
+                },
+            );
+        }
+        let inventory = CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: lo,
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        let character = CompleteCharacter {
+            level: 50,
+            equipped_abilities: Value::Null,
+            abilities: perks,
+            ..Default::default()
+        };
+        from_character(&character, &inventory)
+    }
+
+    /// Full Divine Daedric Mail. `matching` adds Matching Set rank 9; `resists`
+    /// puts Resist Slashing T10 on the helmet and boots with Synergy rank 7.
+    fn daedric(matching: bool, resists: bool) -> Loadout {
+        let rs: &[(&str, u64)] = if resists { &[(RESIST_SLASHING, 10)] } else { &[] };
+        let mut perks = serde_json::Map::new();
+        if matching {
+            perks.insert(MATCHING_SET.into(), json!(9));
+        }
+        if resists {
+            perks.insert(ENCHANTMENT_SYNERGY.into(), json!(7));
+        }
+        wear(
+            vec![
+                item(HELMET, rs),
+                item(CUIRASS, &[]),
+                item(GAUNTLETS, &[]),
+                item(BOOTS, rs),
+            ],
+            Value::Object(perks),
+        )
+    }
+
+    fn take(
+        defender: Loadout,
+        attacker: &Loadout,
+        hit: &[(DamageType, f32)],
+        critical: bool,
+    ) -> f32 {
+        let now = Instant::now();
+        let mut target = Fighter::new(1, 2, defender, now);
+        if critical {
+            target.health = 1;
+        }
+        let mut comps = hit.to_vec();
+        mitigate_components(
+            attacker,
+            &target,
+            DamageSource::Attack,
+            ActiveSide::Right,
+            ActiveSide::Right,
+            &mut comps,
+            now,
+            1.0,
+        )
+        .total
+    }
+
+    fn close(got: f32, want: f32, what: &str) {
+        assert!((got - want).abs() < 0.02, "{what}: got {got}, want {want}");
+    }
+
+    const SWORD: [(DamageType, f32); 1] = [(DamageType::Slashing, 300.0)];
+    const MACE: [(DamageType, f32); 1] = [(DamageType::Bashing, 300.0)];
+
+    #[test]
+    fn armor_rating_sums_ceiled_pieces_plus_matching_set() {
+        close(daedric(false, false).armor_rating, 119.0 + 208.0 + 85.0 + 85.0, "A");
+        let lo = daedric(true, false);
+        close(lo.perks.matching_set_armor, 141.0, "Matching Set r9");
+        close(lo.armor_rating, 638.0, "A with Matching Set");
+    }
+
+    #[test]
+    fn worked_examples() {
+        let atk = super::starter();
+        close(take(Loadout::default(), &atk, &SWORD, false), 300.0, "A no armour");
+        // B: 497 armour → 49.7, innate Slashing 495 × 0.0667 = 33.02.
+        close(take(daedric(false, false), &atk, &SWORD, false), 217.28, "B");
+        // C: + Matching Set 141 → 63.8.
+        close(take(daedric(true, false), &atk, &SWORD, false), 203.18, "C");
+        // D: a mace meets no Bashing resistance on Daedric Mail.
+        close(take(daedric(true, false), &atk, &MACE, false), 236.2, "D");
+        // E: + Resist Slashing T10 ×2 with Synergy 25% = 42.0.
+        close(take(daedric(true, true), &atk, &SWORD, false), 161.18, "E");
+        // F: attacker PDIA T10 on four items with Synergy 25% = 630 → A' = 8.
+        let mut pdia = super::starter();
+        pdia.armor_piercing_rating = 4.0 * 126.0 * 1.25;
+        close(take(daedric(true, true), &pdia, &SWORD, false), 224.18, "F");
+        // G: the same swing after a ×2 multiplier (crit / power attack): flat cuts.
+        close(
+            take(daedric(true, true), &atk, &[(DamageType::Slashing, 600.0)], false),
+            461.18,
+            "G",
+        );
+        // H: Orc / Khajiit +5 % armour → 669.9.
+        let mut orc = daedric(true, true);
+        orc.innate_armor_multiplier = 0.05;
+        close(take(orc, &atk, &SWORD, false), 157.99, "H");
+        // L: a 40 hit floors at 5 % per stage: 2.0 after armour, 0.1 after resistance.
+        close(
+            take(daedric(true, true), &atk, &[(DamageType::Slashing, 40.0)], false),
+            0.1,
+            "L",
+        );
+        // M: 300 Slashing + 100 Fire: armour skips the Fire, innate Fire 33.02 takes it.
+        close(
+            take(
+                daedric(true, true),
+                &atk,
+                &[(DamageType::Slashing, 300.0), (DamageType::Fire, 100.0)],
+                false,
+            ),
+            161.18 + 66.98,
+            "M",
+        );
+    }
+
+    /// I: Physical Mercy on the cuirass and necklace (Synergy 25 %) adds 63.0 to
+    /// every physical type, only at critical Health.
+    #[test]
+    fn physical_mercy_is_conditional_physical_resistance() {
+        let mut perks = serde_json::Map::new();
+        perks.insert(MATCHING_SET.into(), json!(9));
+        perks.insert(ENCHANTMENT_SYNERGY.into(), json!(7));
+        let lo = wear(
+            vec![
+                item(HELMET, &[(RESIST_SLASHING, 10)]),
+                item(CUIRASS, &[(PHYSICAL_MERCY, 10)]),
+                item(GAUNTLETS, &[]),
+                item(BOOTS, &[(RESIST_SLASHING, 10)]),
+                item(NECKLACE, &[(PHYSICAL_MERCY, 10)]),
+            ],
+            Value::Object(perks),
+        );
+        let atk = super::starter();
+        close(take(lo.clone(), &atk, &SWORD, false), 161.18, "I healthy");
+        close(take(lo.clone(), &atk, &SWORD, true), 98.18, "I critical");
+        close(take(lo, &atk, &MACE, true), 173.2, "I critical mace");
+    }
+}

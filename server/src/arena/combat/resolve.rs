@@ -2785,6 +2785,34 @@ fn maneuver_bonus_damage(rank: &super::gamedata::AbilityRank, two_handed: bool) 
     (params.bonus_damage * mult).max(0.0)
 }
 
+/// A maneuver rank's piercing, added to the cast's cloned loadout (report #711).
+///
+/// Every piercing getter on a maneuver step returns `_value ×
+/// _maneuver._parameters._effectivenessMultiplier`: Skullcrusher
+/// `GetArmorPiercing@0x1e99df0` / `GetBlockPiercing@0x1e99d8c`, Piercing Strikes
+/// `GetBlockPiercing@0x1e97b48` / `GetResistancePiercing@0x1e97bac` (`ldr s1, [x8,
+/// #0x24]; fmul`). `HandleExecutionBegin@0x1e968e8` writes that field from `1 + Σ
+/// EnhanceAbility` — Mettle while health is critical — so `effectiveness` is the
+/// same `mettle` factor the maneuver's bonus damage uses.
+fn apply_maneuver_piercing(
+    loadout: &mut super::state::Loadout,
+    rank: &super::gamedata::AbilityRank,
+    effectiveness: f32,
+) {
+    if let Some(ap) = rank.armor_piercing_percent() {
+        loadout.armor_piercing_rating += ap * effectiveness;
+    }
+    if let Some(erp) = rank.elemental_resistance_piercing() {
+        loadout.elem_resist_piercing_rating += erp * effectiveness;
+    }
+    if let Some(bp) = rank.block_piercing_percent() {
+        loadout.block_piercing_rating += bp * effectiveness;
+    }
+    if let Some(ebp) = rank.elemental_block_piercing() {
+        loadout.elem_block_piercing_rating += ebp * effectiveness;
+    }
+}
+
 fn maneuver_uses_two_handed_grip(loadout: &super::state::Loadout) -> bool {
     match loadout.weapon.weight {
         Some(super::tables::Weight::Light) => false,
@@ -2888,18 +2916,7 @@ pub(super) fn apply_ability_impact(
             // shipped values are 225.00 and 60.00, and a percentage reading would make
             // Skullcrusher pierce 22,500% of armor.
             if let Some(r) = super::gamedata::ability_rank_clamped(ability_uuid, level as u16) {
-                if let Some(ap) = r.armor_piercing_percent() {
-                    attacker_loadout.armor_piercing_rating += ap;
-                }
-                if let Some(erp) = r.elemental_resistance_piercing() {
-                    attacker_loadout.elem_resist_piercing_rating += erp;
-                }
-                if let Some(bp) = r.block_piercing_percent() {
-                    attacker_loadout.block_piercing_rating += bp;
-                }
-                if let Some(ebp) = r.elemental_block_piercing() {
-                    attacker_loadout.elem_block_piercing_rating += ebp;
-                }
+                apply_maneuver_piercing(&mut attacker_loadout, r, mettle);
                 // §6 THE MANEUVER'S OWN BONUS DAMAGE. Every maneuver rank ships
                 // `parameters.bonusDamage` with a one-/two-handed multiplier, and
                 // nothing read them — which is why all 17 maneuvers resolved to an
@@ -19695,6 +19712,84 @@ mod piercing_tests {
         for ((ty, a), (_, z)) in with.iter().zip(without.iter()) {
             assert_eq!(a.to_bits(), z.to_bits(), "{ty:?} must be identical");
         }
+    }
+
+    fn rank_of(editor: &str, level: u16) -> &'static super::super::gamedata::AbilityRank {
+        let uuid = super::super::gamedata::ABILITIES
+            .iter()
+            .find(|a| a.editor_name == editor)
+            .map(|a| a.uuid)
+            .expect(editor);
+        super::super::gamedata::ability_rank_clamped(uuid, level).expect(editor)
+    }
+
+    /// Report #711: a maneuver's piercing is `rank value × the maneuver's
+    /// effectiveness`, so Mettle at critical health raises it (see
+    /// [`apply_maneuver_piercing`] for the client addresses).
+    #[test]
+    fn maneuver_piercing_scales_with_mettle() {
+        let skull = rank_of("Skullcrusher", 15);
+        let ap = skull.armor_piercing_percent().expect("Skullcrusher armor piercing");
+        let bp = skull.block_piercing_percent().expect("Skullcrusher block piercing");
+        let mut lo = loadout::starter();
+        let base = (lo.armor_piercing_rating, lo.block_piercing_rating);
+        apply_maneuver_piercing(&mut lo, skull, 1.45);
+        assert!((lo.armor_piercing_rating - base.0 - ap * 1.45).abs() < 0.01);
+        assert!((lo.block_piercing_rating - base.1 - bp * 1.45).abs() < 0.01);
+
+        let strikes = rank_of("PiercingStrikes", 14);
+        let erp = strikes
+            .elemental_resistance_piercing()
+            .expect("Piercing Strikes resistance piercing");
+        let ebp = strikes
+            .elemental_block_piercing()
+            .expect("Piercing Strikes block piercing");
+        let mut lo = loadout::starter();
+        let base = (lo.elem_resist_piercing_rating, lo.elem_block_piercing_rating);
+        apply_maneuver_piercing(&mut lo, strikes, 1.45);
+        assert!((lo.elem_resist_piercing_rating - base.0 - erp * 1.45).abs() < 0.01);
+        assert!((lo.elem_block_piercing_rating - base.1 - ebp * 1.45).abs() < 0.01);
+
+        // Without Mettle (effectiveness 1) the shipped values apply unchanged.
+        let mut lo = loadout::starter();
+        let base = lo.armor_piercing_rating;
+        apply_maneuver_piercing(&mut lo, skull, 1.0);
+        assert!((lo.armor_piercing_rating - base - ap).abs() < 0.001);
+    }
+
+    /// End to end through the damage model: the same Skullcrusher hit against 1500
+    /// armour, with and without Mettle 0.45. The armour cut shrinks by
+    /// `0.1 × piercing × 0.45`; nothing else in the hit changes here.
+    #[test]
+    fn mettle_skullcrusher_cuts_less_armor() {
+        let now = Instant::now();
+        let skull = rank_of("Skullcrusher", 15);
+        let ap = skull.armor_piercing_percent().unwrap();
+        let hit = |effectiveness: f32| {
+            let mut lo = loadout::starter();
+            lo.weapon.base_by_type = vec![(super::super::state::DamageType::Bashing, 400.0)];
+            lo.enchants.clear();
+            apply_maneuver_piercing(&mut lo, skull, effectiveness);
+            let mut target = Fighter::new(1, 2, loadout::starter(), now);
+            target.loadout.armor_rating = 1500.0;
+            RetailDamageModel
+                .resolve_attack(
+                    &lo,
+                    &target,
+                    DamageSource::WeaponManeuver,
+                    ActiveSide::Middle,
+                    1.0,
+                    0,
+                    now,
+                )
+                .total
+        };
+        let extra = hit(1.45) - hit(1.0);
+        let want = 0.1 * ap * 0.45;
+        assert!(
+            (extra - want).abs() < 0.05,
+            "armour cut should shrink by {want:.2}, got {extra:.2}"
+        );
     }
 
     /// The piercing lives on a per-cast CLONE, so a maneuver cannot leak it into the
