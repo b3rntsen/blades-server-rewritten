@@ -4421,7 +4421,14 @@ impl Fighter {
         include_dodge: bool,
         include_non_dodge: bool,
     ) -> NegationResult {
-        if self.negation_pools.is_empty() {
+        // Every pool kind is gated by `Damage$$IsBlockable@0x1bd4cc8` in retail, not
+        // only the dodges: Absorb (`AbilityDoAbsorb$$NegateDamage@0x1e911f4`), Ward
+        // and Spellbreaker (`AbilityDoWard$$AbsorbDamage@0x1e9afdc`) and the storm
+        // armors (`AbilityDoStormArmor$$ResolveMitigation@0x1e9a49c`) all return
+        // before touching their pool for a StatusEffect, Trap, Revenge or AreaEffect.
+        // Letting an Absorb eat a Revenge spent the shield on the retaliation and
+        // left nothing for the spell it was cast against (report #747).
+        if self.negation_pools.is_empty() || !is_dodgeable_source(source) {
             return NegationResult {
                 negated: false,
                 absorbed: false,
@@ -4465,9 +4472,6 @@ impl Fighter {
                 continue;
             }
             if pool.remaining <= 0.0 {
-                continue;
-            }
-            if is_dodge && !is_dodgeable_source(source) {
                 continue;
             }
             // Which components may this pool touch at all? Ward is elemental-only
@@ -4699,6 +4703,8 @@ pub struct NegationResult {
     pub restore_cooldown_secs: f32,
 }
 
+/// Retail `Damage$$IsBlockable@0x1bd4cc8`: sources 1, 2, 3, 8, 9, 10, 11 (mask `0x90e`
+/// plus 9..10). It gates every negation pool, Ward and Absorb as well as the dodges.
 pub fn is_dodgeable_source(source: DamageSource) -> bool {
     matches!(
         source,
@@ -6804,5 +6810,54 @@ mod absorb_fraction_tests {
             "Absorb eats physical, and the excess still lands"
         );
         assert!((r.heal - 50.0).abs() < 1e-3, "and heals back what it ate");
+    }
+
+    /// Report #747: every negation pool is gated by `Damage$$IsBlockable@0x1bd4cc8`
+    /// in retail — Absorb (`NegateDamage@0x1e911f4`), Ward and Spellbreaker
+    /// (`AbilityDoWard$$AbsorbDamage@0x1e9afdc`), the storm armors
+    /// (`AbilityDoStormArmor$$ResolveMitigation@0x1e9a49c`) and the dodges. A status
+    /// tick, a trap, a Revenge or an area effect is not blockable, so it passes
+    /// through and costs the pool nothing.
+    #[test]
+    fn report_747_no_pool_negates_unblockable_damage() {
+        let now = Instant::now();
+        for source in [
+            DamageNegationSource::Absorb,
+            DamageNegationSource::Ward,
+            DamageNegationSource::Dodge,
+        ] {
+            let mut f = Fighter::new(0, 1, loadout::starter(), now);
+            f.negation_pools.push(NegationPool {
+                source,
+                remaining: 50.0,
+                expires_at: now + std::time::Duration::from_secs(60),
+                restoration_factor: 1.0,
+                absorb_fraction: 1.0,
+                elemental_only: false,
+                consumes_overflow: false,
+                on_absorb_restore: (0.0, 0.0, 0.0),
+                dodge_started_at: None,
+                dodge_status_expires_at: None,
+                dodge_effectiveness: 1.0,
+                bypass_types: &[],
+                breaks_into_stagger: false,
+            });
+            for ds in [
+                DamageSource::StatusEffect,
+                DamageSource::Trap,
+                DamageSource::Revenge,
+                DamageSource::AreaEffect,
+            ] {
+                let mut c = vec![(DamageType::Frost, 30.0)];
+                let r = f.apply_negation_pools_for_source(ds, &mut c, now);
+                assert_eq!(c[0].1, 30.0, "{source:?} must not eat {ds:?}");
+                assert!(!r.negated && r.heal == 0.0, "{source:?} vs {ds:?}");
+                assert_eq!(f.negation_pools[0].remaining, 50.0, "{source:?} vs {ds:?}");
+            }
+            // Control: a Spell is blockable and is eaten.
+            let mut c = vec![(DamageType::Frost, 30.0)];
+            f.apply_negation_pools_for_source(DamageSource::Spell, &mut c, now);
+            assert_eq!(c[0].1, 0.0, "{source:?} eats a Spell");
+        }
     }
 }
