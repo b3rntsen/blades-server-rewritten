@@ -4675,6 +4675,7 @@ mod physical_mitigation_711 {
     const MATCHING_SET: &str = "3dcb91c5-2279-4003-b6a6-53eac6fb86c8";
     const RESIST_SLASHING: &str = "d12b80eb-1c2e-42a3-b939-b92e308f1b22";
     const PHYSICAL_MERCY: &str = "10f57d40-98e9-4181-972b-d654f81afc27";
+    const COMBAT_FOCUS: &str = "e0b549c8-a686-49d4-a800-4661fff73e1d";
 
     const HELMET: &str = "a0c419d0-613c-44fe-91a3-6e48f88e01cc"; // Daedric Mail, 118.8
     const CUIRASS: &str = "769fdae8-2341-494f-931e-40d8a4468286"; // 207.9
@@ -4837,6 +4838,36 @@ mod physical_mitigation_711 {
             161.18 + 66.98,
             "M",
         );
+    }
+
+    /// J: Combat Focus rank 10 (31.05) adds to every type while the DEFENDER is
+    /// performing a maneuver (`CombatFocusPerk$$GetResistanceBonus@0x1A5AA60`).
+    #[test]
+    fn combat_focus_adds_physical_resistance_during_a_maneuver() {
+        let mut lo = daedric(true, true);
+        lo.perks.combat_focus = gamedata::ability_rank_clamped(COMBAT_FOCUS, 10)
+            .and_then(|r| r.get(gamedata::AbilityField::BonusValue))
+            .unwrap();
+        close(lo.perks.combat_focus, 31.05, "Combat Focus r10");
+        let now = Instant::now();
+        let mut target = Fighter::new(1, 2, lo, now);
+        let hit = |t: &Fighter| {
+            let mut comps = SWORD.to_vec();
+            mitigate_components(
+                &super::starter(),
+                t,
+                DamageSource::Attack,
+                ActiveSide::Right,
+                ActiveSide::Right,
+                &mut comps,
+                now,
+                1.0,
+            )
+            .total
+        };
+        close(hit(&target), 161.18, "J idle");
+        target.maneuver_state_until = Some(now + std::time::Duration::from_secs(1));
+        close(hit(&target), 130.13, "J during a maneuver");
     }
 
     /// I: Physical Mercy on the cuirass and necklace (Synergy 25 %) adds 63.0 to
