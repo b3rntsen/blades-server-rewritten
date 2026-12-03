@@ -532,7 +532,7 @@ fn run_cell(cast: &Cast<'_>, defender: &Loadout, state: &DefenderState) -> Cell 
     if state.ward {
         let rank = rank_of(defender, gamedata::ids::WARD);
         if rank > 0 {
-            resolve::apply_ward(&mut combat, 1, rank, now);
+            resolve::apply_ward(&mut combat, 1, rank, now, 1.0);
         }
     }
     if state.potion {
