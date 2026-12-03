@@ -770,11 +770,11 @@ fn apply_enchant_with_rating_and_multiplier(
         }
         "FortifyStaminaRegenerationPropertyLogic" => lo.stamina_regen += magnitude,
         "FortifyStaminaRegenerationMaterialPropertyLogic" => {
-            lo.stamina_regen += material_magnitude(magnitude, item_rating)
+            lo.stamina_regen += material_magnitude(material_regen_xvalue(tier), item_rating)
         }
         "FortifyMagickaRegenerationPropertyLogic" => lo.magicka_regen += magnitude,
         "FortifyMagickaRegenerationMaterialPropertyLogic" => {
-            lo.magicka_regen += material_magnitude(magnitude, item_rating)
+            lo.magicka_regen += material_magnitude(material_regen_xvalue(tier), item_rating)
         }
 
         // Savior's Hide: "+{0} Health regeneration per second while Health is
@@ -1339,6 +1339,26 @@ fn push_shield_ravage(lo: &mut Loadout, ty: DamageType, magnitude: f32) {
 
 fn push_enchant(lo: &mut Loadout, ty: DamageType, tier: u8) {
     lo.enchants.push((ty, tier));
+}
+
+/// `_xValueByTier[tier]` of the two regeneration MATERIAL families
+/// (`FortifyStamina/MagickaRegenerationMaterialPropertyLogic`), report #709.
+///
+/// Both ship 81 entries (`property_logic_static.json`): 0.035 for tiers 0-30,
+/// 0.053 for 31-40, 0.07 for 41-70 and 0.106 for 71-80, and
+/// `StandardItemPropertyStaticData.GetXValueForTier@0x1d534bc` indexes that array by
+/// the property's own tier. The generated `ENCHANT_MAGNITUDES` row keeps only
+/// entries 0..=10, so every template tier read 0.035. The tier is how the data
+/// tells a regeneration-only piece (Elven, Hide: tiers 41-70; their shields 71-80)
+/// from one that also carries a resistance (Dark Seducer, Glass, Chitin: 0-30;
+/// their shields 31-40).
+fn material_regen_xvalue(tier: u8) -> f32 {
+    match tier {
+        0..=30 => 0.035,
+        31..=40 => 0.053,
+        41..=70 => 0.07,
+        _ => 0.106,
+    }
 }
 
 fn material_magnitude(magnitude: f32, item_rating: Option<f32>) -> f32 {
@@ -3695,10 +3715,12 @@ mod report_259_material_regen_tests {
             ]),
         );
 
-        // Material Fortify Magicka Regeneration ships 0.035 per rating point.
+        // Material Fortify Magicka Regeneration ships `_xValueByTier[tier]` per
+        // rating point (#709): the tier-6 Elven armour carries tiers 46-66 (0.07),
+        // the tier-6 Elven Shield tier 76 (0.106).
         // Tier-6 Elven armour base ratings: 75.6 + 132.3 + 53.55 + 53.55.
         // Tier-6 Elven Shield at tempering 10 uses the shipped block temper row: 270.
-        let expected = (75.6 + 132.3 + 53.55 + 53.55 + 270.0) * 0.035;
+        let expected = (75.6 + 132.3 + 53.55 + 53.55) * 0.07 + 270.0 * 0.106;
         assert!(
             close(lo.magicka_regen, expected),
             "expected {expected}, got {}",
@@ -4640,6 +4662,272 @@ pub(crate) mod fortify_primary_on_every_item {
                 - 1.2)
                 .abs()
                 < 1e-6
+        );
+    }
+}
+
+/// Report #709 (Enchantment Synergy audit, part 05): the material ("innate")
+/// properties of light armour and light shields, Divine (tier-10, set 20) pieces
+/// included, next to rolled enchantments.
+///
+/// A material property is `_propertyType` 2. `GetRawXValue@0x24d0ae4` returns
+/// `GetXValueForTier(tier) × the piece's rating` (armour: template `armorRating`
+/// +0x110 or the temper row's +0x18; shield: its block rating), and
+/// `GetXValueMultiplier@0x24d0d2c` returns 1.0 for it before Fortify Primary or
+/// Synergy is added. `GetXValueForTier@0x1d534bc` indexes `_xValueByTier[tier]`
+/// directly. `property_logic_static.json` ships 31 entries (all 0.0667) for every
+/// `Resist*MaterialPropertyLogic`, and 81 for the two regeneration families:
+/// 0.035 for tiers 0-30, 0.053 for 31-40, 0.07 for 41-70, 0.106 for 71-80. The
+/// expected values below are literals from those tables and the template ratings.
+#[cfg(test)]
+mod light_armor_materials_709 {
+    use super::*;
+    use blades_lib::user_data::{
+        Backpack, Item, ItemPropertiesAll, ItemSingleProperty, SingleEquippedItem, Treasury,
+    };
+    use serde_json::json;
+
+    const ENCHANTMENT_SYNERGY: &str = "780b82d1-a371-4454-baea-e18389f315e5";
+    const RESIST_FIRE: &str = "464bedb7-a631-43b6-a2df-f65f089d39da";
+    const RESIST_SLASHING: &str = "d12b80eb-1c2e-42a3-b939-b92e308f1b22";
+    const PHYSICAL_MERCY: &str = "10f57d40-98e9-4181-972b-d654f81afc27";
+    const FORTIFY_PRIMARY: &str = "64a15ab5-f7be-42be-ad25-4a136a4ec62a";
+
+    // Divine (tier 10, armour set 20) light pieces.
+    const DAEDRIC_MAIL_HELMET: &str = "a0c419d0-613c-44fe-91a3-6e48f88e01cc"; // 118.8
+    const DAEDRIC_MAIL_ARMOR: &str = "769fdae8-2341-494f-931e-40d8a4468286"; // 207.9
+    const DAEDRIC_MAIL_BOOTS: &str = "919009b4-e38c-408b-a972-b873831204bf"; // 84.15
+    const DAEDRIC_MAIL_GAUNTLETS: &str = "9586ac2b-5ee1-4377-ae08-04bb61edfba7"; // 84.15
+    const ELVEN_HELMET: &str = "4079609b-9692-4742-aab7-6701d9b34d97"; // 118.8, tier 60
+    const ELVEN_ARMOR: &str = "5c1d2998-2544-4969-be3e-38171ebdb093"; // 207.9, tier 50
+    const ELVEN_BOOTS: &str = "49698526-0c8f-4cd7-bab4-f5c802cbf6ad"; // 84.15, tier 70
+    const ELVEN_GAUNTLETS: &str = "e7be6731-5db2-48d7-8072-8bfbf923b25f"; // 84.15, tier 70
+    const HIDE_HELMET: &str = "aa96f1a4-9324-4dc6-83a0-5b24dc1b438a"; // 118.8, tier 60
+    const DARK_SEDUCER_HELMET: &str = "0c2869fb-3a95-45c6-8dcc-706d43f0fab0"; // 118.8, tier 20
+    const DARK_SEDUCER_ARMOR: &str = "1063c3f9-1bbf-4962-b80d-fb9832075c1c"; // 207.9, tier 10
+    const ELVEN_SHIELD: &str = "616b64ef-4184-4efb-af55-1a3f122431dc"; // 247.5, tier 80
+    const GLASS_SHIELD: &str = "33ffc2ba-10d7-4f2a-9c1c-1dd9667334d6"; // 247.5, tier 40
+    const NECKLACE: &str = "54a7fc91-93e7-4908-a29a-0667d0b07179";
+
+    const MATERIAL_RESIST: f32 = 0.0667;
+
+    fn item(template: &str, enchants: &[(&str, u64)]) -> Item {
+        Item {
+            item_template_id: Uuid::parse_str(template).unwrap(),
+            tempering_level: 0,
+            durability: 75.0,
+            grade: None,
+            arcane_tier: None,
+            properties: ItemPropertiesAll {
+                enchanting: enchants
+                    .iter()
+                    .map(|(id, tier)| ItemSingleProperty {
+                        id: Uuid::parse_str(id).unwrap(),
+                        tier: *tier,
+                    })
+                    .collect(),
+                grading: vec![],
+            },
+        }
+    }
+
+    fn wear(items: Vec<Item>, synergy_rank: u8) -> Loadout {
+        let mut lo = blades_lib::user_data::Loadout::default();
+        for (i, item) in items.into_iter().enumerate() {
+            let slot = Uuid::from_u128(0x7090 + i as u128);
+            lo.equipped_items.0.insert(
+                slot,
+                SingleEquippedItem {
+                    id: Uuid::from_u128(0x7190 + i as u128),
+                    slot,
+                    item,
+                },
+            );
+        }
+        let inventory = CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: lo,
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        let learned = if synergy_rank > 0 {
+            json!({ ENCHANTMENT_SYNERGY: synergy_rank })
+        } else {
+            json!({})
+        };
+        let character = CompleteCharacter {
+            level: 50,
+            equipped_abilities: Value::Null,
+            abilities: learned,
+            ..Default::default()
+        };
+        from_character(&character, &inventory)
+    }
+
+    fn resist(lo: &Loadout, ty: DamageType) -> f32 {
+        lo.resistances
+            .iter()
+            .filter(|(t, _)| *t == ty)
+            .map(|(_, v)| *v)
+            .sum()
+    }
+
+    fn assert_close(got: f32, want: f32, what: &str) {
+        assert!((got - want).abs() < 0.01, "{what}: got {got}, want {want}");
+    }
+
+    // ---- regeneration materials: the tier selects the xValue ----------------
+
+    #[test]
+    fn elven_set_regenerates_at_the_tier_50_to_70_rate() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[]),
+                item(ELVEN_ARMOR, &[]),
+                item(ELVEN_BOOTS, &[]),
+                item(ELVEN_GAUNTLETS, &[]),
+            ],
+            0,
+        );
+        assert_close(
+            lo.magicka_regen,
+            (118.8 + 207.9 + 84.15 + 84.15) * 0.07,
+            "Elven Magicka regeneration",
+        );
+    }
+
+    #[test]
+    fn hide_helmet_regenerates_stamina_at_the_tier_60_rate() {
+        let lo = wear(vec![item(HIDE_HELMET, &[])], 0);
+        assert_close(lo.stamina_regen, 118.8 * 0.07, "Hide Stamina regeneration");
+    }
+
+    #[test]
+    fn control_dark_seducer_regeneration_stays_at_the_tier_10_to_30_rate() {
+        // Dark Seducer carries regeneration AND a resistance, at tiers 10/20.
+        let lo = wear(
+            vec![item(DARK_SEDUCER_HELMET, &[]), item(DARK_SEDUCER_ARMOR, &[])],
+            0,
+        );
+        assert_close(lo.stamina_regen, (118.8 + 207.9) * 0.035, "Dark Seducer Stamina");
+        assert_close(
+            resist(&lo, DamageType::Poison),
+            (118.8 + 207.9) * MATERIAL_RESIST,
+            "Dark Seducer Poison resistance",
+        );
+    }
+
+    #[test]
+    fn light_shields_regenerate_at_their_own_tier_rate() {
+        let elven = wear(vec![item(ELVEN_SHIELD, &[])], 0);
+        assert_close(elven.magicka_regen, 247.5 * 0.106, "Elven Shield, tier 80");
+        let glass = wear(vec![item(GLASS_SHIELD, &[])], 0);
+        assert_close(glass.stamina_regen, 247.5 * 0.053, "Glass Shield, tier 40");
+    }
+
+    #[test]
+    fn material_regeneration_never_takes_synergy_or_fortify_primary() {
+        let set = || {
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_PRIMARY, 10)]),
+                item(ELVEN_ARMOR, &[]),
+            ]
+        };
+        assert_close(
+            wear(set(), 7).magicka_regen,
+            (118.8 + 207.9) * 0.07,
+            "same id on two items, rank 7, Fortify Primary on one",
+        );
+    }
+
+    // ---- resistance materials --------------------------------------------
+
+    #[test]
+    fn matching_material_resistances_add_per_piece_without_synergy() {
+        let set = || {
+            vec![
+                item(DAEDRIC_MAIL_HELMET, &[]),
+                item(DAEDRIC_MAIL_ARMOR, &[]),
+                item(DAEDRIC_MAIL_BOOTS, &[]),
+                item(DAEDRIC_MAIL_GAUNTLETS, &[]),
+            ]
+        };
+        let rating = 118.8 + 207.9 + 84.15 + 84.15;
+        for rank in [0, 7] {
+            let lo = wear(set(), rank);
+            assert_close(resist(&lo, DamageType::Fire), rating * MATERIAL_RESIST, "Fire");
+            assert_close(
+                resist(&lo, DamageType::Slashing),
+                rating * MATERIAL_RESIST,
+                "Slashing",
+            );
+        }
+    }
+
+    #[test]
+    fn material_and_enchanted_resist_fire_add_but_do_not_match() {
+        // One Resist Fire enchant beside material Fire on two pieces: different
+        // property ids, so no Synergy.
+        let lo = wear(
+            vec![
+                item(DAEDRIC_MAIL_HELMET, &[(RESIST_FIRE, 10)]),
+                item(DAEDRIC_MAIL_BOOTS, &[]),
+            ],
+            7,
+        );
+        assert_close(
+            resist(&lo, DamageType::Fire),
+            (118.8 + 84.15) * MATERIAL_RESIST + 67.2,
+            "material + lone Resist Fire",
+        );
+    }
+
+    #[test]
+    fn two_enchanted_resist_fire_take_synergy_and_the_material_does_not() {
+        let lo = wear(
+            vec![
+                item(DAEDRIC_MAIL_HELMET, &[(RESIST_FIRE, 10), (FORTIFY_PRIMARY, 10)]),
+                item(DAEDRIC_MAIL_BOOTS, &[(RESIST_FIRE, 10)]),
+            ],
+            7,
+        );
+        assert_close(
+            resist(&lo, DamageType::Fire),
+            (118.8 + 84.15) * MATERIAL_RESIST + 67.2 * 1.40 + 67.2 * 1.25,
+            "material + two Resist Fire (FP on the helmet)",
+        );
+    }
+
+    #[test]
+    fn material_slashing_and_a_secondary_resist_slashing_add() {
+        let lo = wear(
+            vec![item(DAEDRIC_MAIL_ARMOR, &[(RESIST_SLASHING, 10), (FORTIFY_PRIMARY, 10)])],
+            7,
+        );
+        // A secondary: Fortify Primary does not raise it; a lone copy, no Synergy.
+        assert_close(
+            resist(&lo, DamageType::Slashing),
+            207.9 * MATERIAL_RESIST + 16.8,
+            "material + Resist Slashing",
+        );
+    }
+
+    #[test]
+    fn necklace_mercy_sits_beside_the_material_resistance() {
+        let lo = wear(
+            vec![
+                item(DAEDRIC_MAIL_ARMOR, &[(PHYSICAL_MERCY, 10)]),
+                item(NECKLACE, &[(PHYSICAL_MERCY, 10)]),
+            ],
+            7,
+        );
+        assert_close(lo.mercy_physical, 2.0 * 25.2 * 1.25, "Physical Mercy x2");
+        assert_close(
+            resist(&lo, DamageType::Slashing),
+            207.9 * MATERIAL_RESIST,
+            "material Slashing unchanged by Mercy",
         );
     }
 }
