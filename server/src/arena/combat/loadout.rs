@@ -4643,3 +4643,260 @@ pub(crate) mod fortify_primary_on_every_item {
         );
     }
 }
+
+/// Report #708 (Enchantment Synergy audit, part 04): the ARMOUR pool — helmet,
+/// cuirass and boots carry Fortify Health/Stamina/Magicka and Resist
+/// Fire/Frost/Shock/Poison as primaries, and Fortify Healing, Physical/Elemental
+/// Mercy, Resist Slashing/Cleaving/Bashing, Resist Spells and Shorten Elemental
+/// Statuses as secondaries (`deploy/static/enchanting.json` recipes for slots
+/// 1/3/7; `SecondaryEnchantmentEffectDataList` in the APK). Every one of their
+/// bonus instances reads `ItemPropertyBonusInstance.GetXValue@0x24d0a84`, i.e.
+/// `raw × (1 + Σ Fortify Primary on the item [primaries only] + Synergy if the
+/// same property id is on 2+ equipped items)`; a material property
+/// (`_propertyType` 2) returns 1.0 from `GetXValueMultiplier@0x24d0d2c` before
+/// either is added. Expected values are literals from the shipped tier tables.
+#[cfg(test)]
+mod armor_synergy_708 {
+    use super::*;
+    use blades_lib::user_data::{
+        Backpack, Item, ItemPropertiesAll, ItemSingleProperty, SingleEquippedItem, Treasury,
+    };
+    use serde_json::json;
+
+    const ENCHANTMENT_SYNERGY: &str = "780b82d1-a371-4454-baea-e18389f315e5";
+    const FORTIFY_HEALTH: &str = "b4de8d1b-d8a1-4575-8517-c1e5800a7525";
+    const FORTIFY_STAMINA: &str = "3335b921-b380-4144-8414-06832e29b011";
+    const RESIST_FIRE: &str = "464bedb7-a631-43b6-a2df-f65f089d39da";
+    const RESIST_SPELLS: &str = "33f866a5-f2f5-46af-ac13-fa5f02bedfbf";
+    const RESIST_SLASHING: &str = "d12b80eb-1c2e-42a3-b939-b92e308f1b22";
+    const PHYSICAL_MERCY: &str = "10f57d40-98e9-4181-972b-d654f81afc27";
+    const ELEMENTAL_MERCY: &str = "d8638848-d706-4ddd-b096-2a56e7696436";
+    const FORTIFY_HEALING: &str = "c02cf339-2c63-4456-bdd1-f4ad1e25bf3f";
+    const SHORTEN_ELEMENTAL: &str = "5d3eb782-7789-4f28-81b8-3b547f6633ea";
+    const FORTIFY_PRIMARY: &str = "64a15ab5-f7be-42be-ad25-4a136a4ec62a";
+
+    const ELVEN_HELMET: &str = "9dd7847c-47c5-41ec-9348-cadbbfe9eb3d";
+    const ELVEN_ARMOR: &str = "c27073f5-a144-4c3a-a950-ad207e6ba94b";
+    const ELVEN_BOOTS: &str = "c3ef8fda-5698-468e-9553-7a84f8cd9418";
+    const NECKLACE: &str = "54a7fc91-93e7-4908-a29a-0667d0b07179";
+    const PALADINS_HELMET: &str = "0c39d0f3-79c8-4e58-b435-3622a42e4d3d";
+    const PALADINS_MAIL: &str = "2fee3aa3-7ce8-4f28-85fc-bc03bf467bea";
+    const BOOTS_OF_DISPERSION: &str = "21a977f0-1382-4956-a7ce-afe9bb8f0fe7";
+    const GOLDEN_CHAMPIONS_HELM: &str = "e8ed4e66-2957-431e-a0a5-810ad443a88c";
+
+    fn item(template: &str, enchants: &[(&str, u64)]) -> Item {
+        Item {
+            item_template_id: Uuid::parse_str(template).unwrap(),
+            tempering_level: 0,
+            durability: 75.0,
+            grade: None,
+            arcane_tier: None,
+            properties: ItemPropertiesAll {
+                enchanting: enchants
+                    .iter()
+                    .map(|(id, tier)| ItemSingleProperty {
+                        id: Uuid::parse_str(id).unwrap(),
+                        tier: *tier,
+                    })
+                    .collect(),
+                grading: vec![],
+            },
+        }
+    }
+
+    fn wear(items: Vec<Item>, synergy_rank: u8) -> Loadout {
+        let mut lo = blades_lib::user_data::Loadout::default();
+        for (i, item) in items.into_iter().enumerate() {
+            let slot = Uuid::from_u128(1000 + i as u128);
+            lo.equipped_items.0.insert(
+                slot,
+                SingleEquippedItem {
+                    id: Uuid::from_u128(2000 + i as u128),
+                    slot,
+                    item,
+                },
+            );
+        }
+        let inventory = CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: lo,
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        let learned = if synergy_rank > 0 {
+            json!({ ENCHANTMENT_SYNERGY: synergy_rank })
+        } else {
+            json!({})
+        };
+        let character = CompleteCharacter {
+            level: 50,
+            equipped_abilities: Value::Null,
+            abilities: learned,
+            ..Default::default()
+        };
+        from_character(&character, &inventory)
+    }
+
+    fn resist(lo: &Loadout, ty: DamageType) -> f32 {
+        lo.resistances
+            .iter()
+            .filter(|(t, _)| *t == ty)
+            .map(|(_, v)| *v)
+            .sum()
+    }
+
+    fn assert_close(got: f32, want: f32, what: &str) {
+        assert!((got - want).abs() < 0.01, "{what}: got {got}, want {want}");
+    }
+
+    #[test]
+    fn fortify_health_mixed_tiers_stack_with_synergy() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_HEALTH, 10)]),
+                item(ELVEN_ARMOR, &[(FORTIFY_HEALTH, 6)]),
+            ],
+            7,
+        );
+        assert_close(lo.perks.enchantment_synergy, 0.25, "Synergy rank 7");
+        assert_close(lo.max_health_bonus, (110.64 + 85.31) * 1.25, "Fortify Health");
+    }
+
+    #[test]
+    fn fortify_health_without_the_perk_is_the_raw_sum() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_HEALTH, 10)]),
+                item(ELVEN_ARMOR, &[(FORTIFY_HEALTH, 10)]),
+            ],
+            0,
+        );
+        assert_close(lo.max_health_bonus, 2.0 * 110.64, "no perk");
+    }
+
+    #[test]
+    fn fortify_primary_raises_only_its_own_piece() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_HEALTH, 10), (FORTIFY_PRIMARY, 10)]),
+                item(ELVEN_ARMOR, &[(FORTIFY_HEALTH, 10)]),
+            ],
+            7,
+        );
+        assert_close(
+            lo.max_health_bonus,
+            110.64 * 1.40 + 110.64 * 1.25,
+            "FP + Synergy on the helmet, Synergy on the cuirass",
+        );
+    }
+
+    #[test]
+    fn fortify_stamina_two_pieces() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_STAMINA, 10)]),
+                item(ELVEN_BOOTS, &[(FORTIFY_STAMINA, 10)]),
+            ],
+            7,
+        );
+        assert_close(lo.max_stamina_bonus, 2.0 * 138.33 * 1.25, "Fortify Stamina");
+    }
+
+    #[test]
+    fn three_resist_fire_pieces_rank_2() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(RESIST_FIRE, 10)]),
+                item(ELVEN_ARMOR, &[(RESIST_FIRE, 10)]),
+                item(ELVEN_BOOTS, &[(RESIST_FIRE, 10)]),
+            ],
+            2,
+        );
+        assert_close(lo.perks.enchantment_synergy, 0.10, "Synergy rank 2");
+        // Elven armour carries no material fire resistance.
+        assert_close(resist(&lo, DamageType::Fire), 3.0 * 67.2 * 1.10, "Resist Fire");
+    }
+
+    #[test]
+    fn different_physical_resists_do_not_match() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(RESIST_SPELLS, 10)]),
+                item(ELVEN_BOOTS, &[(RESIST_SLASHING, 10)]),
+            ],
+            7,
+        );
+        assert_close(resist(&lo, DamageType::None), 16.8, "lone Resist Spells");
+        let slashing_material = resist(
+            &wear(vec![item(ELVEN_HELMET, &[]), item(ELVEN_BOOTS, &[])], 7),
+            DamageType::Slashing,
+        );
+        assert_close(
+            resist(&lo, DamageType::Slashing) - slashing_material,
+            16.8,
+            "lone Resist Slashing",
+        );
+    }
+
+    #[test]
+    fn mercy_on_armour_matches_mercy_on_the_necklace() {
+        let lo = wear(
+            vec![
+                item(ELVEN_ARMOR, &[(PHYSICAL_MERCY, 10)]),
+                item(NECKLACE, &[(PHYSICAL_MERCY, 10)]),
+                item(ELVEN_BOOTS, &[(ELEMENTAL_MERCY, 10)]),
+            ],
+            7,
+        );
+        assert_close(lo.mercy_physical, 2.0 * 25.2 * 1.25, "Physical Mercy x2");
+        assert_close(lo.mercy_elemental, 10.08, "lone Elemental Mercy");
+    }
+
+    #[test]
+    fn fortify_healing_and_shorten_elemental_statuses() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_HEALING, 10), (SHORTEN_ELEMENTAL, 10)]),
+                item(ELVEN_ARMOR, &[(FORTIFY_HEALING, 10), (SHORTEN_ELEMENTAL, 10)]),
+                item(ELVEN_BOOTS, &[(SHORTEN_ELEMENTAL, 10), (FORTIFY_PRIMARY, 10)]),
+            ],
+            7,
+        );
+        assert_close(lo.fortify_healing, 2.0 * 16.6 * 1.25, "Fortify Healing");
+        // A secondary: the boots' Fortify Primary does not raise it.
+        assert_close(lo.status_shorten, 3.0 * 0.15 * 1.25, "Shorten Elemental");
+    }
+
+    #[test]
+    fn paladin_artifacts_synergise_all_three_properties() {
+        let lo = wear(
+            vec![item(PALADINS_HELMET, &[]), item(PALADINS_MAIL, &[])],
+            7,
+        );
+        assert_close(lo.max_health_bonus, 2.0 * 110.64 * 1.25, "Fortify Health");
+        assert_close(resist(&lo, DamageType::None), 2.0 * 16.8 * 1.25, "Resist Spells");
+        assert_close(lo.mercy_physical, 2.0 * 25.2 * 1.25, "Physical Mercy");
+    }
+
+    #[test]
+    fn material_resistance_never_takes_synergy() {
+        // Both carry `Material Resist Shock` (01842871-…): same property id, two
+        // items, but `_propertyType` 2.
+        let set = || {
+            vec![
+                item(BOOTS_OF_DISPERSION, &[]),
+                item(GOLDEN_CHAMPIONS_HELM, &[]),
+            ]
+        };
+        let with = wear(set(), 7);
+        let without = wear(set(), 0);
+        assert_close(
+            resist(&with, DamageType::Shock),
+            resist(&without, DamageType::Shock),
+            "material Shock resistance with vs without Synergy",
+        );
+        assert!(resist(&with, DamageType::Shock) > 67.2, "material part present");
+    }
+}
