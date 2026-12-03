@@ -959,6 +959,12 @@ pub async fn claim_global_gift(
                         },
                     );
 
+                    // An artifact is unique (#705): drop a copy the character already holds
+                    // before the reward is applied and echoed.
+                    blades_lib::economy::strip_duplicate_artifacts(
+                        &mut reward,
+                        &entry.inventory.0.item_templates(),
+                    );
                     let mut tracker = InventoryChangeTracker::default();
                     apply_reward(
                         &reward,
@@ -1053,11 +1059,14 @@ pub async fn claim_global_gift(
                     }
                     let def = crate::arena::trophy_track::gift_def(gift_id, &globals.static_data.global_shop_grants)
                         .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
-                    let reward = gifts::build_gift_reward(
+                    let mut reward = gifts::build_gift_reward(
                         &def,
                         &globals.game_data.items_template,
                         &globals.repair_data,
                     );
+                    // An artifact is unique (#705): drop a copy the character already holds
+                    // before the reward is applied and echoed.
+                    blades_lib::economy::strip_duplicate_artifacts(&mut reward, &entry.inventory.0.item_templates());
                     let mut tracker = InventoryChangeTracker::default();
                     apply_reward(
                         &reward,
@@ -1144,6 +1153,9 @@ pub async fn claim_global_gift(
                     for item in &mut reward.items {
                         item.id = Uuid::new_v4();
                     }
+                    // An artifact is unique (#705): drop a copy the character already holds
+                    // before the reward is applied and echoed.
+                    blades_lib::economy::strip_duplicate_artifacts(&mut reward, &entry.inventory.0.item_templates());
                     // An arena event's gift (tracker #526) carries the event's
                     // backpack rule: gear fills at most 95 % of the backpack and
                     // the rest is paid from the end of the event, as room allows.
@@ -1250,12 +1262,15 @@ pub async fn claim_global_gift(
                             .await
                             .map_err(|_| BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))?
                     };
-                    let (reward, still_owed) =
+                    let (mut reward, still_owed) =
                         pay_deferred_gear(&mut entry, now, &globals.repair_data, Uuid::new_v4);
                     if reward.items.is_empty() {
                         // Nothing due yet, or no room: nothing changes.
                         return Err(map_gift_err(GiftError::NotActive));
                     }
+                    // An artifact is unique (#705): drop a copy the character already holds
+                    // before the reward is applied and echoed.
+                    blades_lib::economy::strip_duplicate_artifacts(&mut reward, &entry.inventory.0.item_templates());
                     let mut tracker = InventoryChangeTracker::default();
                     apply_reward(
                         &reward,
@@ -1358,6 +1373,12 @@ pub async fn claim_global_gift(
             for item in &mut reward.items {
                 item.id = Uuid::new_v4();
             }
+            // An artifact is unique (#705): drop a copy the character already holds
+            // before the reward is applied and echoed.
+            blades_lib::economy::strip_duplicate_artifacts(
+                &mut reward,
+                &entry.inventory.0.item_templates(),
+            );
             // A gift with a backpack rule grants only the gear that fits and
             // files the rest on the character (tracker #499).
             let held = cap_claimed_gear(&mut reward, gift_id, &mut entry);

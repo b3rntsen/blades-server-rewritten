@@ -297,6 +297,36 @@ impl RewardGrant {
     }
 }
 
+/// Remove from `reward` every artifact the character already holds (`held`: its
+/// backpack and loadout templates, [`CompleteInventory::item_templates`]) and every
+/// second copy the grant itself names, returning the templates removed (#705).
+///
+/// An artifact is unique (the APK's `Item.Tag.Artifact`, 24 templates). Retail never
+/// let a character own two: its loot swaps a held artifact for a fallback piece
+/// (`LootEnhancementData._artifactFallbackRarityLevel`) and its store refuses an
+/// offer that would duplicate one (`IInAppPurchaseStoreItem.ContainsDuplicateArtifact`).
+/// The chest and store-chest rolls already apply the fallback ([`crate::features::store_bundles`]);
+/// this is the rule for every other grant. Call it before the reward is echoed to
+/// the client so the response lists only what lands; [`apply_reward`] applies the
+/// same rule regardless, as the last line of defence.
+pub fn strip_duplicate_artifacts(
+    reward: &mut RewardGrant,
+    held: &std::collections::HashSet<Uuid>,
+) -> Vec<Uuid> {
+    use crate::features::store_bundles::is_artifact;
+    let mut seen = held.clone();
+    let mut removed = Vec::new();
+    reward.items.retain(|ri| {
+        let template = ri.item.item_template_id;
+        if !is_artifact(&template) || seen.insert(template) {
+            return true;
+        }
+        removed.push(template);
+        false
+    });
+    removed
+}
+
 /// Apply a reward to a player: credit currencies, grant stackables and instanced
 /// items into the backpack, and add character XP. Records every touched item in
 /// `tracker` so the caller's `generate_client_update` emits the diff. Does **not**
@@ -316,7 +346,20 @@ pub fn apply_reward(
         inventory.backpack.stackable_items.add(*template, *count);
         tracker.modified_backpack.stackable_items.insert(*template);
     }
+    // An artifact is unique (#705): a copy of one the character already holds,
+    // or a second copy in this same grant, is never added.
+    let mut held_artifacts: std::collections::HashSet<Uuid> = inventory
+        .item_templates()
+        .into_iter()
+        .filter(crate::features::store_bundles::is_artifact)
+        .collect();
     for ri in &reward.items {
+        let template = ri.item.item_template_id;
+        if crate::features::store_bundles::is_artifact(&template)
+            && !held_artifacts.insert(template)
+        {
+            continue;
+        }
         inventory.backpack.items.0.insert(ri.id, ri.item.clone());
         tracker.modified_backpack.items.insert(ri.id);
     }
@@ -583,6 +626,119 @@ mod tests {
                 .contains(&material)
         );
         assert!(tracker.modified_backpack.items.contains(&instanced));
+    }
+
+    /// #705 (Wuuthrad): an artifact is unique. Every grant funnels through
+    /// `apply_reward`, so a second copy is refused there whatever path produced it
+    /// (a gift naming an artifact the character holds, a merchant bundle, ...).
+    const EBONY_MAIL: Uuid = Uuid::from_u128(0xdef810af_e9f5_4e23_9247_1edf391d82e1);
+
+    #[test]
+    fn apply_reward_never_grants_a_second_copy_of_an_artifact() {
+        let mut w = CompleteWallet::default();
+        let mut ch = CompleteCharacter::default();
+        let held = Uuid::from_u128(0xA);
+        let (dup, fresh) = (Uuid::from_u128(0xB), Uuid::from_u128(0xC));
+        let mut inv = empty_inventory();
+        inv.backpack.items.0.insert(held, item(EBONY_MAIL));
+        let mut tracker = InventoryChangeTracker::default();
+        let reward = RewardGrant {
+            items: vec![RewardItem {
+                id: dup,
+                item: item(EBONY_MAIL),
+            }],
+            ..Default::default()
+        };
+        apply_reward(&reward, &mut w, &mut inv, &mut ch, &mut tracker);
+        assert!(
+            !inv.backpack.items.0.contains_key(&dup),
+            "a held artifact is not granted again"
+        );
+        assert!(!tracker.modified_backpack.items.contains(&dup));
+
+        // Worn counts as held, and two copies in one grant land once.
+        let mut inv = empty_inventory();
+        inv.loadout.equipped_items.0.insert(
+            Uuid::from_u128(0x5107),
+            crate::user_data::SingleEquippedItem {
+                id: held,
+                slot: Uuid::from_u128(0x5107),
+                item: item(EBONY_MAIL),
+            },
+        );
+        apply_reward(&reward, &mut w, &mut inv, &mut ch, &mut tracker);
+        assert!(
+            inv.backpack.items.0.is_empty(),
+            "a worn artifact is not granted again"
+        );
+
+        let mut inv = empty_inventory();
+        let twice = RewardGrant {
+            items: vec![
+                RewardItem {
+                    id: dup,
+                    item: item(EBONY_MAIL),
+                },
+                RewardItem {
+                    id: fresh,
+                    item: item(EBONY_MAIL),
+                },
+            ],
+            ..Default::default()
+        };
+        apply_reward(&twice, &mut w, &mut inv, &mut ch, &mut tracker);
+        assert_eq!(
+            inv.backpack.items.0.len(),
+            1,
+            "one copy from a grant naming two"
+        );
+    }
+
+    #[test]
+    fn strip_duplicate_artifacts_keeps_ordinary_gear() {
+        let ordinary = Uuid::from_u128(0x3333);
+        let mut reward = RewardGrant {
+            items: vec![
+                RewardItem {
+                    id: Uuid::from_u128(1),
+                    item: item(ordinary),
+                },
+                RewardItem {
+                    id: Uuid::from_u128(2),
+                    item: item(ordinary),
+                },
+                RewardItem {
+                    id: Uuid::from_u128(3),
+                    item: item(EBONY_MAIL),
+                },
+                RewardItem {
+                    id: Uuid::from_u128(4),
+                    item: item(EBONY_MAIL),
+                },
+            ],
+            ..Default::default()
+        };
+        let removed = strip_duplicate_artifacts(&mut reward, &std::collections::HashSet::new());
+        assert_eq!(removed, vec![EBONY_MAIL]);
+        assert_eq!(
+            reward.items.len(),
+            3,
+            "two ordinary pieces and one Ebony Mail"
+        );
+
+        let mut reward = RewardGrant {
+            items: vec![RewardItem {
+                id: Uuid::from_u128(3),
+                item: item(EBONY_MAIL),
+            }],
+            ..Default::default()
+        };
+        let held = std::collections::HashSet::from([EBONY_MAIL]);
+        assert_eq!(
+            strip_duplicate_artifacts(&mut reward, &held),
+            vec![EBONY_MAIL]
+        );
+        assert!(reward.items.is_empty());
     }
 
     #[test]
