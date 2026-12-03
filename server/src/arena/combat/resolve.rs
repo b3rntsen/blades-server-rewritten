@@ -20645,6 +20645,82 @@ mod report_31_high_block_stun {
         }
     }
 
+    /// Report #747: an Absorb (or Ward) shield only negates damage retail calls
+    /// BLOCKABLE. `AbilityDoAbsorb$$NegateDamage@0x1e911f4` returns before touching
+    /// `_remainingAbsorption` unless `Damage$$IsBlockable@0x1bd4cc8` (Attack, Spell,
+    /// WeaponManeuver, ContinuousSpell, EchoWeapon, ContinuousAttack, ShieldManeuver)
+    /// holds; `AbilityDoWard$$AbsorbDamage@0x1e9afdc` opens with the same call. So a
+    /// Revenge retaliation passes straight through and leaves the pool for the spell
+    /// the shield was cast against. Retail s503: a 123.5 Frost Revenge landed in full
+    /// on an Absorbing avatar, and the ShieldManeuver hit after it is what broke the
+    /// shield. Ours used to spend the pool on the Revenge.
+    #[test]
+    fn report_747_absorb_lets_revenge_through_and_keeps_its_pool() {
+        use super::super::state::{DamageSource, DamageType};
+        let now = Instant::now();
+        let hit = |source: DamageSource, components: Vec<(DamageType, f32)>| ResolvedDamage {
+            source,
+            active_side: ActiveSide::None,
+            flags: flags::SHOW_DAMAGE | flags::HAS_ATTACKER,
+            total: components.iter().map(|(_, v)| *v).sum(),
+            pre_mitigation_components: components.clone(),
+            raw_components: components.clone(),
+            components,
+            most_resisted: DamageType::None,
+            negated: false,
+            heal: 0.0,
+            block_physical: 1.0,
+            blocked: false,
+            resistance_scale: 1.0,
+            replay: None,
+        };
+        let pool_of = |c: &MatchCombat| -> f32 {
+            c.fighters[1]
+                .negation_pools
+                .iter()
+                .map(|p| p.remaining.max(0.0))
+                .sum()
+        };
+        let frost = || vec![(DamageType::Frost, 20.0), (DamageType::Stamina, 20.0)];
+
+        let mut c = combat(now, 2);
+        super::apply_absorb(&mut c, 1, 1, now);
+        let full = pool_of(&c);
+        assert!(
+            (full - 30.83).abs() < 1e-2,
+            "Absorb r1 ships 30.83, got {full}"
+        );
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Revenge, frost()), now);
+        assert_eq!(hp - c.fighters[1].health, 20, "Revenge lands in full");
+        assert!(
+            (pool_of(&c) - full).abs() < 1e-3,
+            "and the pool is untouched, got {}",
+            pool_of(&c)
+        );
+        assert!(c.fighters[1].has_absorb(now), "the shield is still up");
+
+        // Control: the same Frost as a Spell is eaten, so the shield is live.
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Spell, frost()), now);
+        assert_eq!(
+            c.fighters[1].health,
+            hp + 20,
+            "a 20 Frost spell is negated whole and healed back (restorationFactor 1)"
+        );
+        assert!((pool_of(&c) - (full - 20.0)).abs() < 1e-3);
+
+        // Ward ships the same gate.
+        let mut c = combat(now, 2);
+        super::apply_ward(&mut c, 1, 1, now);
+        let full = pool_of(&c);
+        assert!(full > 20.0, "Ward r1 pool, got {full}");
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Revenge, frost()), now);
+        assert_eq!(hp - c.fighters[1].health, 20, "Revenge passes a Ward too");
+        assert!((pool_of(&c) - full).abs() < 1e-3);
+    }
+
     /// Two fighters both wearing Revenge must not ping-pong retaliation forever.
     #[test]
     fn revenge_does_not_retaliate_against_revenge() {
