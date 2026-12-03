@@ -2821,8 +2821,22 @@ pub(super) fn apply_ability_impact(
     let target_absorbing =
         target_slot < combat.fighters.len() && combat.fighters[target_slot].has_absorb(now);
     match tag {
-        AbilityTag::Ward => out.extend(apply_ward(combat, sender, level, now)),
-        AbilityTag::Absorb => out.extend(apply_absorb(combat, sender, level, now)),
+        // Both scale by the cast's effectiveness (Maximum Power on a full magicka bar),
+        // as every other spell here does (tracker #706).
+        AbilityTag::Ward => out.extend(apply_ward(
+            combat,
+            sender,
+            level,
+            now,
+            spell_effectiveness_at_cast(combat, sender, magicka_full_at_cast),
+        )),
+        AbilityTag::Absorb => out.extend(apply_absorb(
+            combat,
+            sender,
+            level,
+            now,
+            spell_effectiveness_at_cast(combat, sender, magicka_full_at_cast),
+        )),
         AbilityTag::ResistElements => out.extend(apply_resist_elements(combat, sender, level, now)),
         // A perk is PASSIVE — it is never "cast", so having nothing to do at
         // activation is correct. What was wrong is that nothing read perks
@@ -6338,18 +6352,26 @@ fn apply_dot_ticks(combat: &mut MatchCombat, now: Instant) -> Vec<(usize, Vec<u8
 /// both players. The pool drains on incoming elemental hits (existing
 /// `apply_negation_pools` infrastructure); when fully drained, op66 DamageNegated
 /// is emitted by the normal `emit_damage` path. [arena-status-resistance-spec §4.2]
+///
+/// `effectiveness` is the cast's multiplier (`1 + Maximum Power` on a full magicka
+/// bar, else 1). `AbilityDoWard$$BeginExecution@0x1e9ac74` multiplies `_duration`,
+/// `_health` and `_armor` by it (`fmul v0.2s` + `fmul s1` at 0x1e9ace0), tracker #706.
 pub(super) fn apply_ward(
     combat: &mut MatchCombat,
     caster_slot: usize,
     rank: u8,
     now: Instant,
+    effectiveness: f32,
 ) -> Vec<(usize, Vec<u8>)> {
     use super::state::{DamageNegationSource, NegationPool, StatusEffectType};
     let mut out = Vec::new();
     if caster_slot >= combat.fighters.len() {
         return out;
     }
+    let eff = effectiveness.max(0.0);
     let (ward_health, ward_armor, ward_duration) = ward_params(rank);
+    let (ward_health, ward_armor, ward_duration) =
+        (ward_health * eff, ward_armor * eff, ward_duration * eff);
     let f = &mut combat.fighters[caster_slot];
     let ward_expires = now + Duration::from_secs_f32(ward_duration);
     // Add the negation pool.
@@ -6399,11 +6421,17 @@ pub(super) fn apply_ward(
 /// Apply an **Absorb** cast to `caster_slot` (Phase 3.10/3.11): a negation pool of
 /// `_maximumAmountAbsorbed` that HEALS the caster back by `_restorationFactor` of
 /// whatever it eats, for `_duration` seconds. Emits op51 `Absorb`(17).
+///
+/// `effectiveness` is the cast's multiplier (`1 + Maximum Power` on a full magicka
+/// bar, else 1). `AbilityDoAbsorb$$BeginExecution@0x1e90f4c` multiplies only
+/// `_remainingAbsorption` by it (`fmul s0, s0, s8` at 0x1e90fb8): the duration and
+/// the restoration factor stay as shipped, tracker #706.
 fn apply_absorb(
     combat: &mut MatchCombat,
     caster_slot: usize,
     rank: u8,
     now: Instant,
+    effectiveness: f32,
 ) -> Vec<(usize, Vec<u8>)> {
     use super::state::{DamageNegationSource, NegationPool, StatusEffectType};
     let mut out = Vec::new();
@@ -6419,6 +6447,7 @@ fn apply_absorb(
         .map(|a| a.instance_uuid.clone())
         .unwrap_or_else(|| "4e760726-b012-4b25-bc92-0cd6312d6601".to_string());
     let (amount, restoration, duration) = absorb_params(&uuid, rank);
+    let amount = amount * effectiveness.max(0.0);
     let f = &mut combat.fighters[caster_slot];
     f.negation_pools.push(NegationPool {
         source: DamageNegationSource::Absorb,
@@ -17783,7 +17812,7 @@ mod shipped_effects_tests {
 
         let mut warded = combat2(now);
         let hp0 = warded.fighters[1].health;
-        let _ = apply_ward(&mut warded, 1, 1, now);
+        let _ = apply_ward(&mut warded, 1, 1, now, 1.0);
         let out = apply_ability_impact(
             &mut warded,
             0,
@@ -20616,6 +20645,82 @@ mod report_31_high_block_stun {
         }
     }
 
+    /// Report #747: an Absorb (or Ward) shield only negates damage retail calls
+    /// BLOCKABLE. `AbilityDoAbsorb$$NegateDamage@0x1e911f4` returns before touching
+    /// `_remainingAbsorption` unless `Damage$$IsBlockable@0x1bd4cc8` (Attack, Spell,
+    /// WeaponManeuver, ContinuousSpell, EchoWeapon, ContinuousAttack, ShieldManeuver)
+    /// holds; `AbilityDoWard$$AbsorbDamage@0x1e9afdc` opens with the same call. So a
+    /// Revenge retaliation passes straight through and leaves the pool for the spell
+    /// the shield was cast against. Retail s503: a 123.5 Frost Revenge landed in full
+    /// on an Absorbing avatar, and the ShieldManeuver hit after it is what broke the
+    /// shield. Ours used to spend the pool on the Revenge.
+    #[test]
+    fn report_747_absorb_lets_revenge_through_and_keeps_its_pool() {
+        use super::super::state::{DamageSource, DamageType};
+        let now = Instant::now();
+        let hit = |source: DamageSource, components: Vec<(DamageType, f32)>| ResolvedDamage {
+            source,
+            active_side: ActiveSide::None,
+            flags: flags::SHOW_DAMAGE | flags::HAS_ATTACKER,
+            total: components.iter().map(|(_, v)| *v).sum(),
+            pre_mitigation_components: components.clone(),
+            raw_components: components.clone(),
+            components,
+            most_resisted: DamageType::None,
+            negated: false,
+            heal: 0.0,
+            block_physical: 1.0,
+            blocked: false,
+            resistance_scale: 1.0,
+            replay: None,
+        };
+        let pool_of = |c: &MatchCombat| -> f32 {
+            c.fighters[1]
+                .negation_pools
+                .iter()
+                .map(|p| p.remaining.max(0.0))
+                .sum()
+        };
+        let frost = || vec![(DamageType::Frost, 20.0), (DamageType::Stamina, 20.0)];
+
+        let mut c = combat(now, 2);
+        super::apply_absorb(&mut c, 1, 1, now, 1.0);
+        let full = pool_of(&c);
+        assert!(
+            (full - 30.83).abs() < 1e-2,
+            "Absorb r1 ships 30.83, got {full}"
+        );
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Revenge, frost()), now);
+        assert_eq!(hp - c.fighters[1].health, 20, "Revenge lands in full");
+        assert!(
+            (pool_of(&c) - full).abs() < 1e-3,
+            "and the pool is untouched, got {}",
+            pool_of(&c)
+        );
+        assert!(c.fighters[1].has_absorb(now), "the shield is still up");
+
+        // Control: the same Frost as a Spell is eaten, so the shield is live.
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Spell, frost()), now);
+        assert_eq!(
+            c.fighters[1].health,
+            hp + 20,
+            "a 20 Frost spell is negated whole and healed back (restorationFactor 1)"
+        );
+        assert!((pool_of(&c) - (full - 20.0)).abs() < 1e-3);
+
+        // Ward ships the same gate.
+        let mut c = combat(now, 2);
+        super::apply_ward(&mut c, 1, 1, now, 1.0);
+        let full = pool_of(&c);
+        assert!(full > 20.0, "Ward r1 pool, got {full}");
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Revenge, frost()), now);
+        assert_eq!(hp - c.fighters[1].health, 20, "Revenge passes a Ward too");
+        assert!((pool_of(&c) - full).abs() < 1e-3);
+    }
+
     /// Two fighters both wearing Revenge must not ping-pong retaliation forever.
     #[test]
     fn revenge_does_not_retaliate_against_revenge() {
@@ -23292,7 +23397,7 @@ mod status_removals_tests {
     fn ward_is_removed_when_its_duration_ends() {
         let now = Instant::now();
         let mut c = combat2(now);
-        let out = apply_ward(&mut c, 0, 1, now);
+        let out = apply_ward(&mut c, 0, 1, now, 1.0);
         assert_eq!(op51(&out, StatusEffectType::Ward, true), 2);
         assert_removed_at(&mut c, now, StatusEffectType::Ward, 3.0);
     }
@@ -23304,7 +23409,7 @@ mod status_removals_tests {
     fn ward_is_removed_when_its_pool_breaks() {
         let now = Instant::now();
         let mut c = combat2(now);
-        apply_ward(&mut c, 0, 1, now);
+        apply_ward(&mut c, 0, 1, now, 1.0);
         assert!(emit_status_removals(&mut c, now).is_empty());
         let mut hit = vec![(DamageType::Fire, 10_000.0)];
         c.fighters[0].apply_negation_pools(&mut hit);
@@ -23366,7 +23471,7 @@ mod status_removals_tests {
         );
 
         // Rank 1: `_wardArmor` 67.2 -> 6.72 off the whole hit, split 1:3 by share.
-        apply_ward(&mut c, 0, 1, now);
+        apply_ward(&mut c, 0, 1, now, 1.0);
         let (slash1, bash1) = swing(&c, at(now, 0.1));
         let cut = (slash0 - slash1) + (bash0 - bash1);
         assert!(
@@ -23393,9 +23498,85 @@ mod status_removals_tests {
     fn absorb_is_removed_when_its_duration_ends() {
         let now = Instant::now();
         let mut c = combat2(now);
-        let out = apply_absorb(&mut c, 0, 1, now);
+        let out = apply_absorb(&mut c, 0, 1, now, 1.0);
         assert_eq!(op51(&out, StatusEffectType::Absorb, true), 2);
         assert_removed_at(&mut c, now, StatusEffectType::Absorb, 1.5);
+    }
+
+    /// Tracker #706: Maximum Power makes an Absorb cast on a full magicka bar negate,
+    /// and therefore heal back, more. `AbilityDoAbsorb$$BeginExecution@0x1e90f4c`
+    /// does `_remainingAbsorption *= effectivenessMultiplier` (`fmul s0, s0, s8` at
+    /// 0x1e90fb8) and touches nothing else, so the 1.5 s duration and the 100 %
+    /// restoration factor stay as shipped. The effectiveness is `1 + Maximum Power`
+    /// when the cast began with full magicka (`MaximumPowerPerk$$GetSpellBonus@0x1A22908`).
+    #[test]
+    fn report706_maximum_power_scales_the_absorb_pool_only() {
+        use super::super::state::{AbilityTag, DamageNegationSource};
+        let absorb = "4e760726-b012-4b25-bc92-0cd6312d6601";
+        let (amount, restoration, duration) = absorb_params(absorb, 1);
+        let now = Instant::now();
+        let pool = |full: bool| {
+            let mut c = combat2(now);
+            c.fighters[0].loadout.perks.max_power = 0.4;
+            let _ =
+                apply_ability_impact(&mut c, 0, 1, absorb, 1, AbilityTag::Absorb, full, now, true);
+            let p = c.fighters[0]
+                .negation_pools
+                .iter()
+                .find(|p| p.source == DamageNegationSource::Absorb)
+                .expect("an Absorb pool");
+            (p.remaining, p.restoration_factor, p.expires_at)
+        };
+        let (full, full_factor, full_expiry) = pool(true);
+        assert!(
+            (full - amount * 1.4).abs() < 1e-3,
+            "full magicka: pool {full} should be {amount} x 1.4"
+        );
+        assert_eq!(
+            full_factor, restoration,
+            "the restoration factor is not scaled"
+        );
+        assert_eq!(
+            full_expiry,
+            now + Duration::from_secs_f32(duration),
+            "the duration is not scaled"
+        );
+        let (partial, _, _) = pool(false);
+        assert!(
+            (partial - amount).abs() < 1e-3,
+            "magicka not full: pool {partial} stays {amount}"
+        );
+    }
+
+    /// Tracker #706, the same fold for Ward: `AbilityDoWard$$BeginExecution@0x1e9ac74`
+    /// multiplies `_duration`, `_health` and `_armor` by the effectiveness
+    /// (`fmul v0.2s` and `fmul s1` at 0x1e9ace0).
+    #[test]
+    fn report706_maximum_power_scales_ward_health_armor_and_duration() {
+        use super::super::state::{AbilityTag, DamageNegationSource};
+        let ward = super::super::gamedata::ids::WARD;
+        let (health, armor, duration) = ward_params(1);
+        let now = Instant::now();
+        let mut c = combat2(now);
+        c.fighters[0].loadout.perks.max_power = 0.4;
+        let out = apply_ability_impact(&mut c, 0, 1, ward, 1, AbilityTag::Ward, true, now, true);
+        let p = c.fighters[0]
+            .negation_pools
+            .iter()
+            .find(|p| p.source == DamageNegationSource::Ward)
+            .expect("a Ward pool");
+        assert!(
+            (p.remaining - health * 1.4).abs() < 1e-3,
+            "Ward pool {} should be {health} x 1.4",
+            p.remaining
+        );
+        let (a, _) = c.fighters[0].ward_armor[0];
+        assert!(
+            (a - armor * 1.4).abs() < 1e-3,
+            "Ward armor {a} should be {armor} x 1.4"
+        );
+        assert_eq!(op51(&out, StatusEffectType::Ward, true), 2);
+        assert_removed_at(&mut c, now, StatusEffectType::Ward, duration * 1.4);
     }
 
     /// Resist Elements rank 1: `_resistanceDuration` 10 s, one status per element
@@ -24049,7 +24230,7 @@ mod status_removals_tests {
         let now = Instant::now();
         let u = uuid_of("Blind");
         let mut shielded = combat2(now);
-        apply_absorb(&mut shielded, 1, 1, now);
+        apply_absorb(&mut shielded, 1, 1, now, 1.0);
         let absorbing = shielded.fighters[1].has_absorb(now);
         assert!(absorbing);
         let out = apply_shipped_effects(&mut shielded, 0, 1, u, 1, 9_999.0, false, absorbing, now);
