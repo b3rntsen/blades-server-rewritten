@@ -5136,6 +5136,275 @@ pub(in crate::arena::combat) mod tests {
         );
     }
 
+    /// Report #712 (Enchantment Synergy audit, part 08): defensive stats across a
+    /// between-rounds gear switch.
+    ///
+    /// The defender's loadout for each round is built by the same `from_character`
+    /// a match start uses, from real item and enchantment ids, and adopted through
+    /// the real between-rounds walk. Every round's mitigation must equal a FRESH
+    /// fighter built from that round's gear: no Armor Rating, Matching Set, Synergy,
+    /// innate or enchanted resistance left over from earlier gear, none counted twice
+    /// when the same gear is kept, and no Ward / Resist Elements carried over.
+    mod defence_across_rounds_712 {
+        use super::super::super::damage::mitigate_components;
+        use super::super::super::state::{ActiveSide, DamageSource, DamageType, Fighter};
+        use super::*;
+        use blades_lib::user_data::{
+            Backpack, CompleteCharacter, CompleteInventory, Item, ItemPropertiesAll,
+            ItemSingleProperty, SingleEquippedItem, Treasury,
+        };
+        use serde_json::{Value, json};
+        use uuid::Uuid;
+
+        const ENCHANTMENT_SYNERGY: &str = "780b82d1-a371-4454-baea-e18389f315e5";
+        const MATCHING_SET: &str = "3dcb91c5-2279-4003-b6a6-53eac6fb86c8";
+        const RESIST_SLASHING: &str = "d12b80eb-1c2e-42a3-b939-b92e308f1b22";
+        const FORTIFY_HEALTH: &str = "b4de8d1b-d8a1-4575-8517-c1e5800a7525";
+        const HELMET: &str = "a0c419d0-613c-44fe-91a3-6e48f88e01cc"; // Daedric Mail, 118.8
+        const CUIRASS: &str = "769fdae8-2341-494f-931e-40d8a4468286"; // 207.9
+        const GAUNTLETS: &str = "9586ac2b-5ee1-4377-ae08-04bb61edfba7"; // 84.15
+        const BOOTS: &str = "919009b4-e38c-408b-a972-b873831204bf"; // 84.15
+        const DEFENDER: &str = "1131a037-716c-49cc-b165-32d8ddc14f49"; // slot 1, "Blank"
+        const HIT: [(DamageType, f32); 2] =
+            [(DamageType::Slashing, 300.0), (DamageType::Fire, 100.0)];
+
+        fn item(template: &str, enchants: &[(&str, u64)]) -> Item {
+            Item {
+                item_template_id: Uuid::parse_str(template).unwrap(),
+                tempering_level: 0,
+                durability: 75.0,
+                grade: None,
+                arcane_tier: None,
+                properties: ItemPropertiesAll {
+                    enchanting: enchants
+                        .iter()
+                        .map(|(id, tier)| ItemSingleProperty {
+                            id: Uuid::parse_str(id).unwrap(),
+                            tier: *tier,
+                        })
+                        .collect(),
+                    grading: vec![],
+                },
+            }
+        }
+
+        /// A level-50 character wearing `items`, with Matching Set rank 9 and
+        /// Enchantment Synergy rank 7, built by the production loadout builder.
+        fn wear(items: Vec<Item>) -> Loadout {
+            let mut lo = blades_lib::user_data::Loadout::default();
+            for (i, item) in items.into_iter().enumerate() {
+                let slot = Uuid::from_u128(1000 + i as u128);
+                lo.equipped_items.0.insert(
+                    slot,
+                    SingleEquippedItem {
+                        id: Uuid::from_u128(2000 + i as u128),
+                        slot,
+                        item,
+                    },
+                );
+            }
+            let inventory = CompleteInventory {
+                backpack: Backpack::default(),
+                loadout: lo,
+                treasury: Treasury::default(),
+                overflow_treasury: Treasury::default(),
+                backpack_version: 1,
+                treasury_version: 0,
+            };
+            let character = CompleteCharacter {
+                level: 50,
+                equipped_abilities: Value::Null,
+                abilities: json!({ MATCHING_SET: 9, ENCHANTMENT_SYNERGY: 7 }),
+                ..Default::default()
+            };
+            let mut out = crate::arena::combat::loadout::from_character(&character, &inventory);
+            out.character_uuid = DEFENDER.into();
+            out.profile_equipped_json = r#"{"equippedItems":{}}"#.to_string();
+            out.profile_character_json = format!(r#"{{"id":"{DEFENDER}","name":"Blank"}}"#);
+            out
+        }
+
+        /// Gear E of part 07: full Divine Daedric Mail (Matching Set applies),
+        /// Resist Slashing T10 on helmet and boots, plus Fortify Health T10 on the
+        /// cuirass.
+        fn full_set() -> Loadout {
+            let rs: &[(&str, u64)] = &[(RESIST_SLASHING, 10)];
+            wear(vec![
+                item(HELMET, rs),
+                item(CUIRASS, &[(FORTIFY_HEALTH, 10)]),
+                item(GAUNTLETS, &[]),
+                item(BOOTS, rs),
+            ])
+        }
+
+        /// The same set with the helmet taken off: no Matching Set (one slot is
+        /// empty), one Resist Slashing fewer, and a cuirass without Fortify Health.
+        fn helmet_off() -> Loadout {
+            wear(vec![
+                item(CUIRASS, &[]),
+                item(GAUNTLETS, &[]),
+                item(BOOTS, &[(RESIST_SLASHING, 10)]),
+            ])
+        }
+
+        /// No armour at all.
+        fn bare() -> Loadout {
+            wear(vec![])
+        }
+
+        /// A live match whose slot 1 fights round 1 in `gear`.
+        fn match_in(gear: Loadout) -> (MatchInstance, Instant) {
+            let (mut m, t) = profiled_live_inst();
+            let f = &mut m.combat.fighters[1];
+            f.adopt_between_rounds_loadout(gear);
+            f.health = f.max_health;
+            (m, t)
+        }
+
+        /// The hit slot 0 lands on `target`, through the production mitigation.
+        fn taken(m: &MatchInstance, target: &Fighter, at: Instant) -> f32 {
+            let mut comps = HIT.to_vec();
+            mitigate_components(
+                &m.combat.fighters[0].loadout,
+                target,
+                DamageSource::Attack,
+                ActiveSide::Right,
+                ActiveSide::Right,
+                &mut comps,
+                at,
+                1.0,
+            )
+            .total
+        }
+
+        /// End the round (`killer` kills the other slot), stage each of `saves` for
+        /// slot 1 in order, and walk the break until the next round is live. Best of
+        /// three: alternate the killer so a third round exists.
+        fn next_round(
+            m: &mut MatchInstance,
+            killer: usize,
+            saves: Vec<Loadout>,
+            t: Instant,
+        ) -> Instant {
+            // Armour this heavy floors a Glass Dagger at 5%: end the round in one hit.
+            m.combat.fighters[1 - killer].health = 1;
+            let (_death, t) = swing_until_death(m, killer, t + Duration::from_secs(4));
+            assert_eq!(m.phase(), FlowState::NextState);
+            for lo in saves {
+                assert!(m.stage_between_rounds_loadout(DEFENDER, lo));
+            }
+            let mut now = t;
+            while m.phase() != FlowState::StateTimeout {
+                now += Duration::from_millis(250);
+                assert!(now < t + Duration::from_secs(60), "walk never went live");
+                m.on_tick(2, now);
+            }
+            now
+        }
+
+        /// Slot 1's mitigation, Armor Rating, Slashing resistance and max Health equal
+        /// a fighter built fresh from `expected`; returns the damage taken.
+        fn assert_fresh(m: &MatchInstance, expected: &Loadout, at: Instant, what: &str) -> f32 {
+            let live = &m.combat.fighters[1];
+            let fresh = Fighter::new(1, live.net_object_id, expected.clone(), at);
+            let (got, want) = (taken(m, live, at), taken(m, &fresh, at));
+            assert!(
+                (got - want).abs() < 1e-3,
+                "{what}: took {got}, a fresh fighter takes {want}"
+            );
+            assert!(
+                (live.armor_rating_at(at) - fresh.armor_rating_at(at)).abs() < 1e-3,
+                "{what}: Armor Rating {} vs {}",
+                live.armor_rating_at(at),
+                fresh.armor_rating_at(at)
+            );
+            let slash = |f: &Fighter| {
+                f.resistance_rating_against_source(
+                    DamageType::Slashing,
+                    DamageSource::Attack,
+                    0.0,
+                    0.0,
+                ) + f.transient_resistance_against(DamageType::Slashing, at)
+            };
+            // Within float noise: the builder sums perk maps in hash order.
+            assert!(
+                (slash(live) - slash(&fresh)).abs() < 1e-3,
+                "{what}: Slashing resistance {} vs {}",
+                slash(live),
+                slash(&fresh)
+            );
+            assert_eq!(live.max_health, fresh.max_health, "{what}: max Health");
+            assert_eq!(
+                live.health, live.max_health,
+                "{what}: the round opens on full Health"
+            );
+            eprintln!(
+                "#712 {what}: A={:.2} R_slash={:.2} maxHP={} took {got:.2} of 300 Slashing + 100 Fire",
+                live.armor_rating_at(at),
+                slash(live),
+                live.max_health
+            );
+            got
+        }
+
+        #[test]
+        fn defensive_stats_follow_a_between_rounds_gear_switch() {
+            let (mut m, t) = match_in(full_set());
+            let r1 = assert_fresh(&m, &full_set(), t, "round 1, full set");
+            // Part 07's setup L: 300 − 63.8 − 75.02 Slashing, 100 − 33.02 Fire.
+            assert!((r1 - 228.16).abs() < 0.02, "round 1: {r1}");
+
+            // A cast Ward and a Resist Elements are still up when round 1 ends.
+            let far = t + Duration::from_secs(600);
+            m.combat.fighters[1].ward_armor.push((500.0, far));
+            m.combat.fighters[1]
+                .transient_resistances
+                .push((DamageType::Slashing, 80.0, far));
+
+            // Round 2: the helmet comes off between rounds.
+            let t2 = next_round(&mut m, 0, vec![helmet_off()], t);
+            let r2 = assert_fresh(&m, &helmet_off(), t2, "round 2, helmet off");
+            assert!(
+                r2 > r1,
+                "less gear must mean more damage taken ({r2} vs {r1})"
+            );
+
+            // Round 3: back into the full set, saved twice.
+            let t3 = next_round(&mut m, 1, vec![full_set(), full_set()], t2);
+            let r3 = assert_fresh(&m, &full_set(), t3, "round 3, full set again");
+            assert!(
+                (r3 - r1).abs() < 1e-3,
+                "nothing counted twice: {r3} vs {r1}"
+            );
+        }
+
+        #[test]
+        fn defensive_stats_hold_steady_when_the_gear_is_kept() {
+            let (mut m, t) = match_in(full_set());
+            let r1 = assert_fresh(&m, &full_set(), t, "kept, round 1");
+            let t2 = next_round(&mut m, 0, vec![], t);
+            let r2 = assert_fresh(&m, &full_set(), t2, "kept, round 2 (no save)");
+            let t3 = next_round(&mut m, 1, vec![full_set()], t2);
+            let r3 = assert_fresh(&m, &full_set(), t3, "kept, round 3 (same gear saved)");
+            assert!(
+                (r1 - r2).abs() < 1e-3 && (r1 - r3).abs() < 1e-3,
+                "{r1} {r2} {r3}"
+            );
+        }
+
+        #[test]
+        fn taking_all_armour_off_between_rounds_leaves_nothing_behind() {
+            let (mut m, t) = match_in(full_set());
+            let t2 = next_round(&mut m, 0, vec![bare()], t);
+            let r2 = assert_fresh(&m, &bare(), t2, "round 2, no armour");
+            assert_eq!(m.combat.fighters[1].armor_rating_at(t2), 0.0);
+            assert!(
+                (r2 - 400.0).abs() < 1e-3,
+                "bare: the whole 400 lands, got {r2}"
+            );
+        }
+    }
+
     /// A bot is a COPY of somebody's character. The owner saving a loadout must never
     /// rewrite a copy of their character fighting in another match.
     #[test]
