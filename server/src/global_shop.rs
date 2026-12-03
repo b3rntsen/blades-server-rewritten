@@ -667,13 +667,23 @@ const SIGIL_CURRENCY: &str = "c64bcb53-41f4-41ba-892a-fe2cca423caa";
 /// offers plus the two highlights: 66 or 67 a day. 6 days would be 77-78 a day and
 /// 8 days 58-59. Seven is also a week, so an offer comes back on the same weekday.
 ///
-/// The highlights cycle on their own, two a day (see [`sigil_rotation_day`]): 41
-/// of them cannot fill two slots on each of 7 days without leaving 27 out, and
-/// cannot share one cycle with the rest at about 66 a day (that needs 20.5 days).
+/// The highlights cycle on their own, in one lane per level bracket, two a day
+/// each (see [`sigil_rotation_day`]); 41 of them cannot share one cycle with the
+/// rest at about 66 a day (that needs 20.5 days).
+///
+/// #746 (HauDrauf, Dagmar): the regular offers are dealt bracket by bracket, so
+/// every level gets its own share of each day, and the 14 lower-level
+/// `LTUltimate` highlights have a lane of their own. With all 41 in one list the
+/// 14 came as one run of 7 days, then none for 13: a level 25-34 player saw no
+/// highlight at all for 13 days in 20, and a level 56+ player none for 7.
+/// The catalogue now lists 65 or 64 regular offers and four highlights a day,
+/// 68 or 69 in all, but the client shows each player only the offers inside
+/// their level gate: at most 48 a day (levels 45-55), 41-42 at 56+, 13-15 at
+/// 25-34, 7-8 below 15 (no highlight is gated below 25).
 pub(crate) const SIGIL_ROTATION_DAYS: i64 = 7;
 
-/// Highlight (Ultimate) offers on sale each day of the #700 rotation, listed
-/// first. Retail showed two at a time as well.
+/// Highlight (Ultimate) offers on sale each day of the #700 rotation from each
+/// level lane (#746), listed first. Retail ran one per lane at a time.
 pub(crate) const SIGIL_HIGHLIGHTS_PER_DAY: usize = 2;
 
 /// Day 0 of the #700 rotation: 2026-07-01 16:00 UTC ([`CALENDAR_END`]). Fixed so
@@ -712,10 +722,60 @@ fn sigil_rotation_from_env(raw: Option<String>) -> bool {
 #[derive(Debug)]
 pub(crate) struct SigilPool {
     /// The Ultimate offers (`SigilShop_Ultimate_*`, `SigilShop_LTUltimate_*`),
-    /// the ones retail scheduled in its separate 05:00 slot.
+    /// the ones retail scheduled in its separate 05:00 slot, every lane in order.
     pub highlights: Vec<String>,
-    /// Every other Sigil offer.
+    /// The same highlights split by APK level gate, lowest bracket first (#746):
+    /// `LTUltimate` (levels 25-55), then `Ultimate` (35-100). Each lane cycles on
+    /// its own, as retail's 05:00 slot always ran one of each side by side.
+    pub highlight_lanes: Vec<Vec<String>>,
+    /// Every other Sigil offer, by (level gate, category, name).
     pub regular: Vec<String>,
+}
+
+impl SigilPool {
+    /// Highlights on sale each rotation day: [`SIGIL_HIGHLIGHTS_PER_DAY`] per
+    /// lane, or the whole lane if it is shorter.
+    #[cfg(test)]
+    pub(crate) fn highlights_per_day(&self) -> usize {
+        self.highlight_lanes
+            .iter()
+            .map(|l| l.len().min(SIGIL_HIGHLIGHTS_PER_DAY))
+            .sum()
+    }
+}
+
+/// The client's purchase gate for a catalogue product,
+/// `GlobalShopProduct._min/_maxPlayerLevelAllowedForPurchase` (APK, via
+/// `script/extract_economy_audit_apk.py`): the client lists an offer only to a
+/// character whose level is inside it, and `(0, 0)` means no gate. The override
+/// the server serves (`GlobalShopOverride`) has no level field, and
+/// `GET /catalogoverrides/globalshop` is the same for every character, so this
+/// gate is how retail sold each level its own variant (#746).
+pub(crate) fn offer_level_gate(product: &str) -> (u64, u64) {
+    static GATES: std::sync::OnceLock<HashMap<String, (u64, u64)>> = std::sync::OnceLock::new();
+    let gates = GATES.get_or_init(|| {
+        let raw: Value = serde_json::from_str(include_str!("../data/economy_audit_apk.json"))
+            .unwrap_or(Value::Null);
+        raw.get("offerLevelGates")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(id, g)| {
+                let n = |k: &str| g.get(k).and_then(Value::as_u64).unwrap_or(0);
+                (id.to_ascii_lowercase(), (n("min"), n("max")))
+            })
+            .collect()
+    });
+    gates
+        .get(&product.to_ascii_lowercase())
+        .copied()
+        .unwrap_or((0, 0))
+}
+
+/// Whether the client lists an offer with `gate` to a character of `level`.
+#[cfg(test)]
+pub(crate) fn level_gate_admits(gate: (u64, u64), level: u64) -> bool {
+    gate == (0, 0) || (gate.0 <= level && level <= gate.1)
 }
 
 /// Group key that interleaves categories across the days: `Weapon`, `Armor`,
@@ -734,8 +794,8 @@ fn sigil_category(editor_name: &str) -> &str {
 /// `global_shop_offer_contents` entry, so its purchase can be delivered). Nothing
 /// outside retail's own calendar enters, so nothing new is given away.
 pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> SigilPool {
-    let mut highlights: Vec<(&str, String)> = Vec::new();
-    let mut regular: Vec<(&str, &str, String)> = Vec::new();
+    let mut highlights: Vec<((u64, u64), &str, String)> = Vec::new();
+    let mut regular: Vec<((u64, u64), &str, &str, String)> = Vec::new();
     let Some(calendar) = static_data
         .global_shop_windows
         .get("globalShopWindows")
@@ -743,6 +803,7 @@ pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> S
     else {
         return SigilPool {
             highlights: Vec::new(),
+            highlight_lanes: Vec::new(),
             regular: Vec::new(),
         };
     };
@@ -764,36 +825,50 @@ pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> S
             continue;
         }
         let name = contents.editor_name.as_str();
+        let gate = offer_level_gate(id);
         if name.contains("Ultimate") {
-            highlights.push((name, id.clone()));
+            highlights.push((gate, name, id.clone()));
         } else {
-            regular.push((sigil_category(name), name, id.clone()));
+            regular.push((gate, sigil_category(name), name, id.clone()));
         }
     }
     highlights.sort();
     regular.sort();
+    let mut highlight_lanes: Vec<Vec<String>> = Vec::new();
+    let mut lane_gate = None;
+    for (gate, _, id) in &highlights {
+        if lane_gate != Some(*gate) {
+            highlight_lanes.push(Vec::new());
+            lane_gate = Some(*gate);
+        }
+        if let Some(lane) = highlight_lanes.last_mut() {
+            lane.push(id.clone());
+        }
+    }
     SigilPool {
-        highlights: highlights.into_iter().map(|h| h.1).collect(),
-        regular: regular.into_iter().map(|r| r.2).collect(),
+        highlights: highlights.into_iter().map(|h| h.2).collect(),
+        highlight_lanes,
+        regular: regular.into_iter().map(|r| r.3).collect(),
     }
 }
 
 /// The offers on sale on rotation day `day` (days since [`SIGIL_ROTATION_EPOCH`]),
 /// highlights first.
 ///
-/// Regular offers are dealt round-robin in the pool's (category, name) order:
-/// offer `i` is on day `i mod 7` of every cycle, so each day gets a mix of every
-/// category and the day sizes differ by at most one. Highlights take two
-/// consecutive places of their own list per day, wrapping: day `d` shows
-/// highlights `2d` and `2d+1` (mod 41). Over any 41 days each highlight is shown
-/// exactly twice, and never on two days running.
+/// Regular offers are dealt round-robin in the pool's (level gate, category,
+/// name) order: offer `i` is on day `i mod 7` of every cycle, so the day sizes
+/// differ by at most one, and so do the days of every level bracket (#746), each
+/// with a mix of categories. Highlights take two consecutive places of their
+/// own lane per day, wrapping: day `d` shows places `2d` and `2d+1` of each
+/// lane. The 14 `LTUltimate` offers so come round once a week, and each of the 27
+/// `Ultimate` offers twice in 27 days; none is ever shown two days running.
 pub(crate) fn sigil_rotation_day(pool: &SigilPool, day: i64) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
-    let h = pool.highlights.len() as i64;
-    if h > 0 {
+    for lane in &pool.highlight_lanes {
+        let h = lane.len() as i64;
         for j in 0..(SIGIL_HIGHLIGHTS_PER_DAY as i64).min(h) {
             let i = (day * SIGIL_HIGHLIGHTS_PER_DAY as i64 + j).rem_euclid(h);
-            out.push(pool.highlights[i as usize].as_str());
+            out.push(lane[i as usize].as_str());
         }
     }
     let slot = day.rem_euclid(SIGIL_ROTATION_DAYS);
@@ -836,8 +911,9 @@ fn apply_sigil_rotation(
     };
     let today = (now - SIGIL_ROTATION_EPOCH).div_euclid(DAY);
     // Long enough for every regular offer (7 days) and every highlight (each is
-    // shown twice in `highlights.len()` days).
-    let horizon = SIGIL_ROTATION_DAYS.max(pool.highlights.len() as i64) + 1;
+    // shown twice in its lane's length in days).
+    let longest_lane = pool.highlight_lanes.iter().map(Vec::len).max().unwrap_or(0);
+    let horizon = SIGIL_ROTATION_DAYS.max(longest_lane as i64) + 1;
     let mut first_day: HashMap<&str, i64> = HashMap::new();
     for d in today..today + horizon {
         for id in sigil_rotation_day(&pool, d) {
@@ -7425,18 +7501,21 @@ mod report700_sigil_rotation {
     }
 
     #[test]
-    fn about_66_sigil_offers_are_live_every_day() {
+    fn about_68_sigil_offers_are_live_every_day() {
         let sd = sd();
         let mut sizes = Vec::new();
         for d in 0..SIGIL_ROTATION_DAYS {
             let t = day_time(d);
             let n = live_sigil(&rotation(&sd, t), t).len();
-            assert!((66..=67).contains(&n), "day {d}: {n} live Sigil offers");
+            // 65 or 64 regular offers and two highlights from each of the two
+            // level lanes (#746).
+            assert!((68..=69).contains(&n), "day {d}: {n} live Sigil offers");
             sizes.push(n);
         }
+        assert_eq!(sigil_pool(&sd).highlights_per_day(), 4);
         assert_eq!(
             sizes.iter().sum::<usize>(),
-            452 + SIGIL_ROTATION_DAYS as usize * SIGIL_HIGHLIGHTS_PER_DAY,
+            452 + SIGIL_ROTATION_DAYS as usize * 4,
             "{sizes:?}"
         );
     }
@@ -7460,48 +7539,58 @@ mod report700_sigil_rotation {
             );
         }
         // The next cycle repeats the first.
+        let h = pool.highlights_per_day();
         for d in 0..SIGIL_ROTATION_DAYS {
             assert_eq!(
-                sigil_rotation_day(&pool, d)[SIGIL_HIGHLIGHTS_PER_DAY..],
-                sigil_rotation_day(&pool, d + SIGIL_ROTATION_DAYS)[SIGIL_HIGHLIGHTS_PER_DAY..]
+                sigil_rotation_day(&pool, d)[h..],
+                sigil_rotation_day(&pool, d + SIGIL_ROTATION_DAYS)[h..]
             );
         }
     }
 
     #[test]
-    fn every_highlight_is_shown_twice_in_41_days_and_never_two_days_running() {
+    fn every_highlight_is_shown_twice_per_lane_cycle_and_never_two_days_running() {
         let sd = sd();
         let pool = sigil_pool(&sd);
-        let h = pool.highlights.len() as i64;
-        let mut seen: HashMap<&str, usize> = HashMap::new();
-        let mut yesterday: Vec<&str> = Vec::new();
-        for d in 0..h {
-            let today: Vec<&str> =
-                sigil_rotation_day(&pool, d)[..SIGIL_HIGHLIGHTS_PER_DAY].to_vec();
-            assert_ne!(today[0], today[1]);
-            assert!(
-                today.iter().all(|x| !yesterday.contains(x)),
-                "day {d} repeats"
-            );
-            for x in &today {
-                *seen.entry(x).or_default() += 1;
+        assert_eq!(pool.highlight_lanes.len(), 2);
+        let mut offset = 0;
+        for lane in &pool.highlight_lanes {
+            let h = lane.len() as i64;
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            let mut yesterday: Vec<&str> = Vec::new();
+            for d in 0..h {
+                let today: Vec<&str> = sigil_rotation_day(&pool, d)
+                    [offset..offset + SIGIL_HIGHLIGHTS_PER_DAY]
+                    .to_vec();
+                assert_ne!(today[0], today[1]);
+                assert!(today.iter().all(|x| lane.iter().any(|l| l == x)));
+                assert!(
+                    today.iter().all(|x| !yesterday.contains(x)),
+                    "day {d} repeats"
+                );
+                for x in &today {
+                    *seen.entry(x).or_default() += 1;
+                }
+                yesterday = today;
             }
-            yesterday = today;
+            assert_eq!(seen.len(), lane.len());
+            assert!(seen.values().all(|&n| n == 2), "{seen:?}");
+            offset += SIGIL_HIGHLIGHTS_PER_DAY;
         }
-        assert_eq!(seen.len(), pool.highlights.len());
-        assert!(seen.values().all(|&n| n == 2));
     }
 
     #[test]
-    fn two_highlights_are_live_each_day_and_listed_first() {
+    fn two_highlights_per_lane_are_live_each_day_and_listed_first() {
         let sd = sd();
         let pool = sigil_pool(&sd);
         let highlights: HashSet<&str> = pool.highlights.iter().map(String::as_str).collect();
+        let h = pool.highlights_per_day();
+        assert_eq!(h, 2 * SIGIL_HIGHLIGHTS_PER_DAY);
         for d in 0..SIGIL_ROTATION_DAYS {
             let day = sigil_rotation_day(&pool, d);
-            assert!(day[..2].iter().all(|id| highlights.contains(id)), "day {d}");
+            assert!(day[..h].iter().all(|id| highlights.contains(id)), "day {d}");
             assert!(
-                day[2..].iter().all(|id| !highlights.contains(id)),
+                day[h..].iter().all(|id| !highlights.contains(id)),
                 "day {d}"
             );
             let t = day_time(d);
@@ -7510,7 +7599,7 @@ mod report700_sigil_rotation {
                 .iter()
                 .filter(|(id, _)| highlights.contains(id.as_str()))
                 .count();
-            assert_eq!(n, SIGIL_HIGHLIGHTS_PER_DAY, "day {d}");
+            assert_eq!(n, h, "day {d}");
         }
     }
 
@@ -7659,5 +7748,188 @@ mod report700_sigil_rotation {
             .map(String::from)
             .collect();
         assert_eq!(live, day0);
+    }
+
+    // ---- #746: every level sees its own variants ------------------------------
+
+    /// `SigilShop_Ultimate_FrostWarAxe`: Baridan's Axe (item level 45).
+    const BARIDANS_AXE: &str = "463b1ebf-bb69-4350-a4dd-73107b583db7";
+    /// `SigilShop_LTUltimate_FrostWarAxe`: Axe of the Frost Gladiator (item
+    /// level 30), the variant Dagmar (level 35) was waiting for.
+    const FROST_GLADIATOR_AXE: &str = "d77644b0-7c30-4a9b-a6fc-fc1c85de2a2a";
+
+    /// Days that cover every lane's cycle and the regular week many times over.
+    const SPAN: i64 = 7 * 27 * 2;
+
+    /// The rotation day's offers a character of `level` is shown: the client
+    /// lists only those inside their APK purchase gate.
+    fn shown<'a>(pool: &'a SigilPool, day: i64, level: u64) -> Vec<&'a str> {
+        sigil_rotation_day(pool, day)
+            .into_iter()
+            .filter(|id| level_gate_admits(offer_level_gate(id), level))
+            .collect()
+    }
+
+    /// The gate data the rotation reads is the APK's, and it is where retail's
+    /// level variants come from: the two Frost War Axes are separate products
+    /// with overlapping brackets, and every Sigil offer carries a gate.
+    #[test]
+    fn every_sigil_offer_has_its_apk_level_gate() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        assert_eq!(offer_level_gate(BARIDANS_AXE), (35, 100));
+        assert_eq!(offer_level_gate(FROST_GLADIATOR_AXE), (25, 55));
+        assert_eq!(
+            offer_level_gate("not-an-offer"),
+            (0, 0),
+            "unknown = ungated"
+        );
+        for id in pool.highlights.iter().chain(&pool.regular) {
+            assert_ne!(offer_level_gate(id), (0, 0), "{id} has no APK gate");
+        }
+    }
+
+    /// Identity test for the lanes: the low lane is exactly the `LTUltimate`
+    /// offers, gated 25-55, and the high lane exactly the `Ultimate` ones, 35-100.
+    #[test]
+    fn the_highlight_lanes_are_the_lt_and_full_ultimates() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let name = |id: &String| {
+            sd.global_shop_offer_contents[&Uuid::parse_str(id).unwrap()]
+                .editor_name
+                .clone()
+        };
+        let [low, high] = &pool.highlight_lanes[..] else {
+            panic!("{} lanes", pool.highlight_lanes.len());
+        };
+        assert_eq!(low.len(), 14);
+        assert_eq!(high.len(), 27);
+        for id in low {
+            assert!(
+                name(id).starts_with("SigilShop_LTUltimate_"),
+                "{}",
+                name(id)
+            );
+            assert_eq!(offer_level_gate(id), (25, 55));
+        }
+        for id in high {
+            assert!(name(id).starts_with("SigilShop_Ultimate_"), "{}", name(id));
+            assert_eq!(offer_level_gate(id), (35, 100));
+        }
+        assert!(low.iter().any(|id| id == FROST_GLADIATOR_AXE));
+        assert!(high.iter().any(|id| id == BARIDANS_AXE));
+    }
+
+    /// Fails on the single 41-long highlight list: levels 25-34 then saw no
+    /// highlight for 13 days running, and levels 56+ none for 7.
+    #[test]
+    fn every_level_that_can_buy_a_highlight_sees_one_every_day() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let highlights: HashSet<&str> = pool.highlights.iter().map(String::as_str).collect();
+        for level in 25..=100 {
+            for d in 0..SPAN {
+                let n = shown(&pool, d, level)
+                    .iter()
+                    .filter(|id| highlights.contains(*id))
+                    .count();
+                assert!(n >= 2, "level {level}, day {d}: {n} highlights shown");
+            }
+        }
+    }
+
+    /// HauDrauf: low levels get everything quickly too. Every lower-level
+    /// highlight is on sale at least once in ANY 7 days, so a level-35 player
+    /// sees the Axe of the Frost Gladiator within a week, not up to 34 days later.
+    #[test]
+    fn every_lower_level_highlight_comes_back_within_a_week() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        for id in &pool.highlight_lanes[0] {
+            for start in 0..SPAN {
+                assert!(
+                    (start..start + 7).any(|d| shown(&pool, d, 35).contains(&id.as_str())),
+                    "{id} missing for 7 days from day {start}"
+                );
+            }
+        }
+        for id in &pool.highlight_lanes[1] {
+            for start in 0..SPAN {
+                assert!(
+                    (start..start + 14).any(|d| shown(&pool, d, 60).contains(&id.as_str())),
+                    "{id} missing for 14 days from day {start}"
+                );
+            }
+        }
+    }
+
+    /// Fails on the (category, name) deal: a level-30 player got 7 regular offers
+    /// one day and 15 another, a level-35 one 8 and 16. Dealt bracket by bracket,
+    /// every level's days differ by at most two, and every regular offer a level
+    /// can buy still comes once a week.
+    #[test]
+    fn every_level_sees_an_even_share_of_regular_offers_every_day() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let regular: HashSet<&str> = pool.regular.iter().map(String::as_str).collect();
+        for level in 1..=100 {
+            let per_day: Vec<usize> = (0..SIGIL_ROTATION_DAYS)
+                .map(|d| {
+                    shown(&pool, d, level)
+                        .iter()
+                        .filter(|id| regular.contains(*id))
+                        .count()
+                })
+                .collect();
+            let (lo, hi) = (
+                *per_day.iter().min().unwrap(),
+                *per_day.iter().max().unwrap(),
+            );
+            assert!(lo > 0, "level {level}: {per_day:?}");
+            assert!(hi - lo <= 2, "level {level}: {per_day:?}");
+            let buyable = pool
+                .regular
+                .iter()
+                .filter(|id| level_gate_admits(offer_level_gate(id), level))
+                .count();
+            assert_eq!(per_day.iter().sum::<usize>(), buyable, "level {level}");
+        }
+    }
+
+    /// The display: whatever the catalogue lists, no character is shown more than
+    /// HauDrauf's ~66 a day. Pinned at the measured maximum of 48 (levels 45-55).
+    #[test]
+    fn no_character_is_shown_more_than_66_offers_a_day() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let mut most = (0, 0);
+        for level in 1..=100 {
+            for d in 0..SIGIL_ROTATION_DAYS {
+                let n = shown(&pool, d, level).len();
+                if n > most.0 {
+                    most = (n, level);
+                }
+            }
+        }
+        assert!(most.0 <= 66, "{most:?}");
+        assert_eq!(most.0, 48, "{most:?}");
+    }
+
+    /// On the served catalogue (not only the deal): over a week, a level-35
+    /// character is offered the Axe of the Frost Gladiator, and a level-25 one is
+    /// never offered Baridan's Axe, which its client hides.
+    #[test]
+    fn a_level_35_character_is_offered_the_frost_gladiator_axe_within_a_week() {
+        let sd = sd();
+        let found = (0..SIGIL_ROTATION_DAYS).any(|d| {
+            let t = day_time(d);
+            live_sigil(&rotation(&sd, t), t)
+                .iter()
+                .any(|(id, _)| id == FROST_GLADIATOR_AXE)
+        });
+        assert!(found);
+        assert!(level_gate_admits(offer_level_gate(FROST_GLADIATOR_AXE), 35));
+        assert!(!level_gate_admits(offer_level_gate(BARIDANS_AXE), 25));
     }
 }
