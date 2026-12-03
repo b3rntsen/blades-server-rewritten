@@ -20684,7 +20684,7 @@ mod report_31_high_block_stun {
         let frost = || vec![(DamageType::Frost, 20.0), (DamageType::Stamina, 20.0)];
 
         let mut c = combat(now, 2);
-        super::apply_absorb(&mut c, 1, 1, now);
+        super::apply_absorb(&mut c, 1, 1, now, 1.0);
         let full = pool_of(&c);
         assert!(
             (full - 30.83).abs() < 1e-2,
@@ -20712,7 +20712,7 @@ mod report_31_high_block_stun {
 
         // Ward ships the same gate.
         let mut c = combat(now, 2);
-        super::apply_ward(&mut c, 1, 1, now);
+        super::apply_ward(&mut c, 1, 1, now, 1.0);
         let full = pool_of(&c);
         assert!(full > 20.0, "Ward r1 pool, got {full}");
         let hp = c.fighters[1].health;
