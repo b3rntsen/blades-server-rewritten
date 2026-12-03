@@ -3409,6 +3409,143 @@ mod learned_perk_tests {
         );
     }
 
+    // ---- Report #707: Synergy across gauntlets, ring 1, ring 2 and necklace ----
+    //
+    // Expected values are the shipped `_xValueByTier` literals
+    // (`property_logic_static.json`) times `1 + Σ Fortify Primary (primaries only) + S`,
+    // never values read back from the code under test.
+
+    const PDOC: &str = "1d85511d-66bf-46ad-87b5-bd7a115afafd";
+    const EDOC: &str = "2e56b620-15ce-4db2-9eef-2faf139f6185";
+    const EDIR: &str = "98757a01-33b8-40ea-bb45-6acd89811ae3";
+    const PDIA: &str = "59c3b082-e57a-4243-ace5-9b55475e9b17";
+    const PHYS_ADRENALINE: &str = "8fd72d41-3e82-4865-b49e-b576b8384aa9";
+    const PHYS_MERCY: &str = "10f57d40-98e9-4181-972b-d654f81afc27";
+    const ABSORB_HEALTH: &str = "cc432e27-813c-4afa-a3df-d587cfd550d2";
+    const ABSORB_MAGICKA: &str = "94aa3774-cd7e-400c-9d17-a4652fb88a93";
+    const FORTIFY_PRIMARY_707: &str = "64a15ab5-f7be-42be-ad25-4a136a4ec62a";
+    const EXTEND_STATUSES: &str = "be17fe64-c8f9-47e1-8803-49227119c2b3";
+    const FIRE_REVENGE: &str = "d1e286a7-7c90-4e1b-aaaa-fa04b607e698";
+    const CONJURERS_GLOVES: &str = "b7720f92-6838-4b9d-ab4a-37c5fd0ce724";
+
+    /// Gauntlets, ring 1, ring 2, necklace — each a distinct item instance.
+    fn jewellery(pieces: &[&[(&str, u64)]], synergy_rank: u64) -> Loadout {
+        let items = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, e)| item_with_enchants(Uuid::from_u128(9100 + i as u128), e))
+            .collect();
+        let learned = if synergy_rank > 0 {
+            json!({ ENCHANTMENT_SYNERGY: synergy_rank })
+        } else {
+            json!({})
+        };
+        from_character(&character(Value::Null, learned), &inventory(items))
+    }
+
+    #[test]
+    fn report_707_two_pieces_of_different_tiers_group_and_both_get_synergy() {
+        // Gauntlets PDOC T10 (25.2) + ring PDOC T6 (18.0), rank 7 (25 %).
+        let lo = jewellery(&[&[(PDOC, 10)], &[(PDOC, 6)]], 7);
+        assert!(close(lo.opportunist_physical, (25.2 + 18.0) * 1.25));
+    }
+
+    #[test]
+    fn report_707_three_and_four_pieces_get_the_same_flat_bonus() {
+        // Three EDOC (gauntlets + both rings) and four EDIR (all four slots), rank 2.
+        let lo3 = jewellery(&[&[(EDOC, 10)], &[(EDOC, 10)], &[(EDOC, 10)]], 2);
+        assert!(close(lo3.opportunist_elemental, 3.0 * 10.08 * 1.10));
+        let lo4 = jewellery(
+            &[&[(EDIR, 10)], &[(EDIR, 10)], &[(EDIR, 10)], &[(EDIR, 10)]],
+            2,
+        );
+        assert!(close(lo4.elem_resist_piercing_rating, 4.0 * 5.04 * 1.10));
+    }
+
+    #[test]
+    fn report_707_a_lone_enchantment_gets_no_synergy() {
+        // One PDIA on the necklace, a Fire Revenge (necklace-only primary) beside
+        // a ring with something else: neither has a twin, so both stay raw.
+        let lo = jewellery(&[&[(FIRE_REVENGE, 10), (PDIA, 10)], &[(PDOC, 10)]], 7);
+        assert!(close(lo.armor_piercing_rating, 126.0));
+        assert!(close(lo.opportunist_physical, 25.2));
+        assert_eq!(lo.revenge, vec![(DamageType::Fire, 43.68)]);
+    }
+
+    #[test]
+    fn report_707_related_but_different_enchantments_do_not_match() {
+        // Physical Adrenaline (gauntlets) and Physical Mercy (necklace) share a curve
+        // but are different properties; PDOC and EDOC likewise.
+        let lo = jewellery(
+            &[
+                &[(PHYS_ADRENALINE, 10), (PDOC, 10)],
+                &[(PHYS_MERCY, 10), (EDOC, 10)],
+            ],
+            7,
+        );
+        assert!(close(lo.adrenaline_physical, 25.2));
+        assert!(close(lo.mercy_physical, 25.2));
+        assert!(close(lo.opportunist_physical, 25.2));
+        assert!(close(lo.opportunist_elemental, 10.08));
+    }
+
+    #[test]
+    fn report_707_absorb_adds_fortify_primary_and_synergy_per_piece() {
+        // Gauntlets Absorb Health T10 + ring Absorb Health T10 with Fortify Primary
+        // on the ring, rank 7. Light column 3.17, heavy column 5.27 (#706 example K).
+        let lo = jewellery(
+            &[
+                &[(ABSORB_HEALTH, 10)],
+                &[(ABSORB_HEALTH, 10), (FORTIFY_PRIMARY_707, 10)],
+            ],
+            7,
+        );
+        assert_eq!(lo.absorb.len(), 2, "two separate Absorb instances");
+        let lights: Vec<f32> = lo.absorb.iter().map(|a| a.by_weight[0]).collect();
+        assert!(close(lights[0] + lights[1], 3.17 * 1.25 + 3.17 * 1.40));
+        assert!(lights.iter().any(|v| close(*v, 3.17 * 1.40)));
+    }
+
+    #[test]
+    fn report_707_a_secondary_is_not_raised_by_fortify_primary() {
+        // Extend Elemental Statuses on both rings, Fortify Primary on one, rank 7:
+        // 2 x 0.15 x 1.25 — Fortify Primary raises primaries only.
+        let lo = jewellery(
+            &[
+                &[(EXTEND_STATUSES, 10), (FORTIFY_PRIMARY_707, 10)],
+                &[(EXTEND_STATUSES, 10)],
+            ],
+            7,
+        );
+        assert!(close(lo.status_extend, 2.0 * 0.15 * 1.25));
+    }
+
+    #[test]
+    fn report_707_an_artifact_gauntlet_matches_an_ordinary_ring() {
+        // Conjurer's Gloves carry Absorb Magicka T10 and PDOC T10 on the TEMPLATE; a
+        // ring with the same two properties makes both pairs stack.
+        let gloves = item_with_enchants(Uuid::parse_str(CONJURERS_GLOVES).unwrap(), &[]);
+        let ring = item_with_enchants(Uuid::from_u128(9200), &[(ABSORB_MAGICKA, 10), (PDOC, 10)]);
+        let lo = from_character(
+            &character(Value::Null, json!({ ENCHANTMENT_SYNERGY: 7 })),
+            &inventory(vec![gloves, ring]),
+        );
+        assert!(close(lo.opportunist_physical, 2.0 * 25.2 * 1.25));
+        let magicka: f32 = lo
+            .absorb
+            .iter()
+            .filter(|a| a.stat == DamageType::Magicka)
+            .map(|a| a.by_weight[0])
+            .sum();
+        assert!(close(magicka, 2.0 * 9.5 * 1.25), "got {magicka}");
+    }
+
+    #[test]
+    fn report_707_no_synergy_perk_no_bonus() {
+        let lo = jewellery(&[&[(PDOC, 10)], &[(PDOC, 10)]], 0);
+        assert!(close(lo.opportunist_physical, 50.4));
+    }
+
     #[test]
     fn enchantment_synergy_matches_oracle_v4_stacked_fortify_scope() {
         let weapon = item_with_enchants(
