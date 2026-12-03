@@ -692,13 +692,85 @@ fn parse_op46_held(user_data: &[u8]) -> Option<bool> {
     Some(held_bit == 1)
 }
 
+/// Report #738: how far past `DecayStartTime` a client's charge clock must read at
+/// the release for the client to have entered Draining before it. The client goes
+/// Draining on the first held frame whose clock is past `DecayStartTime`, and the
+/// release reports the clock of the frame that let go, one frame later (17 ms at
+/// 60 fps, 33 ms at 30 fps). Retail's own edge was wider: its server entered Draining
+/// on its own clock, which trailed the client's by a median 33 ms.
+const CLIENT_DRAIN_FRAME_SECS: f32 = 0.025;
+
+/// Report #738 (Ravena, Pogagoga: "attacks feel delayed", "combos fail"). A charge
+/// held past `DecayStartTime` (`MinDamageTime + backswing * s`: 0.35 / 0.50 / 0.65 s
+/// for Light / Versatile / Heavy at speed 1) leaves Charging for Draining on the
+/// CLIENT: `PlayerChargingState$$OnLateUpdate@0x1d73fe4` calls
+/// `ChangeToDrainingState` (vtable slot 58) once `AttackChargeState$$IsDraining
+/// @0x1a4ef10` holds, i.e. `DetermineState@0x1a4ea78` is past
+/// `get_DecayStartTime` (slot 160). `PvpAvatar$$OnPlayerStateChanged@0x1791320`
+/// appends EVERY local state to the owner's `ActorStateHistory` (`AddState
+/// @0x206eda8`), Draining included, and `CheckShouldForceServerState@0x1792864`
+/// forces the server's state whenever an index both histories hold names different
+/// states. Retail's server mirrored the drain (460 of the owner's captured charges
+/// went 2 -> 14 -> 19, 798 went 2 -> 19; 787 gmid 42s to the owner, none about the
+/// opponent, as `PlayerDrainingState$$IsReplicated` is false). Ours never entered
+/// Draining, so every drained hold left its history one entry behind the client's,
+/// and the next of its frames to land after the client had moved on forced it back
+/// a state: a 44 after the client's combo gate restarted its Recovery and its charge
+/// one RTT late — the prod failures, server clock past `MinDamageTime` and client
+/// clock short by the player's RTT.
+///
+/// Called as a hold ends out of Charging (a swing or a cancel): when the client's own
+/// clock (or, without one, the server's) is past `DecayStartTime`, the Draining it
+/// went through is recorded in the history, with no frame of its own. The swing's 52
+/// then carries `… 2, 14, 19` like retail's; the owner's client is already past
+/// Draining by then, and the opponent never got a 42 from retail either. The server's
+/// own state stays Charging until the transition that follows: nothing else here
+/// keys on Draining, and only the history has to agree.
+fn record_client_drain(
+    f: &mut super::state::Fighter,
+    client_clock: Option<f32>,
+    server_secs: f32,
+    now: Instant,
+) -> bool {
+    if f.actor_state() != ActorStateType::Charging {
+        return false;
+    }
+    let clock = client_clock
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or(server_secs);
+    let decay = f
+        .loadout
+        .charge_params()
+        .decay_start_time(charge_speed_multiplier(f, now));
+    if clock <= decay + CLIENT_DRAIN_FRAME_SECS {
+        return false;
+    }
+    let _ = f.record_presentational_state(ActorStateType::PlayerDraining);
+    debug!(
+        "combat: {} drained (clock {:.3}s > DecayStartTime {decay:.3}s): Draining recorded in the history",
+        f.loadout.display_name, clock
+    );
+    true
+}
+
 /// Abort `sender`'s wind-up without a swing: the attack cancel (trackers #449,
 /// #551). Clears the charge clock so the finger's later release is "a release with
 /// no recorded press" and starts nothing; a fighter that was winding up goes Idle,
 /// whose client `OnEnter` resets the combo, and the drain mirrors that Idle to both
 /// viewers. `via` names the wire signal for the log: `gmid31` (gamepad) or
 /// `swipe_down` (touch, gmid-47 END_TRIGGER).
-fn cancel_charge(combat: &mut MatchCombat, sender: usize, now: Instant, via: &str) {
+///
+/// `client_clock` is the cancelling sample's own charge clock, when the signal
+/// carries one: a charge cancelled past `DecayStartTime` was cancelled out of the
+/// client's Draining, which its history records (report #738,
+/// [`record_client_drain`]).
+fn cancel_charge(
+    combat: &mut MatchCombat,
+    sender: usize,
+    now: Instant,
+    via: &str,
+    client_clock: Option<f32>,
+) {
     let Some(f) = combat.fighters.get_mut(sender) else {
         return;
     };
@@ -706,6 +778,12 @@ fn cancel_charge(combat: &mut MatchCombat, sender: usize, now: Instant, via: &st
         f.actor_state(),
         ActorStateType::Charging | ActorStateType::PlayerDraining
     );
+    if was_charging {
+        let server_secs = f
+            .charge_began_at
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+        record_client_drain(f, client_clock, server_secs, now);
+    }
     f.charge_press_at = None;
     f.charge_began_at = None;
     f.charge_side = None;
@@ -983,7 +1061,7 @@ pub fn on_c2s_input(
     // client leaves Charging for Idle, whose `OnEnter` resets the combo, so the
     // server does the same; the drain then mirrors the Idle to both viewers.
     if messages::user_message_gmid(user_data) == Some(messages::GMID_PLAYER_INPUT_CANCEL_CHARGE) {
-        cancel_charge(combat, sender, now, "gmid31");
+        cancel_charge(combat, sender, now, "gmid31", None);
         return Vec::new();
     }
 
@@ -1033,7 +1111,7 @@ pub fn on_c2s_input(
                     || f.attack_resume_pending
                     || f.charge_gate_pending)
             {
-                cancel_charge(combat, sender, now, "swipe_down");
+                cancel_charge(combat, sender, now, "swipe_down", sample.client_charge);
                 owner_frame = None;
             }
             if let Some(frame) = owner_frame.take() {
@@ -1532,6 +1610,13 @@ pub fn on_c2s_input(
             "combat: slot {sender} op46 UP (carrier 0x36) — hold {hold_secs:.3}s ×{swing_factor:.3}, \
              side {side:?} from x={:?}",
             combat.fighters[sender].last_input_x
+        );
+        // Report #738: a hold past `DecayStartTime` swung out of the client's Draining.
+        record_client_drain(
+            &mut combat.fighters[sender],
+            act.client_charge,
+            server_hold,
+            now,
         );
         return resolve_swing_with_side(combat, sender, target_slot, swing_factor, side, now);
     }
@@ -14313,6 +14398,251 @@ mod phase4_tests {
         out.extend(tick_through(&mut c, up, up + Duration::from_millis(100)));
         assert!(charges_to(&out, 0).is_empty(), "{:?}", charges_to(&out, 0));
         assert!(c.fighters[0].owner_charge_frame.is_none());
+    }
+
+    // -- Report #738: a hold past DecayStartTime is in the owner's state history ----
+
+    /// Every state-family frame about slot 0's avatar delivered to `viewer`, as
+    /// `(gmid, history)` with the history unpacked to `(index, stateId)` pairs.
+    fn own_histories_to(
+        c: &MatchCombat,
+        out: &[(usize, Vec<u8>)],
+        viewer: usize,
+    ) -> Vec<(i64, Vec<(u32, u8)>)> {
+        let avatar = c.fighters[0].net_object_id;
+        out.iter()
+            .filter(|(v, _)| *v == viewer)
+            .filter_map(|(_, f)| {
+                let gmid = messages::user_message_gmid(f)?;
+                let nd = arena_proto::parse_netdata(&f[2..]);
+                if nd.int(0) != Some(i64::from(avatar)) {
+                    return None;
+                }
+                let Some(arena_proto::NetDataValue::ByteArray(h)) = nd.get(7) else {
+                    return None;
+                };
+                let n = *h.first()? as usize;
+                let first = u32::from(u16::from_le_bytes([*h.get(1)?, *h.get(2)?]));
+                let states = h.get(3..3 + n)?;
+                Some((
+                    i64::from(gmid),
+                    states
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (first + i as u32, *s))
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
+    /// A port of `PvpAvatar$$CheckShouldForceServerState@0x1792864`: does the owner's
+    /// client abandon its own state for the server's `target`? Not when it is already
+    /// in it; otherwise yes when its local history is empty, when the server's history
+    /// runs past the local one, or when any index the two share names a different
+    /// state. (`ApplyStateChange@0x17922cc` then copies the server's history over the
+    /// local one and force-enters `target`, restarting that state's timers.)
+    fn client_forces(current: u8, target: u8, local: &[(u32, u8)], server: &[(u32, u8)]) -> bool {
+        if current == target {
+            return false;
+        }
+        let (Some(l_last), Some(s_last)) = (local.last(), server.last()) else {
+            return true;
+        };
+        if l_last.0 < s_last.0 {
+            return true;
+        }
+        let (mut i, mut j) = (0, 0);
+        while local[i].0 != server[j].0 {
+            if local[i].0 < server[j].0 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+            if i == local.len() || j == server.len() {
+                return true;
+            }
+        }
+        while j < server.len() {
+            if i < local.len() {
+                if local[i].1 != server[j].1 {
+                    return true;
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// A right swing held `hold` seconds on the client's clock (the fixture's Light
+    /// weapon reaches `DecayStartTime` at 0.35 s), committed at the returned instant.
+    fn right_swing_held(
+        c: &mut MatchCombat,
+        now: Instant,
+        hold: f32,
+    ) -> (Instant, Vec<(usize, Vec<u8>)>) {
+        let mut out = Vec::new();
+        out.extend(on_c2s_input(c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), now));
+        out.extend(on_c2s_input(c, 0, &make_act_frame(true, 0.0, false), now));
+        let release = now + Duration::from_secs_f32(hold);
+        out.extend(tick_through(c, now, release));
+        out.extend(on_c2s_input(c, 0, &make_pos_frame(RIGHT_X, 0.5, hold), release));
+        out.extend(on_c2s_input(c, 0, &make_act_frame(false, hold, false), release));
+        // The swing's state frames go out on the next tick's drain.
+        out.extend(tick_through(c, release, release + Duration::from_millis(4)));
+        (release, out)
+    }
+
+    /// Report #738 (Ravena, Pogagoga: attacks feel delayed, combos fail). A charge held
+    /// past `DecayStartTime` puts the CLIENT in Draining on its own
+    /// (`PlayerChargingState$$OnLateUpdate@0x1d73fe4` -> `ChangeToDrainingState` when
+    /// `AttackChargeState$$IsDraining@0x1a4ef10`), and
+    /// `PvpAvatar$$OnPlayerStateChanged@0x1791320` records every local state in its
+    /// history. Retail's server mirrored it: 460 of the owner's captured charges went
+    /// 2 -> 14 -> 19, against 798 that swung straight out of Charging. Ours never
+    /// entered Draining, so after every drained swing its history was one entry short
+    /// of the client's.
+    #[test]
+    fn report_738_a_drained_hold_is_in_the_swing_history() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (_, out) = right_swing_held(&mut c, now, 0.50);
+        let swing = own_histories_to(&c, &out, 0)
+            .into_iter()
+            .find(|(g, _)| *g == 52)
+            .expect("the owner gets its 52");
+        let tail: Vec<u8> = swing.1.iter().rev().take(3).rev().map(|(_, s)| *s).collect();
+        assert_eq!(
+            tail,
+            vec![2, 14, 19],
+            "Charging -> Draining -> AutoAttack: {:?}",
+            swing.1
+        );
+        // No gmid 42 goes to the opponent (`PlayerDrainingState$$IsReplicated` is
+        // false; retail's 787 captured 42s were all about the receiving client's own
+        // avatar), but its 52 carries the same history.
+        assert!(
+            out.iter()
+                .all(|(v, f)| *v == 0 || messages::user_message_gmid(f) != Some(42))
+        );
+        let theirs = own_histories_to(&c, &out, 1)
+            .into_iter()
+            .find(|(g, _)| *g == 52)
+            .expect("the opponent sees the swing");
+        assert_eq!(theirs.1, swing.1);
+    }
+
+    /// Report #738 control: a release short of `DecayStartTime` never drained, on the
+    /// plateau (0.33 s) or off it (0.25 s).
+    #[test]
+    fn report_738_an_undrained_hold_swings_straight_out_of_charging() {
+        for hold in [0.25_f32, 0.33] {
+            let now = Instant::now();
+            let mut c = live_combat(now);
+            let (_, out) = right_swing_held(&mut c, now, hold);
+            let swing = own_histories_to(&c, &out, 0)
+                .into_iter()
+                .find(|(g, _)| *g == 52)
+                .expect("the owner gets its 52");
+            let tail: Vec<u8> = swing.1.iter().rev().take(2).rev().map(|(_, s)| *s).collect();
+            assert_eq!(tail, vec![2, 19], "hold {hold}: {:?}", swing.1);
+        }
+    }
+
+    /// Report #738, the failure itself. After a drained right swing the player holds a
+    /// left combo through Recovery; the client enters Charging at its own combo gate.
+    /// The server's 52/43/44 for the drained swing reach it one RTT after it made those
+    /// moves itself. With the server's history one entry short, each of them disagreed
+    /// with the client's at the Draining index, so whichever arrived after the client
+    /// had moved on forced it back: a 44 after the gate restarted its Recovery and so
+    /// its charge one RTT late. That is the prod shape: server clock past
+    /// `MinDamageTime`, client clock short by the player's RTT (Meryl ~220 ms, Chuck
+    /// ~185, Pogagoga ~92, Swanne ~47), and almost only on opposite-side presses,
+    /// whose combo gate opens before a late 44 lands (251 of 3,418 vs 1 of 89).
+    #[test]
+    fn report_738_a_drained_swing_does_not_force_the_owner_out_of_its_next_charge() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, mut out) = right_swing_held(&mut c, now, 0.50);
+        let press = release + Duration::from_millis(100);
+        out.extend(tick_through(&mut c, release, press));
+        out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press));
+        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press));
+        let client_gate = release + Duration::from_millis(167);
+        out.extend(stream_left_samples(
+            &mut c,
+            press,
+            release + Duration::from_millis(400),
+            |t| t.saturating_duration_since(client_gate).as_secs_f32(),
+        ));
+        let frames = own_histories_to(&c, &out, 0);
+        // The client's own history: the server's at the drained swing's wind-up, then
+        // Draining, AutoAttack, FollowThrough, Recovery and the gated Charging.
+        let mut local = frames
+            .iter()
+            .find(|(g, _)| *g == 45)
+            .expect("the drained swing's wind-up")
+            .1
+            .clone();
+        let mut next = local.last().unwrap().0 + 1;
+        for s in [14_u8, 19, 17, 16, 2] {
+            local.push((next, s));
+            next += 1;
+        }
+        let tail_frames: Vec<_> = frames
+            .iter()
+            .filter(|(g, _)| matches!(*g, 52 | 43 | 44))
+            .collect();
+        assert_eq!(tail_frames.len(), 3, "52, 43, 44 of the drained swing: {tail_frames:?}");
+        for (gmid, server) in tail_frames {
+            let target = server.last().unwrap().1;
+            assert!(
+                !client_forces(2, target, &local, server),
+                "gmid {gmid} would force the charging owner into state {target}: \
+                 local {local:?} vs server {server:?}"
+            );
+        }
+        // Control: the port does force a client whose history disagrees, e.g. one that
+        // swung straight out of Charging, against the same 44.
+        let base = local.len() - 5;
+        let mut undrained = local[..base].to_vec();
+        for (i, s) in [19_u8, 17, 16, 2].into_iter().enumerate() {
+            undrained.push((local[base].0 + i as u32, s));
+        }
+        let (_, server) = frames.iter().find(|(g, _)| *g == 44).unwrap();
+        assert!(client_forces(2, 16, &undrained, server));
+    }
+
+    /// Report #738: a swipe-down cancel late in a hold leaves the client's Draining,
+    /// not its Charging (`PlayerDrainingState$$OnLateUpdate@0x1d747a4` -> Idle), and
+    /// the Idle that mirrors it carries `… 2, 14, 0`; an early one carries `… 2, 0`.
+    #[test]
+    fn report_738_a_late_cancel_leaves_draining() {
+        for (clock, want) in [(0.9_f32, vec![2_u8, 14, 0]), (0.2, vec![2, 0])] {
+            let now = Instant::now();
+            let mut c = live_combat(now);
+            let mut out = Vec::new();
+            out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), now));
+            out.extend(on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), now));
+            let t = now + Duration::from_secs_f32(clock);
+            out.extend(tick_through(&mut c, now, t));
+            out.extend(on_c2s_input(
+                &mut c,
+                0,
+                &make_pos_frame_with_flags(RIGHT_X, 0.30, clock, 1223),
+                t,
+            ));
+            out.extend(tick_through(&mut c, t, t + Duration::from_millis(4)));
+            assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+            let idle = own_histories_to(&c, &out, 0)
+                .into_iter()
+                .rfind(|(g, _)| *g == 39)
+                .expect("the cancel's Idle");
+            let tail: Vec<u8> =
+                idle.1[idle.1.len() - want.len()..].iter().map(|(_, s)| *s).collect();
+            assert_eq!(tail, want, "cancel at {clock}: {:?}", idle.1);
+        }
     }
 
     /// The decoders read the real prod NetData layout.
