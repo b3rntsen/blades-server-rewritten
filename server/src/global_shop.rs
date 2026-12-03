@@ -2379,7 +2379,7 @@ pub async fn purchase_global_shop(
                     &product_id,
                     u64::from(entry.character.0.level),
                     roll_nonce,
-                    &entry.inventory.0.item_templates(),
+                    &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
                     Some(&globals.static_data.chest_loots),
                 )
                 .unwrap_or(reward)

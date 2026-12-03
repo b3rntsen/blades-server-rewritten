@@ -297,6 +297,43 @@ impl RewardGrant {
     }
 }
 
+/// Every item template a character holds for the artifact rule (#705): its backpack
+/// and loadout, plus anything in a craft job. A tempered or enchanted item leaves
+/// the backpack while it is in the smithy and comes back on collect; a fresh copy
+/// granted in between would otherwise make the collect drop the player's own item.
+pub fn held_item_templates(
+    inventory: &CompleteInventory,
+    state: &crate::server_state::ServerState,
+) -> std::collections::HashSet<Uuid> {
+    let mut held = inventory.item_templates();
+    held.extend(state.crafting_item_templates());
+    held
+}
+
+/// Remove an artifact the character already holds from a gift's listing (#705), and
+/// cut a second copy within the gift to one, so the GET view shows what a claim
+/// would hand over. Returns the templates removed (once per removed copy).
+pub fn strip_duplicate_artifacts_from_gift(
+    def: &mut crate::static_data::GiftDef,
+    held: &std::collections::HashSet<Uuid>,
+) -> Vec<Uuid> {
+    use crate::features::store_bundles::is_artifact;
+    let mut seen = held.clone();
+    let mut removed = Vec::new();
+    def.items.retain_mut(|gi| {
+        if !is_artifact(&gi.item_template_id) {
+            return true;
+        }
+        let keep = u64::from(seen.insert(gi.item_template_id));
+        for _ in keep..gi.quantity {
+            removed.push(gi.item_template_id);
+        }
+        gi.quantity = gi.quantity.min(keep);
+        gi.quantity > 0
+    });
+    removed
+}
+
 /// Remove from `reward` every artifact the character already holds (`held`: its
 /// backpack and loadout templates, [`CompleteInventory::item_templates`]) and every
 /// second copy the grant itself names, returning the templates removed (#705).
@@ -339,6 +376,30 @@ pub fn apply_reward(
     character: &mut CompleteCharacter,
     tracker: &mut InventoryChangeTracker,
 ) {
+    apply_reward_inner(reward, wallet, inventory, character, tracker, true);
+}
+
+/// [`apply_reward`] for the player's OWN items coming back (a collected temper or
+/// enchant): the artifact rule does not apply, because the item was theirs before
+/// it went into the smithy. Refusing it would delete it (#705 review).
+pub fn apply_own_items_reward(
+    reward: &RewardGrant,
+    wallet: &mut CompleteWallet,
+    inventory: &mut CompleteInventory,
+    character: &mut CompleteCharacter,
+    tracker: &mut InventoryChangeTracker,
+) {
+    apply_reward_inner(reward, wallet, inventory, character, tracker, false);
+}
+
+fn apply_reward_inner(
+    reward: &RewardGrant,
+    wallet: &mut CompleteWallet,
+    inventory: &mut CompleteInventory,
+    character: &mut CompleteCharacter,
+    tracker: &mut InventoryChangeTracker,
+    unique_artifacts: bool,
+) {
     for (currency, amount) in &reward.currencies {
         wallet.credit(*currency, *amount);
     }
@@ -355,7 +416,8 @@ pub fn apply_reward(
         .collect();
     for ri in &reward.items {
         let template = ri.item.item_template_id;
-        if crate::features::store_bundles::is_artifact(&template)
+        if unique_artifacts
+            && crate::features::store_bundles::is_artifact(&template)
             && !held_artifacts.insert(template)
         {
             continue;
@@ -692,6 +754,97 @@ mod tests {
             1,
             "one copy from a grant naming two"
         );
+    }
+
+    /// #705 review, scenario A: a character already holding two copies (prod has
+    /// five) tempers one; collecting must hand it back, not drop it.
+    #[test]
+    fn own_items_reward_returns_a_tempered_artifact_even_when_a_copy_is_held() {
+        let mut w = CompleteWallet::default();
+        let mut ch = CompleteCharacter::default();
+        let (other_copy, tempered) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
+        let mut inv = empty_inventory();
+        inv.backpack.items.0.insert(other_copy, item(EBONY_MAIL));
+        let mut tracker = InventoryChangeTracker::default();
+        let back = RewardGrant {
+            items: vec![RewardItem {
+                id: tempered,
+                item: item(EBONY_MAIL),
+            }],
+            ..Default::default()
+        };
+        apply_own_items_reward(&back, &mut w, &mut inv, &mut ch, &mut tracker);
+        assert!(
+            inv.backpack.items.0.contains_key(&tempered),
+            "the player's own artifact comes back from the smithy"
+        );
+        assert!(tracker.modified_backpack.items.contains(&tempered));
+    }
+
+    #[test]
+    fn held_item_templates_counts_an_item_in_the_smithy() {
+        let inv = empty_inventory();
+        let mut state = crate::server_state::ServerState::default();
+        state.craft_jobs.push(crate::server_state::CraftJob {
+            id: Uuid::from_u128(1),
+            recipe_id: Uuid::from_u128(2),
+            building_id: Uuid::from_u128(3),
+            crafting_type_id: Uuid::from_u128(4),
+            completed_at_ms: 0,
+            results: serde_json::json!({"items": [{
+                "id": Uuid::from_u128(5).to_string(),
+                "itemTemplateId": EBONY_MAIL.to_string(),
+                "temperingLevel": 3,
+            }]}),
+            batch_size: None,
+        });
+        let held = held_item_templates(&inv, &state);
+        assert!(held.contains(&EBONY_MAIL));
+        // ...so a gift naming it is stripped while the temper runs (scenario B).
+        let mut reward = RewardGrant {
+            items: vec![RewardItem {
+                id: Uuid::from_u128(9),
+                item: item(EBONY_MAIL),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(strip_duplicate_artifacts(&mut reward, &held), vec![EBONY_MAIL]);
+    }
+
+    #[test]
+    fn gift_listing_drops_a_held_artifact_and_cuts_a_pair_to_one() {
+        use crate::static_data::{GiftDef, GiftItem};
+        let gi = |t: Uuid, q: u64| GiftItem {
+            item_template_id: t,
+            quantity: q,
+            arcane_tier: None,
+            enchanting: vec![],
+        };
+        let gems = Uuid::from_u128(0x6e);
+        let def = GiftDef {
+            global_gift_id: Uuid::from_u128(1),
+            items: vec![gi(gems, 500), gi(EBONY_MAIL, 2)],
+            chests: vec![],
+            start_time: 0,
+            end_time: i64::MAX,
+            claim_count_limit: 1,
+            description: None,
+        };
+        let mut fresh = def.clone();
+        assert_eq!(
+            strip_duplicate_artifacts_from_gift(&mut fresh, &Default::default()),
+            vec![EBONY_MAIL]
+        );
+        assert_eq!(fresh.items[1].quantity, 1, "a pair is cut to one");
+
+        let mut held = def.clone();
+        let removed = strip_duplicate_artifacts_from_gift(
+            &mut held,
+            &std::collections::HashSet::from([EBONY_MAIL]),
+        );
+        assert_eq!(removed, vec![EBONY_MAIL, EBONY_MAIL]);
+        assert_eq!(held.items.len(), 1, "only the gems are listed");
+        assert_eq!(held.items[0].item_template_id, gems);
     }
 
     #[test]

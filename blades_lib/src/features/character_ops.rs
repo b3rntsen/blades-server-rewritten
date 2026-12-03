@@ -440,7 +440,7 @@ pub fn apply_equipment_updates(
         })
         .map(|(slot, target)| (*slot, *target))
         .collect();
-    let accepted = refuse_second_artifact_copies(inv, accepted);
+    let accepted = refuse_second_artifact_copies(inv, accepted, tracker);
     let written: std::collections::HashSet<Uuid> = accepted.iter().map(|(s, _)| *s).collect();
 
     // Report #356: a slot whose target is the item ALREADY worn there is kept, not
@@ -529,9 +529,14 @@ pub fn apply_equipment_updates(
 /// anything is unequipped, so the slot keeps what it had. A copy worn in a slot the
 /// request leaves alone wins; between two written slots the lower slot id wins,
 /// so the outcome does not depend on `HashMap` order.
+///
+/// A refused slot is still listed in the response's `equippedItems` /
+/// `unequippedItemSlots`, restating what it really holds, so the client does not
+/// keep showing the refused copy as worn.
 fn refuse_second_artifact_copies(
     inv: &CompleteInventory,
     mut accepted: Vec<(Uuid, Option<Uuid>)>,
+    tracker: &mut InventoryChangeTracker,
 ) -> Vec<(Uuid, Option<Uuid>)> {
     use crate::features::store_bundles::is_artifact;
     let template_of = |id: &Uuid| owned_gear_item(inv, id).map(|i| i.item_template_id);
@@ -549,13 +554,17 @@ fn refuse_second_artifact_copies(
         .map(|(_, e)| e.item.item_template_id)
         .filter(is_artifact)
         .collect();
-    accepted.retain(|(_, target)| {
+    accepted.retain(|(slot, target)| {
         let Some(template) = target.as_ref().and_then(template_of) else {
             return true;
         };
         if !is_artifact(&template) || worn.insert(template) {
             return true;
         }
+        tracker
+            .modified_loadout
+            .modified_equipped_items
+            .insert(*slot);
         false
     });
     accepted
@@ -1085,6 +1094,13 @@ mod tests {
         assert!(
             inv.backpack.items.0.contains_key(&b),
             "and stays in the backpack"
+        );
+        // The response restates the refused slot (empty), so the client does not
+        // keep showing the refused copy as worn.
+        let update = inv.loadout.generate_client_update(&t.modified_loadout);
+        assert!(
+            update.unequipped_item_slots.contains(&s2),
+            "the refused slot is reported back"
         );
     }
 
