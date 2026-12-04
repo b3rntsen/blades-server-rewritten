@@ -11,31 +11,46 @@ in the Hash128 table as on the real record. It also cannot find a record at all
 when the served bytes have drifted from the recorded size — which is the case for
 ``common``, whose mirror copy is 429 bytes larger than its record says.
 
-## The format, as far as this needs it
+## The format — now fully decoded (2026-12, add_bundle.py)
 
     u32  version (1)
     u16  bundle count (1698 on Android)
     ...  Hash128 table, count * 16 bytes, ALPHABETICAL by bundle name
-    ...  one variable-length record per bundle, in that same order:
+    u16  pool count, then that many LEB128-prefixed UTF-8 dependency paths
+    ...  one variable-length record per bundle, in table order:
              u32  size
              u32  crc          (Unity's build CRC, over uncompressed content)
-             u16  asset-path count
-             ...  that many length-prefixed (LEB128) UTF-8 paths
-             u16  reference count
-             ...  that many u16 pairs
-    
-The records are variable-length, so the i-th one cannot be computed — it has to
-be found. Walking the whole chain would mean trusting every field in it; instead
-this triangulates from **anchors**: bundles whose served size is known and occurs
-exactly once in the file. An anchor at index ``a`` found at offset ``o`` implies
-``base = o - 10*a``, and records sitting in one unbroken run share a base. Two
-independent anchors that agree, plus a target record whose tail parses as a
-path list, is enough to patch eight bytes with confidence.
+             u16  asset count, then per asset:
+                      LEB128-prefixed UTF-8 path
+                      u16 dependency count, then (u16 table index, u16 pool index) pairs
+    u16  export-group count, then per group: 16-byte Uid, u32 mask, u16 n, n u16 table indices
+
+The earlier description here missed the path pool and put the "reference
+pairs" after the whole path list instead of after each path, which is why the
+chain could not be walked and these anchors were invented. The full parse
+(``asset_pack_compose.parse_extradata``) consumes the real file to its last
+byte, and ``locate_exact`` uses it. It agrees with every offset ``locate``
+finds and with the offsets pinned by hand for winter-r2 (``audio_sab`` at
+0xb5a25), and also finds the records ``locate`` refuses (``audio_sab``,
+``town_textures_sab``, ``wwise_sb_*``).
+
+``locate`` (below) triangulates from **anchors**: bundles whose served size is
+known and occurs exactly once in the file. An anchor at index ``a`` found at
+offset ``o`` implies ``base = o - 10*a``, and records sitting in one unbroken
+run share a base. Kept for ``PACK_LOCATOR=anchors`` (build_pack_v2.py) and as a cross-check.
 
 Anchors come from the mirror, which is the only place the served sizes exist.
 """
 
+import os
 import struct
+import sys
+
+# locate_exact needs asset_pack_compose.py: a sibling of this file, or in
+# <repo>/scripts/ in a checkout that serves the mirror.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, "..", "..", "scripts"))
+sys.path.insert(0, _HERE)
 
 RECORD_HEAD = 10  # u32 size + u32 crc + u16 path count
 
@@ -203,6 +218,37 @@ def locate_by_identity(blob, target, served_size, needle):
         raise SystemExit("%s: %d records of size %d name %r — refusing to guess"
                          % (target, len(hits), served_size, needle))
     return hits[0]
+
+
+def locate_exact(blob, names, target, sizes=None, tolerance=0.25, stock_hash=None):
+    """Offset of `target`'s record from the full parse: record i belongs to
+    table slot i, and `names` is the table in order.
+
+    A wrong `names` list is the one way this can be wrong, and then the size
+    edit would land in a different slot from the hash edit (which is found by
+    the stock hash). So `stock_hash` (the bundle's Hash128 from the same
+    hashes file) must be what the located slot holds, and the served size,
+    when known, must be within `tolerance` of the record."""
+    import asset_pack_compose
+    lay = asset_pack_compose.parse_extradata(bytes(blob))
+    if len(names) != lay.count:
+        raise SystemExit("%d names for %d table slots — wrong hashes file?"
+                         % (len(names), lay.count))
+    if target not in names:
+        raise KeyError("no such bundle: %s" % target)
+    slot = list(names).index(target)
+    if stock_hash is not None:
+        held = bytes(blob[6 + 16 * slot:22 + 16 * slot]).hex()
+        if held != stock_hash.lower():
+            raise SystemExit("%s: table slot %d holds %s, the hashes file says %s — "
+                             "wrong hashes file?" % (target, slot, held, stock_hash))
+    offset = lay.records[slot][0]
+    served = (sizes or {}).get(target)
+    recorded = struct.unpack_from("<I", blob, offset)[0]
+    if served and abs(recorded - served) > tolerance * served:
+        raise SystemExit("%s: record at 0x%x says %d bytes but we serve %d"
+                         % (target, offset, recorded, served))
+    return offset
 
 
 def read(blob, offset):

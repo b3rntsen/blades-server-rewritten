@@ -18,3 +18,6 @@ out*/
 *.resS
 *_preview.png
 pumpkin_src.png
+
+# The tests are source, not output (the repo root ignores test_*).
+!tests/test_*.py
