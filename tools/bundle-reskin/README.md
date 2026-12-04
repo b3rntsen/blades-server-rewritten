@@ -143,19 +143,26 @@ Before downloading a bundle the client looks it up in `<version>_ExtraData`
 **by `Hash128`**, and hands the stored CRC to Unity's cached download, which
 refuses a mismatch. Format (Android; the iOS file is a different, smaller table):
 
-    u32 version (1) | u16 count | count × raw Hash128, alphabetical
-    then one VARIABLE-length record per bundle, same order:
-      u32 size | u32 crc | u16 pathCount | length-prefixed asset paths | u16 refCount | u16 pairs
+    u32 version (1) | u16 N | N × raw Hash128, alphabetical (a bundle's INDEX is its slot)
+    u16 P | P × (LEB128 len + UTF-8)        pool of dependency asset paths
+    N VARIABLE-length records, table order:
+      u32 size | u32 crc | u16 asset count
+      per asset: LEB128 len + UTF-8 path | u16 k | k × (u16 table slot, u16 pool index)
+    u16 G | G × (16-byte Uid | u32 mask | u16 n | n × u16 table slot)   export groups
+
+  (`asset_pack_compose.parse_extradata` consumes the real Android file to its
+  last byte; [`docs/add-bundle.md`](../../docs/add-bundle.md) has the evidence.)
 
 * The CRC is Unity's build-pipeline CRC over the uncompressed content (it
   matches the `CRC:` line in a bundle's build `.manifest`), not `zlib.crc32`
   of the file. `crc_definition.py` and `record_layout.py` reproduce that proof.
 * **CRC 0 means "do not verify"**, which is what lets an authored bundle be
   downloaded at all.
-* Records are variable-length, so the i-th record cannot be computed, and
-  searching for a bundle's size is a coincidence detector. `extradata.locate`
-  works from the bundle's index, needs two agreeing anchors (from
-  `bundle_sizes.json`) and refuses rather than guesses.
+* Records are variable-length, and searching for a bundle's size is a
+  coincidence detector. `extradata.locate_exact` walks the full parse and takes
+  record *i* for table slot *i*, after checking that the slot holds the
+  bundle's stock hash. `build_pack_v2.py` uses it by default;
+  `PACK_LOCATOR=anchors` restores the older anchor locator `extradata.locate`.
 
 So a pack is three things, which `build_pack_v2.py <id> "<name>" name=patched.bundle[#offset] …`
 produces (files named by content hash, plus a `pack.json`):
@@ -169,6 +176,13 @@ produces (files named by content hash, plus a `pack.json`):
 
 `asset_pack_compose.py STOCK_MANIFEST STOCK_EXTRADATA pack1/ pack2/ --out DIR`
 merges several packs into one manifest + `_ExtraData` pair (stdlib only).
+
+**Brand-new bundles** (one you built in your own Unity project) go through
+`add_bundle.py`, which appends them to the manifest and `_ExtraData` and writes
+the same pack shape. Read [`docs/add-bundle.md`](../../docs/add-bundle.md)
+first: new bundles are appended, never inserted, and need unique prefab paths
+and CAB names. `python3 -m pytest tests/` covers it and the composer with
+small synthetic fixtures (no game data).
 
 ### Delivering a pack
 
