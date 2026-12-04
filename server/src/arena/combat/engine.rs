@@ -1614,6 +1614,9 @@ impl MatchInstance {
                         // and the result own the first ~216 ms.
                         if matches!(state, MatchState::ChooseLoadout) {
                             for f in self.combat.fighters.iter_mut() {
+                                // The client cleared its state history on PostRound, so
+                                // this Emote is index 0 of the next round (report #738).
+                                f.restart_state_history();
                                 f.force_actor_state(super::state::ActorStateType::Emote, now);
                             }
                             out.extend(resolve::drain_state_changes(&mut self.combat, now));
@@ -4807,6 +4810,73 @@ pub(in crate::arena::combat) mod tests {
             }
         }
         panic!("the walk never reached ChooseLoadout");
+    }
+
+    /// **Report #738 — round 2 opens the owner's state history at the Emote.** The
+    /// client clears its histories on PostRound (`PvpEncounter$$OnEnterPostRound
+    /// @0x17845c0` -> `PvpAvatar$$ResetStateHistory@0x1784770`), so the round-end
+    /// Emote is its index 0 and the InRound Idle index 1; retail's owner frames carry
+    /// exactly that (186/186 round-start Idles: `[Emote, Idle]` from index 0). We
+    /// cleared at InRound instead, so round 2 started `[Idle]@0`, one entry short of
+    /// the client for the whole round, and `CheckShouldForceServerState@0x1792864`
+    /// compared every state at the wrong index (combos failing from round 2 on).
+    #[test]
+    fn round_two_history_starts_with_the_emote_then_idle_for_both_owners() {
+        let (mut m, t0) = live_inst(2);
+        let (_death, t) = swing_until_death(&mut m, 0, t0);
+        let objs = [
+            m.combat.fighters[0].net_object_id as i64,
+            m.combat.fighters[1].net_object_id as i64,
+        ];
+        // Every generic state frame each OWNER receives about itself, as
+        // (state, packed history), in order.
+        let mut own: [Vec<(i64, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
+        let step = Duration::from_millis(100);
+        for i in 1..=600u32 {
+            for (viewer, b) in m.on_tick(2, t + step * i) {
+                if b.len() <= 2 || b[1] != 0x36 || viewer > 1 {
+                    continue;
+                }
+                let nd = arena_proto::parse_netdata(&b[2..]);
+                if nd.int(3) != Some(39) || nd.int(0) != Some(objs[viewer]) {
+                    continue;
+                }
+                let hist = match nd.get(7) {
+                    Some(arena_proto::NetDataValue::ByteArray(h)) => h.clone(),
+                    other => panic!("39 without a ByteArray history: {other:?}"),
+                };
+                own[viewer].push((nd.int(6).unwrap(), hist));
+            }
+            if m.phase() == FlowState::StateTimeout {
+                break;
+            }
+        }
+        assert_eq!(m.phase(), FlowState::StateTimeout, "round 2 must re-open");
+        let emote = ActorStateType::Emote as u8;
+        let idle = ActorStateType::Idle as u8;
+        for (slot, frames) in own.iter().enumerate() {
+            let e = frames
+                .iter()
+                .find(|(st, _)| *st == emote as i64)
+                .unwrap_or_else(|| panic!("slot {slot}: no round-end Emote: {frames:?}"));
+            assert_eq!(
+                e.1,
+                vec![1, 0, 0, emote],
+                "slot {slot}: the round-end Emote opens the new round's history"
+            );
+            let last = frames.last().unwrap();
+            assert_eq!(last.0, idle as i64, "slot {slot}: round 2 opens in Idle");
+            assert_eq!(
+                last.1,
+                vec![2, 0, 0, emote, idle],
+                "slot {slot}: round 2's Idle is index 1, after the Emote"
+            );
+        }
+        // The resolver's own ring agrees with what went on the wire.
+        assert_eq!(
+            m.combat.fighters[0].packed_state_history(),
+            vec![2, 0, 0, emote, idle]
+        );
     }
 
     /// **12-D5 / #227 — a round-1 death must be SHOWN.** The client displays a death
