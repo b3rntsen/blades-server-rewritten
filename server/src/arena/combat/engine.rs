@@ -260,9 +260,14 @@ fn elo_opponent_trophies(own: &PrePvpState, opponent: Option<(&PrePvpState, bool
 
 /// Build the capture-derived `rewardNewLevelArena` object independently of the
 /// match state machine so its exact wire shape can be regression-tested.
+///
+/// `items` are the promotion items this card grants (the Blades piece of a new
+/// arena, #319) — exactly the list the card also puts in
+/// `inventory.backpack.items`, so empty when the card hides them.
 fn promotion_reward_json(
     promo: &crate::arena::arena_ladder::PromotionRewards,
     chests: &[messages::MatchEndChest],
+    items: &[blades_lib::economy::RewardItem],
 ) -> serde_json::Value {
     if promo.is_empty() {
         return serde_json::json!({});
@@ -271,6 +276,13 @@ fn promotion_reward_json(
     let mut value = serde_json::Map::new();
     if !chests.is_empty() {
         value.insert("chests".into(), serde_json::json!(chests));
+    }
+    // The new-arena reward screen lists what this block holds. With the Blades
+    // piece only in `inventory.backpack.items` it showed the Gems and chests and
+    // no piece, and could hang (#762/#763). Same `items` shape as the match
+    // `reward` block's #401 weapon, which the client renders.
+    if !items.is_empty() {
+        value.insert("items".into(), serde_json::json!(items));
     }
     if !promo.stackable_items.is_empty() {
         value.insert(
@@ -2286,7 +2298,8 @@ impl MatchInstance {
             // retail does when no tier changes.
             let ladder_promo =
                 arena_ladder::promotion_rewards(p.high_water, post_high_water, level);
-            let reward_new_level_arena = promotion_reward_json(&ladder_promo, &promotion_chests);
+            let reward_new_level_arena =
+                promotion_reward_json(&ladder_promo, &promotion_chests, &inventory_items);
 
             let wallet_gold = f
                 .loadout
@@ -2940,7 +2953,7 @@ pub(in crate::arena::combat) mod tests {
             tier: 2,
             level: 86,
         }];
-        let value = super::promotion_reward_json(&promo, &chests);
+        let value = super::promotion_reward_json(&promo, &chests, &[]);
         assert_eq!(
             value["stackableItems"]["d94bab85-53d5-4c9c-a637-acd94fc66c98"],
             serde_json::json!(3)
@@ -2957,7 +2970,7 @@ pub(in crate::arena::combat) mod tests {
     #[test]
     fn a_new_arena_puts_its_gems_on_the_match_end_card() {
         let promo = crate::arena::arena_ladder::promotion_rewards(499, 500, 86);
-        let value = super::promotion_reward_json(&promo, &[]);
+        let value = super::promotion_reward_json(&promo, &[], &[]);
         // Retail's 50, doubled by the owner-approved #390/#391 policy.
         assert_eq!(
             value["currencies"]["470c8f58-a8dd-4c07-8c92-843b785e1139"],
@@ -2970,8 +2983,58 @@ pub(in crate::arena::combat) mod tests {
     fn a_rung_without_currencies_adds_no_currencies_key() {
         let promo = crate::arena::arena_ladder::promotion_rewards(180, 206, 86);
         assert!(promo.currencies.is_empty(), "precondition");
-        let value = super::promotion_reward_json(&promo, &[]);
+        let value = super::promotion_reward_json(&promo, &[], &[]);
         assert!(value.get("currencies").is_none());
+    }
+
+    /// Tracker #762 / #763: the new-arena reward screen is built from
+    /// `rewardNewLevelArena`. It showed the Gems and the Elder chest(s) but never
+    /// the Blades piece, because that piece rode only in `inventory.backpack.items`.
+    /// The piece the card grants must be listed in the promotion block too, in the
+    /// `items` shape the match `reward` block already uses for the #401 weapon.
+    #[test]
+    fn a_new_arena_puts_its_blades_piece_on_the_reward_screen() {
+        let character = uuid::Uuid::from_u128(0x762);
+        let season = uuid::Uuid::from_u128(0x3ee6);
+        let promo = crate::arena::arena_ladder::promotion_rewards(970, 1025, 73);
+        let items = crate::arena::arena_ladder::card_promotion_items(
+            &promo,
+            character,
+            season,
+            &Default::default(),
+            true,
+        );
+        assert_eq!(items.len(), 1, "precondition: 1000 grants the Gauntlets");
+        let chests = vec![super::messages::MatchEndChest {
+            id: "113".into(),
+            tier: 4,
+            level: 73,
+        }];
+        let value = super::promotion_reward_json(&promo, &chests, &items);
+        let listed = value["items"]
+            .as_array()
+            .expect("rewardNewLevelArena.items");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0]["itemTemplateId"],
+            serde_json::json!("2e1fd199-7d1e-4ac1-b6a1-c51d3a92389b"),
+            "Blades Gauntlets"
+        );
+        assert_eq!(listed[0]["id"], serde_json::json!(items[0].id.to_string()));
+        // The rest of the block is unchanged.
+        assert_eq!(value["chests"][0]["tier"], serde_json::json!(4));
+        assert!(value["currencies"].is_object());
+        assert_eq!(value["characterXp"], serde_json::json!(0));
+    }
+
+    /// CONTROL: when the card carries no promotion item (a rung without one, the
+    /// switch off, or the piece already owned) there is no `items` key — the
+    /// retail shape of every captured promotion.
+    #[test]
+    fn a_promotion_without_a_card_item_adds_no_items_key() {
+        let promo = crate::arena::arena_ladder::promotion_rewards(970, 1025, 73);
+        let value = super::promotion_reward_json(&promo, &[], &[]);
+        assert!(value.get("items").is_none());
     }
 
     /// The op51 REMOVE must reach the wire, not just the state layer.
