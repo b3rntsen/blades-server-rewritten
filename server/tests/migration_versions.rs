@@ -29,7 +29,10 @@ fn migration_versions_are_unique() {
         by_version.entry(version).or_default().push(name);
     }
     assert!(by_version.len() > 10, "found too few migrations in {dir:?}");
-    let dups: Vec<_> = by_version.values().filter(|names| names.len() > 1).collect();
+    let dups: Vec<_> = by_version
+        .values()
+        .filter(|names| names.len() > 1)
+        .collect();
     assert!(
         dups.is_empty(),
         "migrations sharing a diesel version (rename one; see docker-compose.arena.yml RENAMES): {dups:?}"

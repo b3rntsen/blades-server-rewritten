@@ -1061,8 +1061,7 @@ impl MatchInstance {
                     // echo above is never withheld.
                     let sender_hides = self.hides_guffaw.get(sender).copied().unwrap_or(false);
                     let opp_hides = self.hides_guffaw.get(opp).copied().unwrap_or(false);
-                    if (sender_hides || opp_hides)
-                        && crate::global_shop::is_guffaw_emote(&emote_id)
+                    if (sender_hides || opp_hides) && crate::global_shop::is_guffaw_emote(&emote_id)
                     {
                         let who = if opp_hides { "opponent" } else { "emoter" };
                         info!(
@@ -1489,8 +1488,7 @@ impl MatchInstance {
                     // Leaving the VICTORY screen (the pending state is PostMatch) takes
                     // ONE player's Continue, not every player's — see
                     // `take_victory_continue`. Report #691.
-                    let hold_elapsed =
-                        now.duration_since(self.combat.phase_entered) >= hold_before;
+                    let hold_elapsed = now.duration_since(self.combat.phase_entered) >= hold_before;
                     let advance = if matches!(state, MatchState::PostMatch) {
                         self.take_victory_continue(hold_elapsed)
                     } else {
@@ -1739,7 +1737,9 @@ impl MatchInstance {
         }
         let who: Vec<usize> = self.skip_state_requested.iter().copied().collect();
         self.skip_state_requested.clear();
-        info!("combat FSM: Continue on the victory screen (op57) from slot(s) {who:?} — leaving Victory");
+        info!(
+            "combat FSM: Continue on the victory screen (op57) from slot(s) {who:?} — leaving Victory"
+        );
         true
     }
 
@@ -6038,7 +6038,11 @@ pub(in crate::arena::combat) mod tests {
         let inside = E.opens_at_secs + 900;
         // Slot 0 swings (its input is seen); slot 1 never sends a byte.
         let cards = event_cards_with_input(inside, [Some(4), Some(4)], [true, false]);
-        assert_eq!(card_sigil(&cards[&0]), None, "the player facing an idle side");
+        assert_eq!(
+            card_sigil(&cards[&0]),
+            None,
+            "the player facing an idle side"
+        );
         assert_eq!(card_sigil(&cards[&1]), None, "the idle side");
         let cards = event_cards_with_input(inside, [Some(4), Some(4)], [true, true]);
         assert_eq!(card_sigil(&cards[&0]), Some(5));

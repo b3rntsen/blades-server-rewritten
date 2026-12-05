@@ -1123,21 +1123,22 @@ mod tests {
     #[test]
     fn inventory_upgrade_stops_at_the_highest_tier_sold() {
         // #469 adds tiers 9-11 at 2,560 gems each (HauDrauf, msg 3077); #505
-        // halves tiers 1-8 but keeps these at 2,560.
+        // halves tiers 1-8 but keeps these at 2,560; #774 adds 12-13 on the
+        // same terms.
         let mut character = CompleteCharacter {
             inventory_level: 8,
             ..CompleteCharacter::default()
         };
         let mut wallet = wallet_of(&[(GEMS, 100_000)]);
-        for expected in [2_560u64, 2_560, 2_560] {
+        for expected in [2_560u64, 2_560, 2_560, 2_560, 2_560] {
             assert_eq!(
                 apply_inventory_upgrade(&mut character, &mut wallet).unwrap(),
                 expected
             );
         }
-        assert_eq!(character.inventory_level, 11);
+        assert_eq!(character.inventory_level, 13);
         assert!(apply_inventory_upgrade(&mut character, &mut wallet).is_err());
-        assert_eq!(wallet.balance(GEMS), 100_000 - 7_680);
+        assert_eq!(wallet.balance(GEMS), 100_000 - 12_800);
     }
 
     #[test]
@@ -1150,8 +1151,10 @@ mod tests {
         }
         assert_eq!(
             paid,
-            [5, 20, 40, 80, 160, 320, 640, 1280, 2560, 2560, 2560],
-            "tiers 1-8 at half retail, 9-11 unchanged"
+            [
+                5, 20, 40, 80, 160, 320, 640, 1280, 2560, 2560, 2560, 2560, 2560
+            ],
+            "tiers 1-8 at half retail, 9-13 at 2,560"
         );
     }
 

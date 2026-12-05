@@ -22,12 +22,13 @@
 //!
 //! ```text
 //! capacity = 40                              _initialPlayerInventorySize
-//!          + 10 x inventoryLevel (0..=11)    _playerInventoryLevelList._capacity
+//!          + 10 x inventoryLevel (0..=13)    _playerInventoryLevelList._capacity
 //!          + Load Bearer perk bonus          10 at rank 1, +5 a rank, 50 at rank 9
 //! ```
 //!
 //! Tiers 1-8 are retail's (40 + 80 = 120 at the top); tiers 9-11 are the three
-//! +10 tiers of tracker #469, which the shipped asset pack adds. Checked against
+//! +10 tiers of tracker #469 and 12-13 the two of #774, which the asset pack
+//! adds (a client without those rows clamps to its own top row). Checked against
 //! a live character: inventory level 8 with Load Bearer rank 3 is 140, the
 //! number that player's client shows.
 //!
@@ -566,11 +567,16 @@ mod tests {
         assert_eq!(backpack_capacity(&character(0, 0)), 40);
         assert_eq!(backpack_capacity(&character(8, 0)), 120, "retail's top");
         assert_eq!(backpack_capacity(&character(11, 0)), 150, "tiers 9-11");
+        assert_eq!(
+            backpack_capacity(&character(13, 0)),
+            170,
+            "tiers 12-13 (#774)"
+        );
         assert_eq!(backpack_capacity(&character(8, 3)), 140);
         assert_eq!(backpack_capacity(&character(11, 9)), 200);
         // A level or rank past the table clamps to the top row, as the client's
         // `GetInventoryCapacity` does.
-        assert_eq!(backpack_capacity(&character(40, 0)), 150);
+        assert_eq!(backpack_capacity(&character(40, 0)), 170);
         assert_eq!(backpack_capacity(&character(0, 99)), 90);
         assert_eq!(
             (1..=9).map(load_bearer_slots).collect::<Vec<_>>(),

@@ -8678,8 +8678,8 @@ mod tests {
         /// standings and season rewards all follow the alt that made them.
         mod alts_are_separate_characters {
             use super::super::super::{
-                apply_restore, award_belongs_to_alt_for_tests, import_is_another_alt, import_outgoing_alt,
-                restore_incoming_alt_state, snapshot_character_parking,
+                apply_restore, award_belongs_to_alt_for_tests, import_is_another_alt,
+                import_outgoing_alt, restore_incoming_alt_state, snapshot_character_parking,
             };
             use super::*;
             use crate::arena::season_store;
@@ -9818,7 +9818,10 @@ mod tests {
             #[test]
             fn an_unstamped_main_named_by_the_hint_is_another_alt() {
                 let (main, other) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
-                assert!(import_is_another_alt(import_outgoing_alt(None, main, other), other));
+                assert!(import_is_another_alt(
+                    import_outgoing_alt(None, main, other),
+                    other
+                ));
                 assert!(
                     !import_is_another_alt(import_outgoing_alt(None, other, other), other),
                     "a hint naming the incoming alt is the same character"

@@ -48,8 +48,8 @@ mod community_hunt;
 mod craft;
 mod credentials;
 mod daily_reward;
-mod dev_alt_lock;
 mod december;
+mod dev_alt_lock;
 mod dungeon;
 mod dungeon_update;
 #[cfg(test)]
