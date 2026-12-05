@@ -108,8 +108,9 @@ pub fn apply_respec(ch: &mut CompleteCharacter, stamina: u32, magicka: u32) {
 /// Like 9-11 they need the asset pack's matching `InventoryData` rows
 /// (`patch_common.py --tier 12:120:2560 --tier 13:130:2560`). To revert #774,
 /// drop the last two entries.
-pub const INVENTORY_UPGRADE_GEM_COST: [u64; 14] =
-    [0, 5, 20, 40, 80, 160, 320, 640, 1280, 2560, 2560, 2560, 2560, 2560];
+pub const INVENTORY_UPGRADE_GEM_COST: [u64; 14] = [
+    0, 5, 20, 40, 80, 160, 320, 640, 1280, 2560, 2560, 2560, 2560, 2560,
+];
 
 /// Highest backpack tier the server will sell.
 pub const MAX_INVENTORY_LEVEL: u16 = (INVENTORY_UPGRADE_GEM_COST.len() - 1) as u16;

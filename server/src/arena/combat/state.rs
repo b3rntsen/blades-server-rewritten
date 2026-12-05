@@ -3332,9 +3332,9 @@ impl Fighter {
         {
             removes.push((StatusEffectType::StaggeredWeakness, 0.0));
         }
-        let remaining = self
-            .staggered_until
-            .map_or(0.0, |until| until.saturating_duration_since(now).as_secs_f32());
+        let remaining = self.staggered_until.map_or(0.0, |until| {
+            until.saturating_duration_since(now).as_secs_f32()
+        });
         removes.push((StatusEffectType::Staggered, remaining));
         self.staggered_until = None;
         self.weakness_rating = 0.0;

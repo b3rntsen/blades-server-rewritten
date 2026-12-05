@@ -567,7 +567,11 @@ mod tests {
         assert_eq!(backpack_capacity(&character(0, 0)), 40);
         assert_eq!(backpack_capacity(&character(8, 0)), 120, "retail's top");
         assert_eq!(backpack_capacity(&character(11, 0)), 150, "tiers 9-11");
-        assert_eq!(backpack_capacity(&character(13, 0)), 170, "tiers 12-13 (#774)");
+        assert_eq!(
+            backpack_capacity(&character(13, 0)),
+            170,
+            "tiers 12-13 (#774)"
+        );
         assert_eq!(backpack_capacity(&character(8, 3)), 140);
         assert_eq!(backpack_capacity(&character(11, 9)), 200);
         // A level or rank past the table clamps to the top row, as the client's

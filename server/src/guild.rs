@@ -5228,8 +5228,8 @@ async fn donation_target(
     // (#667), and collected only by that alt (#745) — is allowed. Only the
     // alt being played may not fund its own request.
     let addressed = addressed_alt(conn, req).await?;
-    let to_own_parked_alt = addressed.account == Some(donor_user_id)
-        && matches!(addressed.scope, AltScope::Parked(_));
+    let to_own_parked_alt =
+        addressed.account == Some(donor_user_id) && matches!(addressed.scope, AltScope::Parked(_));
     if !to_own_parked_alt
         && (req.requester_user_id == donor_user_id
             || addressed.account == Some(donor_user_id)
@@ -6232,7 +6232,9 @@ mod self_donation_is_refused {
 
     fn target_body() -> String {
         let src = include_str!("guild.rs");
-        let start = src.find("async fn donation_target(").expect("donation_target");
+        let start = src
+            .find("async fn donation_target(")
+            .expect("donation_target");
         let rest = &src[start..];
         let end = rest.find("\n}\n").unwrap_or(rest.len());
         rest[..end].to_string()

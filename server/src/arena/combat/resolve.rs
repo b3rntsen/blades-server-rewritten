@@ -1023,15 +1023,11 @@ pub fn on_c2s_input(
             // cancelled; the bit on a sample outside a hold means nothing.
             // Report #689: the first sample of a touch whose press found only the
             // previous gesture's geometry names the side the charge was started on.
-            if f.charge_side.is_none()
-                && (f.charge_press_at.is_some() || f.charge_gate_pending)
-            {
+            if f.charge_side.is_none() && (f.charge_press_at.is_some() || f.charge_gate_pending) {
                 f.charge_side = classify_side_from_x(sample.x);
             }
             if sample.end_attack_trigger_ready
-                && (f.charge_press_at.is_some()
-                    || f.attack_resume_pending
-                    || f.charge_gate_pending)
+                && (f.charge_press_at.is_some() || f.attack_resume_pending || f.charge_gate_pending)
             {
                 cancel_charge(combat, sender, now, "swipe_down");
                 owner_frame = None;
@@ -1141,9 +1137,13 @@ pub fn on_c2s_input(
             if let Some(act) = parse_input_activate(user_data).filter(|a| !a.held) {
                 info!(
                     "combat attack_input: gsid={} input=player slot={sender} actor={} outcome=staggered block_zone={:?} client_charge={:?} staggered_ms={}",
-                    combat.game_session_id, combat.fighters[sender].loadout.display_name,
-                    act.block_zone, act.client_charge,
-                    combat.fighters[sender].staggered_until.map_or(0, |t| t.saturating_duration_since(now).as_millis()),
+                    combat.game_session_id,
+                    combat.fighters[sender].loadout.display_name,
+                    act.block_zone,
+                    act.client_charge,
+                    combat.fighters[sender]
+                        .staggered_until
+                        .map_or(0, |t| t.saturating_duration_since(now).as_millis()),
                 );
             }
             debug!("combat: slot {sender} input ignored — staggered");
@@ -1468,7 +1468,9 @@ pub fn on_c2s_input(
         let press_hold = combat.fighters[sender]
             .charge_gate_pressed_at
             .take()
-            .map_or(server_hold, |t| now.saturating_duration_since(t).as_secs_f32());
+            .map_or(server_hold, |t| {
+                now.saturating_duration_since(t).as_secs_f32()
+            });
         // The client's own charge clock, when it is plausible (see `judged_hold_secs`).
         let hold_secs = judged_hold_secs_anchored(server_hold, press_hold, act.client_charge);
         let swing_factor = match charge_swing_factor(&combat.fighters[sender], hold_secs, now) {
@@ -5712,9 +5714,7 @@ fn resume_gated_charge(
     // (`PlayerActorState$$ChangeStateIfRequired@0x1d5c444`), so it does not jump to
     // Charging until the cast is over. Entering Charging here would interrupt the
     // cast whose cost was already paid. Keep holding the press.
-    if f.in_channel_pose(now)
-        || f.executions.iter().any(|e| !e.is_maneuver && now < e.until)
-    {
+    if f.in_channel_pose(now) || f.executions.iter().any(|e| !e.is_maneuver && now < e.until) {
         return None;
     }
     if f.maneuver_active(now) {
@@ -5753,8 +5753,7 @@ fn resume_gated_charge(
                 // Held with no side, it opened at the neutral gate (after a Left or
                 // Right swing); at the release it is judged on the combo gate.
                 None => {
-                    !at_release
-                        && matches!(f.last_swing_side, ActiveSide::Left | ActiveSide::Right)
+                    !at_release && matches!(f.last_swing_side, ActiveSide::Left | ActiveSide::Right)
                 }
             };
             let gate = if same_side {
@@ -5763,7 +5762,9 @@ fn resume_gated_charge(
                 params.recovery_to_combo_time
             };
             let opened = f.state_entered + Duration::from_secs_f32(gate.max(0.0));
-            f.charge_gate_pressed_at.map_or(opened, |p| opened.max(p)).min(now)
+            f.charge_gate_pressed_at
+                .map_or(opened, |p| opened.max(p))
+                .min(now)
         }
         ChargeGate::Open => now,
         ChargeGate::OpensAt(_) | ChargeGate::AwaitingRecovery => return None,
@@ -8838,9 +8839,17 @@ mod tests {
     fn heavy_swing_652(combat: &mut MatchCombat, t: Instant) -> Instant {
         combat.fighters[0].loadout.weapon.weight = Some(super::super::tables::Weight::Heavy);
         let act = super::phase4_tests::make_act_frame;
-        let _ = on_c2s_input(combat, 0, &act(true, 0.0, false), t - Duration::from_millis(450));
+        let _ = on_c2s_input(
+            combat,
+            0,
+            &act(true, 0.0, false),
+            t - Duration::from_millis(450),
+        );
         let _ = on_c2s_input(combat, 0, &act(false, 0.45, false), t);
-        assert!(combat.pending_hits.iter().any(|h| h.sender == 0), "precondition: swing");
+        assert!(
+            combat.pending_hits.iter().any(|h| h.sender == 0),
+            "precondition: swing"
+        );
         combat.fighters[0].recovery_began_at.unwrap()
     }
 
@@ -8872,7 +8881,10 @@ mod tests {
             &super::phase4_tests::make_act_frame(true, 0.0, true),
             t + Duration::from_millis(20),
         );
-        assert!(combat.fighters[0].guard_gate_pending, "precondition: guard deferred");
+        assert!(
+            combat.fighters[0].guard_gate_pending,
+            "precondition: guard deferred"
+        );
         let cast_at = recovery + Duration::from_millis(300);
         let _ = on_tick(&mut combat, cast_at, false);
         let _ = drain_state_changes(&mut combat, cast_at);
@@ -8933,7 +8945,6 @@ mod tests {
         let _ = on_tick(&mut combat, late, false);
         assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
     }
-
 
     /// Report #608 fixture: the reporter's Ebony Light Hammer (prod, read-only SELECT
     /// 2026-11-23) — Weapon Poison Damage t10, optionally Fortify Primary Enchant
@@ -13805,8 +13816,18 @@ mod phase4_tests {
         out.extend(on_c2s_input(c, 0, &make_act_frame(true, 0.0, false), now));
         out.extend(tick_through(c, now, now + Duration::from_millis(250)));
         let release = now + Duration::from_millis(250);
-        out.extend(on_c2s_input(c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.25), release));
-        out.extend(on_c2s_input(c, 0, &make_act_frame(false, 0.25, false), release));
+        out.extend(on_c2s_input(
+            c,
+            0,
+            &make_pos_frame(RIGHT_X, 0.5, 0.25),
+            release,
+        ));
+        out.extend(on_c2s_input(
+            c,
+            0,
+            &make_act_frame(false, 0.25, false),
+            release,
+        ));
         (release, out)
     }
 
@@ -13827,7 +13848,12 @@ mod phase4_tests {
         // HauDrauf's presses landed 92-135 ms after the previous release.
         let press = release + Duration::from_millis(100);
         out.extend(tick_through(&mut c, release, press));
-        out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press));
+        out.extend(on_c2s_input(
+            &mut c,
+            0,
+            &make_pos_frame(LEFT_X, 0.5, 0.0),
+            press,
+        ));
         let at_press = on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
         assert!(
             own_state_frames(&at_press).iter().all(|f| f.0 != 45),
@@ -13838,11 +13864,25 @@ mod phase4_tests {
         out.extend(at_press);
 
         let gate = release + Duration::from_millis(50 + 17 + 100);
-        out.extend(tick_through(&mut c, press, gate + Duration::from_millis(240)));
+        out.extend(tick_through(
+            &mut c,
+            press,
+            gate + Duration::from_millis(240),
+        ));
         assert_eq!(c.fighters[0].actor_state(), ActorStateType::Charging);
         let rel2 = gate + Duration::from_millis(240);
-        out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.24), rel2));
-        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(false, 0.24, false), rel2));
+        out.extend(on_c2s_input(
+            &mut c,
+            0,
+            &make_pos_frame(LEFT_X, 0.5, 0.24),
+            rel2,
+        ));
+        out.extend(on_c2s_input(
+            &mut c,
+            0,
+            &make_act_frame(false, 0.24, false),
+            rel2,
+        ));
         out.extend(land(&mut c, rel2));
 
         let seq = own_state_frames(&out);
@@ -13908,8 +13948,17 @@ mod phase4_tests {
         on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
         let up = release + Duration::from_millis(130);
         let mut out = tick_through(&mut c, press, up);
-        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), up));
-        out.extend(tick_through(&mut c, up, release + Duration::from_millis(700)));
+        out.extend(on_c2s_input(
+            &mut c,
+            0,
+            &make_act_frame(false, 0.0, false),
+            up,
+        ));
+        out.extend(tick_through(
+            &mut c,
+            up,
+            release + Duration::from_millis(700),
+        ));
         let gmids: Vec<i64> = own_state_frames(&out).iter().map(|f| f.0).collect();
         assert!(!gmids.contains(&45), "no Charging: {gmids:?}");
         assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
@@ -13932,11 +13981,27 @@ mod phase4_tests {
         on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
         let sample = press + Duration::from_millis(20);
         let mut out = tick_through(&mut c, press, sample);
-        out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), sample));
-        out.extend(tick_through(&mut c, sample, release + Duration::from_millis(200)));
-        let charges: Vec<_> = own_state_frames(&out).into_iter().filter(|f| f.0 == 45).collect();
+        out.extend(on_c2s_input(
+            &mut c,
+            0,
+            &make_pos_frame(LEFT_X, 0.5, 0.0),
+            sample,
+        ));
+        out.extend(tick_through(
+            &mut c,
+            sample,
+            release + Duration::from_millis(200),
+        ));
+        let charges: Vec<_> = own_state_frames(&out)
+            .into_iter()
+            .filter(|f| f.0 == 45)
+            .collect();
         assert_eq!(charges.len(), 1, "{charges:?}");
-        assert_eq!(charges[0].4, Some(2), "Left, not the previous swing's Right");
+        assert_eq!(
+            charges[0].4,
+            Some(2),
+            "Left, not the previous swing's Right"
+        );
         assert_eq!(c.fighters[0].charge_side, Some(ActiveSide::Left));
     }
 
@@ -13951,7 +14016,10 @@ mod phase4_tests {
         on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), press);
         on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
         let out = tick_through(&mut c, press, release + Duration::from_millis(500));
-        let charges: Vec<_> = own_state_frames(&out).into_iter().filter(|f| f.0 == 45).collect();
+        let charges: Vec<_> = own_state_frames(&out)
+            .into_iter()
+            .filter(|f| f.0 == 45)
+            .collect();
         assert_eq!(charges.len(), 1, "{charges:?}");
         assert!(
             (charges[0].3 - 0.40).abs() < 0.0025,
@@ -13973,11 +14041,17 @@ mod phase4_tests {
         tick_through(&mut c, release, press);
         on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), press);
         on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
-        assert!(c.fighters[0].charge_gate_pending, "precondition: press held");
+        assert!(
+            c.fighters[0].charge_gate_pending,
+            "precondition: press held"
+        );
         let block = release + Duration::from_millis(130);
         tick_through(&mut c, press, block);
         on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, true), block);
-        assert!(c.fighters[0].guard_gate_pending, "precondition: guard deferred");
+        assert!(
+            c.fighters[0].guard_gate_pending,
+            "precondition: guard deferred"
+        );
         let up = release + Duration::from_millis(200);
         tick_through(&mut c, block, up);
         on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), up);
@@ -13986,7 +14060,11 @@ mod phase4_tests {
         assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking);
         let raised = c.fighters[0].block_raised_at.expect("the guard went up");
         let want = release + Duration::from_millis(67 + 250);
-        let off = if raised > want { raised - want } else { want - raised };
+        let off = if raised > want {
+            raised - want
+        } else {
+            want - raised
+        };
         assert!(
             off <= Duration::from_millis(3),
             "rises at recoveryToBlockTime: {off:?} off"
@@ -14008,7 +14086,10 @@ mod phase4_tests {
         tick_through(&mut c, release, press);
         on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), press);
         on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
-        assert!(c.fighters[0].charge_gate_pending, "precondition: press held");
+        assert!(
+            c.fighters[0].charge_gate_pending,
+            "precondition: press held"
+        );
         // Fireball 0.25 s into Recovery.
         let cast = release + Duration::from_millis(67 + 250);
         tick_through(&mut c, press, cast);
@@ -14022,10 +14103,14 @@ mod phase4_tests {
         frame.extend_from_slice(FIREBALL.as_bytes());
         let mut out = on_c2s_input(&mut c, 0, &frame, cast);
         assert!(
-            out.iter().any(|(_, f)| messages::user_message_gmid(f) == Some(53)),
+            out.iter()
+                .any(|(_, f)| messages::user_message_gmid(f) == Some(53)),
             "precondition: the cast was accepted"
         );
-        assert!(c.fighters[0].magicka < full, "precondition: the cast was paid for");
+        assert!(
+            c.fighters[0].magicka < full,
+            "precondition: the cast was paid for"
+        );
         // Fireball channels for 0.9 s.
         let channel_end = cast + Duration::from_millis(900);
         let during = tick_through(&mut c, cast, channel_end - Duration::from_millis(4));
@@ -14045,7 +14130,8 @@ mod phase4_tests {
         );
         out.extend(after.iter().cloned());
         assert!(
-            out.iter().all(|(_, f)| messages::user_message_gmid(f) != Some(59)),
+            out.iter()
+                .all(|(_, f)| messages::user_message_gmid(f) != Some(59)),
             "no InterruptAbility"
         );
         assert!(
@@ -14054,7 +14140,10 @@ mod phase4_tests {
             c.fighters[0].magicka
         );
         assert_eq!(
-            own_state_frames(&after).iter().filter(|f| f.0 == 45).count(),
+            own_state_frames(&after)
+                .iter()
+                .filter(|f| f.0 == 45)
+                .count(),
             1,
             "the press, still held, charges once the cast is over"
         );
@@ -14084,15 +14173,21 @@ mod phase4_tests {
             tick_through(&mut c, now, rel1);
             on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.25), rel1);
             on_c2s_input(&mut c, 0, &make_act_frame(false, 0.25, false), rel1);
-            assert_eq!(c.fighters[0].actor_state(), ActorStateType::PlayerAutoAttack);
+            assert_eq!(
+                c.fighters[0].actor_state(),
+                ActorStateType::PlayerAutoAttack
+            );
             land(&mut c, rel1);
             // The next press, 100 ms after the client's release, queued behind it.
-            let press = (client_release + Duration::from_millis(100))
-                .max(rel1 + Duration::from_millis(1));
+            let press =
+                (client_release + Duration::from_millis(100)).max(rel1 + Duration::from_millis(1));
             tick_through(&mut c, rel1, press);
             on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press);
             on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
-            assert!(c.fighters[0].charge_gate_pending, "precondition: press held");
+            assert!(
+                c.fighters[0].charge_gate_pending,
+                "precondition: press held"
+            );
             // The client's gate: Recovery 67 ms after its release, plus 0.10 s.
             let rel2 = client_release + Duration::from_millis(167 + hold_ms);
             tick_through(&mut c, press, rel2);
@@ -14151,10 +14246,21 @@ mod phase4_tests {
                 own_state_frames(&out).iter().all(|f| f.0 != 45),
                 "no Charging before the side is known"
             );
-            out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(x, 0.5, 0.0), sample));
-            out.extend(tick_through(&mut c, sample, release + Duration::from_millis(520)));
-            let charges: Vec<_> =
-                own_state_frames(&out).into_iter().filter(|f| f.0 == 45).collect();
+            out.extend(on_c2s_input(
+                &mut c,
+                0,
+                &make_pos_frame(x, 0.5, 0.0),
+                sample,
+            ));
+            out.extend(tick_through(
+                &mut c,
+                sample,
+                release + Duration::from_millis(520),
+            ));
+            let charges: Vec<_> = own_state_frames(&out)
+                .into_iter()
+                .filter(|f| f.0 == 45)
+                .collect();
             assert_eq!(charges.len(), 1, "{charges:?}");
             assert!(
                 (charges[0].3 - want_tir).abs() < 0.0025,
@@ -14182,7 +14288,12 @@ mod phase4_tests {
         let rel = now + Duration::from_millis(250);
         tick_through(&mut c, now, rel);
         let mut out = on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.25), rel);
-        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(false, 0.25, false), rel));
+        out.extend(on_c2s_input(
+            &mut c,
+            0,
+            &make_act_frame(false, 0.25, false),
+            rel,
+        ));
         out.extend(tick_through(&mut c, rel, rel + Duration::from_millis(10)));
         assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
         assert!(
@@ -14222,7 +14333,12 @@ mod phase4_tests {
         let mut next_sample = from;
         while t < to {
             if t >= next_sample {
-                out.extend(on_c2s_input(c, 0, &make_pos_frame(LEFT_X, 0.5, clock(t)), t));
+                out.extend(on_c2s_input(
+                    c,
+                    0,
+                    &make_pos_frame(LEFT_X, 0.5, clock(t)),
+                    t,
+                ));
                 next_sample = t + Duration::from_millis(33);
             }
             out.extend(on_tick(c, t, false));
@@ -14249,10 +14365,12 @@ mod phase4_tests {
         tick_through(&mut c, release, press);
         on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press);
         on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
-        assert!(c.fighters[0].charge_gate_pending, "precondition: press held");
+        assert!(
+            c.fighters[0].charge_gate_pending,
+            "precondition: press held"
+        );
         // The server's gate is release + 167 ms; the client keeps reporting 0.
-        let out =
-            stream_left_samples(&mut c, press, release + Duration::from_millis(450), |_| 0.0);
+        let out = stream_left_samples(&mut c, press, release + Duration::from_millis(450), |_| 0.0);
         assert_eq!(
             c.fighters[0].actor_state(),
             ActorStateType::Charging,
@@ -14290,7 +14408,11 @@ mod phase4_tests {
             });
         let own = charges_to(&gate_to_first_sample, 0);
         assert_eq!(own.len(), 1, "exactly one 45 to the owner: {own:?}");
-        assert!((own[0] - 0.10).abs() < 0.0025, "time in Recovery is the gate: {}", own[0]);
+        assert!(
+            (own[0] - 0.10).abs() < 0.0025,
+            "time in Recovery is the gate: {}",
+            own[0]
+        );
         assert_eq!(charges_to(&gate_to_first_sample, 1).len(), 1);
     }
 
@@ -14309,7 +14431,12 @@ mod phase4_tests {
         let mut out =
             stream_left_samples(&mut c, press, release + Duration::from_millis(300), |_| 0.0);
         let up = release + Duration::from_millis(300);
-        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), up));
+        out.extend(on_c2s_input(
+            &mut c,
+            0,
+            &make_act_frame(false, 0.0, false),
+            up,
+        ));
         out.extend(tick_through(&mut c, up, up + Duration::from_millis(100)));
         assert!(charges_to(&out, 0).is_empty(), "{:?}", charges_to(&out, 0));
         assert!(c.fighters[0].owner_charge_frame.is_none());
@@ -15819,7 +15946,10 @@ mod phase4_tests {
     fn assert_near(got: Option<Instant>, want: Instant) {
         let got = got.expect("guard raised");
         let diff = if got > want { got - want } else { want - got };
-        assert!(diff < Duration::from_millis(1), "raised {diff:?} off the gate");
+        assert!(
+            diff < Duration::from_millis(1),
+            "raised {diff:?} off the gate"
+        );
     }
 
     fn heavy(combat: &mut MatchCombat, slot: usize) {
@@ -15831,12 +15961,19 @@ mod phase4_tests {
     fn commit_swing(combat: &mut MatchCombat, slot: usize, hold_ms: u64, t: Instant) -> Instant {
         let press = t - Duration::from_millis(hold_ms);
         on_c2s_input(combat, slot, &make_act_frame(true, 0.0, false), press);
-        on_c2s_input(combat, slot, &make_act_frame(false, hold_ms as f32 / 1000.0, false), t);
+        on_c2s_input(
+            combat,
+            slot,
+            &make_act_frame(false, hold_ms as f32 / 1000.0, false),
+            t,
+        );
         assert!(
             combat.pending_hits.iter().any(|h| h.sender == slot),
             "precondition: the swing committed"
         );
-        combat.fighters[slot].recovery_began_at.expect("swing schedules Recovery")
+        combat.fighters[slot]
+            .recovery_began_at
+            .expect("swing schedules Recovery")
     }
 
     #[test]
@@ -15861,12 +15998,18 @@ mod phase4_tests {
             combat.fighters[1].health < hp_before,
             "the committed swing must still land"
         );
-        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+        assert_eq!(
+            combat.fighters[0].actor_state(),
+            ActorStateType::PlayerRecovery
+        );
 
         // Not yet at 0.65 s into Recovery...
         let early = recovery + Duration::from_millis(650);
         let _ = on_tick(&mut combat, early, false);
-        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+        assert_eq!(
+            combat.fighters[0].actor_state(),
+            ActorStateType::PlayerRecovery
+        );
         assert!(combat.fighters[0].block_phase(early).is_none());
 
         // ...and up, timed from exactly recoveryToBlockTime (0.70 s), once past it.
@@ -15911,7 +16054,10 @@ mod phase4_tests {
             combat.pending_hits.iter().any(|h| h.sender == 0),
             "the release after a mid-charge block press must still swing"
         );
-        assert!(combat.fighters[0].guard_held, "the block button is still down");
+        assert!(
+            combat.fighters[0].guard_held,
+            "the block button is still down"
+        );
         let recovery = combat.fighters[0].recovery_began_at.unwrap();
 
         // And the held guard goes up when the swing's Recovery gate opens.
@@ -15967,7 +16113,10 @@ mod phase4_tests {
             t + Duration::from_millis(100),
         );
         let _ = on_tick(&mut combat, recovery + Duration::from_millis(200), false);
-        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+        assert_eq!(
+            combat.fighters[0].actor_state(),
+            ActorStateType::PlayerRecovery
+        );
         let _ = on_tick(&mut combat, recovery + Duration::from_millis(270), false);
         assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
         assert_near(
@@ -15985,7 +16134,10 @@ mod phase4_tests {
         let recovery = commit_swing(&mut combat, 0, 450, t);
         let at = recovery + Duration::from_millis(800);
         let _ = on_tick(&mut combat, at, false);
-        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::PlayerRecovery);
+        assert_eq!(
+            combat.fighters[0].actor_state(),
+            ActorStateType::PlayerRecovery
+        );
         on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), at);
         assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
         assert_eq!(combat.fighters[0].block_raised_at, Some(at));
@@ -19127,7 +19279,10 @@ mod shipped_effects_tests {
                     return None;
                 }
                 let nd = arena_proto::parse_netdata(&f[2..]);
-                let apply = matches!(nd.props.get(&4), Some(arena_proto::NetDataValue::Bool(true)));
+                let apply = matches!(
+                    nd.props.get(&4),
+                    Some(arena_proto::NetDataValue::Bool(true))
+                );
                 let secs = match nd.props.get(&6) {
                     Some(arena_proto::NetDataValue::Float(v)) => *v,
                     _ => 0.0,
@@ -19179,12 +19334,14 @@ mod shipped_effects_tests {
         let i58 = first_gmid_669(&out, 58).unwrap_or_else(|| panic!("{name}: op58"));
         let removes: Vec<_> = op51s_669(&out)
             .into_iter()
-            .filter(|(_, st, apply, _)| {
-                !apply && (*st == STAGGERED_669 || *st == WEAKNESS_669)
-            })
+            .filter(|(_, st, apply, _)| !apply && (*st == STAGGERED_669 || *st == WEAKNESS_669))
             .collect();
         let stag: Vec<_> = removes.iter().filter(|r| r.1 == STAGGERED_669).collect();
-        assert_eq!(stag.len(), 2, "{name}: one Staggered remove per viewer, got {removes:?}");
+        assert_eq!(
+            stag.len(),
+            2,
+            "{name}: one Staggered remove per viewer, got {removes:?}"
+        );
         for r in &stag {
             assert!(
                 i38 < r.0 && r.0 < i58,
@@ -19216,12 +19373,22 @@ mod shipped_effects_tests {
         };
         assert_eq!(
             &blob[blob.len() - 2..],
-            &[ActorStateType::Staggered as u8, ActorStateType::Maneuver as u8],
+            &[
+                ActorStateType::Staggered as u8,
+                ActorStateType::Maneuver as u8
+            ],
             "{name}: history ring must end `05 0b`"
         );
-        assert_eq!(gmid_count_669(&out, 39), 0, "{name}: no generic state frame at the cast");
+        assert_eq!(
+            gmid_count_669(&out, 39),
+            0,
+            "{name}: no generic state frame at the cast"
+        );
 
-        assert!(!c.fighters[0].is_staggered(cast_at), "{name}: the stagger has ended");
+        assert!(
+            !c.fighters[0].is_staggered(cast_at),
+            "{name}: the stagger has ended"
+        );
         assert_eq!(c.fighters[0].actor_state(), ActorStateType::Maneuver);
         let again = emit_status_removals(&mut c, cast_at + Duration::from_millis(20));
         assert!(
@@ -19236,7 +19403,10 @@ mod shipped_effects_tests {
         )
         .unwrap_or_else(|| panic!("{name}: authored maneuver timing"))
         .end;
-        assert!(0.6 + end + 0.05 < 2.5, "{name}: the maneuver must end inside the old stun");
+        assert!(
+            0.6 + end + 0.05 < 2.5,
+            "{name}: the maneuver must end inside the old stun"
+        );
         let is_idle = |f: &Vec<u8>| {
             messages::user_message_gmid(f) == Some(39)
                 && arena_proto::parse_netdata(&f[2..]).int(6)
@@ -19338,7 +19508,12 @@ mod shipped_effects_tests {
     /// a spurious op39 Maneuver). Retail: remove first, in every captured case.
     #[test]
     fn report_669_a_dodge_through_a_stagger_removes_it_before_the_op58() {
-        for name in ["AdrenalineDodge", "DodgingStrike", "RenewingDodge", "FocusingDodge"] {
+        for name in [
+            "AdrenalineDodge",
+            "DodgingStrike",
+            "RenewingDodge",
+            "FocusingDodge",
+        ] {
             assert_quick_maneuver_ends_stagger(name, false);
         }
     }
@@ -25129,7 +25304,11 @@ mod crit_charge_combo_tests {
             let mut out = resolve_ability_cast(&mut c, 0, 1, &frame, &ea, cast_at);
             // Tick at 20 Hz through the clip, as the engine does.
             for step in 1..=40 {
-                out.extend(on_tick(&mut c, cast_at + Duration::from_millis(50 * step), false));
+                out.extend(on_tick(
+                    &mut c,
+                    cast_at + Duration::from_millis(50 * step),
+                    false,
+                ));
             }
             // The maneuver's own hit: source 3, WeaponManeuver.
             op50s(&out)
@@ -27099,7 +27278,9 @@ mod block_log_tests {
 #[cfg(test)]
 mod report_659_tests {
     use super::super::state::{AbilityTag, ActorStateType, BlockPhase, EquippedAbility};
-    use super::phase4_tests::{make_act_frame, make_cancel_charge_frame, make_pos_frame_with_flags};
+    use super::phase4_tests::{
+        make_act_frame, make_cancel_charge_frame, make_pos_frame_with_flags,
+    };
     use super::tests::make_live_combat;
     use super::*;
 
@@ -27300,7 +27481,11 @@ mod report_659_tests {
     // blockZone=false release). The block button is still held: the guard stays.
 
     fn assert_guard_survives_attack_lift(c: &mut MatchCombat, at: Instant) {
-        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking, "precondition");
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::Blocking,
+            "precondition"
+        );
         let out = c2s(c, &make_act_frame(false, 0.5, false), at);
         assert_eq!(
             c.fighters[0].actor_state(),
@@ -27327,9 +27512,21 @@ mod report_659_tests {
         let t0 = Instant::now();
         let mut c = make_live_combat(t0);
         let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
-        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.70, 0.59, 0.2, 200), ms(t0, 200));
-        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.72, 0.30, 0.3, 1223), ms(t0, 300));
-        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle, "precondition: cancelled");
+        let _ = c2s(
+            &mut c,
+            &make_pos_frame_with_flags(0.70, 0.59, 0.2, 200),
+            ms(t0, 200),
+        );
+        let _ = c2s(
+            &mut c,
+            &make_pos_frame_with_flags(0.72, 0.30, 0.3, 1223),
+            ms(t0, 300),
+        );
+        assert_eq!(
+            c.fighters[0].actor_state(),
+            ActorStateType::Idle,
+            "precondition: cancelled"
+        );
         let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 400));
         assert_guard_survives_attack_lift(&mut c, ms(t0, 520));
     }
@@ -27343,8 +27540,16 @@ mod report_659_tests {
         let _ = c2s(&mut c, &make_act_frame(true, 0.0, false), t0);
         let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 100));
         assert!(c.fighters[0].guard_gate_pending, "precondition: deferred");
-        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.70, 0.59, 0.2, 200), ms(t0, 200));
-        let _ = c2s(&mut c, &make_pos_frame_with_flags(0.72, 0.30, 0.3, 1223), ms(t0, 300));
+        let _ = c2s(
+            &mut c,
+            &make_pos_frame_with_flags(0.70, 0.59, 0.2, 200),
+            ms(t0, 200),
+        );
+        let _ = c2s(
+            &mut c,
+            &make_pos_frame_with_flags(0.72, 0.30, 0.3, 1223),
+            ms(t0, 300),
+        );
         let mut tt = ms(t0, 300);
         for _ in 0..5 {
             tt += Duration::from_millis(20);

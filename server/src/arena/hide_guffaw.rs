@@ -95,7 +95,9 @@ pub async fn hides_guffaw(pool: &Option<crate::DbPool>, user_id: Uuid) -> bool {
     match get_hide_guffaw(&mut conn, user_id).await {
         Ok(hide) => hide,
         Err(e) => {
-            log::warn!("hide-guffaw: lookup for user {user_id} failed ({e}) — hiding Guffaw (the default)");
+            log::warn!(
+                "hide-guffaw: lookup for user {user_id} failed ({e}) — hiding Guffaw (the default)"
+            );
             true
         }
     }
