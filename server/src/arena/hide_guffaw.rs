@@ -17,7 +17,8 @@
 //! ON = NOT hidden. Since #678/#701 (both kept by HauDrauf's #773 wording) Guffaw
 //! travels between two players only when BOTH have it on: the arena relays it only
 //! if neither side hides it ([`crate::arena::combat::engine`], op72). A player
-//! with it off neither sees an opponent's Guffaw nor sends their own to anyone.
+//! with it off neither sees an opponent's Guffaw nor sends their own to anyone,
+//! and does not see their own either ("aus ist dann ganz aus", HauDrauf, #678).
 //!
 //! CHOSEN = a row exists (#773). The website asks every signed-in player who has
 //! not chosen yet, in a modal that only the two answers close. The 2 accounts that

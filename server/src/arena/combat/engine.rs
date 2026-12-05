@@ -1050,6 +1050,17 @@ impl MatchInstance {
                 );
                 return out;
             }
+            // HauDrauf, #678 (2026-12-05): "aus ist dann ganz aus". A player with
+            // Guffaw off does not see even their own: the client plays the
+            // emoter's animation only from this echo, so withholding it is enough.
+            if self.hides_guffaw.get(sender).copied().unwrap_or(false)
+                && crate::global_shop::is_guffaw_emote(&emote_id)
+            {
+                info!(
+                    "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") dropped: the emoter has Guffaw off (#678)"
+                );
+                return out;
+            }
             if let Some(emoter) = self.combat.fighters.get(sender) {
                 let relay = messages::play_emote_relay(emoter.net_object_id, &emote_id);
                 // Echo to the emoter first (its own animation), then relay to the opponent.
@@ -1058,8 +1069,8 @@ impl MatchInstance {
                     // Tracker #678: a viewer who opted out of Guffaw is not sent the
                     // opponent's. #701 (HauDrauf approved): it works both ways, so a
                     // player who hides Guffaw cannot send it either. Together (#773):
-                    // Guffaw reaches the opponent only when BOTH have it on. The
-                    // emoter's own echo above is never withheld.
+                    // Guffaw reaches the opponent only when BOTH have it on. (An
+                    // emoter with it off never gets here: dropped above, no echo.)
                     let sender_hides = self.hides_guffaw.get(sender).copied().unwrap_or(false);
                     let opp_hides = self.hides_guffaw.get(opp).copied().unwrap_or(false);
                     if (sender_hides || opp_hides)
@@ -7689,7 +7700,8 @@ pub(in crate::arena::combat) mod tests {
 
     /// Tracker #773 (HauDrauf's wording): "Guffaw reaches an opponent only if you
     /// have both switched it on." Every on/off pair, both directions: the opponent
-    /// gets it only from on+on; the emoter's own echo is never withheld (#701).
+    /// gets it only from on+on. HauDrauf, #678 2026-12-05: "aus ist dann ganz aus"
+    /// — a player with it off does not see even their own Guffaw (no echo).
     #[test]
     fn guffaw_reaches_the_opponent_only_when_both_have_it_on() {
         let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
@@ -7699,22 +7711,27 @@ pub(in crate::arena::combat) mod tests {
             m.set_slot_hides_guffaw(0, !on0);
             m.set_slot_hides_guffaw(1, !on1);
             let both = on0 && on1;
-            let expect = |me: usize, opp: usize| if both { vec![me, opp] } else { vec![me] };
+            let expect = |me: usize, opp: usize, me_on: bool| match (both, me_on) {
+                (true, _) => vec![me, opp],
+                (false, true) => vec![me],
+                (false, false) => vec![],
+            };
             assert_eq!(
                 emote_viewers(&mut m, 0, &guffaw, t0),
-                expect(0, 1),
+                expect(0, 1, on0),
                 "on {on0}/{on1}, 0 emotes"
             );
             assert_eq!(
                 emote_viewers(&mut m, 1, &guffaw, t0),
-                expect(1, 0),
+                expect(1, 0, on1),
                 "on {on0}/{on1}, 1 emotes"
             );
         }
     }
 
     /// Tracker #678: a viewer who opted out is not sent the opponent's Guffaw; the
-    /// emoter still gets its echo, the other direction is untouched, and every
+    /// emoter (who has it on) still gets its echo, the opted-out player's own Guffaw
+    /// reaches nobody, and every
     /// other emote still reaches the opted-out viewer.
     #[test]
     fn an_opted_out_viewer_does_not_receive_the_opponents_guffaw() {
@@ -7731,10 +7748,9 @@ pub(in crate::arena::combat) mod tests {
             vec![0],
             "the id is matched case-insensitively"
         );
-        assert_eq!(
-            emote_viewers(&mut m, 1, &guffaw, t0),
-            vec![1],
-            "#701: the opted-out player's OWN Guffaw echoes to them but does not reach the opponent"
+        assert!(
+            emote_viewers(&mut m, 1, &guffaw, t0).is_empty(),
+            "#678 \"aus ist ganz aus\": the opted-out player's own Guffaw reaches nobody, not even them"
         );
         let heart = crate::global_shop::HEART_EMOTE_TEMPLATE.to_string();
         assert_eq!(
@@ -7745,15 +7761,17 @@ pub(in crate::arena::combat) mod tests {
         assert_eq!(emote_viewers(&mut m, 0, "emote_wave", t0), vec![0, 1]);
     }
 
-    /// Tracker #678: both opted out — each still sees only their own Guffaw.
+    /// Tracker #678: both opted out — nobody sees any Guffaw, their own included.
     #[test]
-    fn two_opted_out_players_each_see_only_their_own_guffaw() {
+    fn two_opted_out_players_see_no_guffaw_at_all() {
         let (mut m, t0) = live_inst(2);
         m.set_slot_hides_guffaw(0, true);
         m.set_slot_hides_guffaw(1, true);
         let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
-        assert_eq!(emote_viewers(&mut m, 0, &guffaw, t0), vec![0]);
-        assert_eq!(emote_viewers(&mut m, 1, &guffaw, t0), vec![1]);
+        assert!(emote_viewers(&mut m, 0, &guffaw, t0).is_empty());
+        assert!(emote_viewers(&mut m, 1, &guffaw, t0).is_empty());
+        let heart = crate::global_shop::HEART_EMOTE_TEMPLATE.to_string();
+        assert_eq!(emote_viewers(&mut m, 0, &heart, t0), vec![0, 1], "the Heart is untouched");
     }
 
     /// The #638 kill switch still swallows every Guffaw, the emoter's echo
