@@ -1057,8 +1057,9 @@ impl MatchInstance {
                 if let Some(opp) = self.combat.opponent_of(sender) {
                     // Tracker #678: a viewer who opted out of Guffaw is not sent the
                     // opponent's. #701 (HauDrauf approved): it works both ways, so a
-                    // player who hides Guffaw cannot send it either. The emoter's own
-                    // echo above is never withheld.
+                    // player who hides Guffaw cannot send it either. Together (#773):
+                    // Guffaw reaches the opponent only when BOTH have it on. The
+                    // emoter's own echo above is never withheld.
                     let sender_hides = self.hides_guffaw.get(sender).copied().unwrap_or(false);
                     let opp_hides = self.hides_guffaw.get(opp).copied().unwrap_or(false);
                     if (sender_hides || opp_hides)
@@ -7684,6 +7685,32 @@ pub(in crate::arena::combat) mod tests {
         m.guffaw_kill_switch = false;
         assert_eq!(emote_viewers(&mut m, 0, &guffaw, t0), vec![0, 1]);
         assert_eq!(m.phase(), FlowState::StateTimeout);
+    }
+
+    /// Tracker #773 (HauDrauf's wording): "Guffaw reaches an opponent only if you
+    /// have both switched it on." Every on/off pair, both directions: the opponent
+    /// gets it only from on+on; the emoter's own echo is never withheld (#701).
+    #[test]
+    fn guffaw_reaches_the_opponent_only_when_both_have_it_on() {
+        let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
+        for (on0, on1) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (mut m, t0) = live_inst(2);
+            m.guffaw_kill_switch = false;
+            m.set_slot_hides_guffaw(0, !on0);
+            m.set_slot_hides_guffaw(1, !on1);
+            let both = on0 && on1;
+            let expect = |me: usize, opp: usize| if both { vec![me, opp] } else { vec![me] };
+            assert_eq!(
+                emote_viewers(&mut m, 0, &guffaw, t0),
+                expect(0, 1),
+                "on {on0}/{on1}, 0 emotes"
+            );
+            assert_eq!(
+                emote_viewers(&mut m, 1, &guffaw, t0),
+                expect(1, 0),
+                "on {on0}/{on1}, 1 emotes"
+            );
+        }
     }
 
     /// Tracker #678: a viewer who opted out is not sent the opponent's Guffaw; the

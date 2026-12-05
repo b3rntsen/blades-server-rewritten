@@ -928,6 +928,17 @@ pub(crate) const TOWN_LEVEL_UP_OFFERS: &[(u64, Uuid)] = &[
 /// REVERT SWITCH: `false` serves Guffaw again and stops selling the Heart.
 pub(crate) const HEART_REPLACES_GUFFAW_638: bool = true;
 
+/// HauDrauf's rule (tracker #773, 2026-12-05, reversible common-good rule):
+/// Guffaw goes back on sale now that each player decides on the website whether
+/// it reaches them at all ([`crate::arena::hide_guffaw`], #678: it plays between
+/// two players only when both switched it on). The Heart stays exactly as #638
+/// made it: [`swap_guffaw_for_heart`] COPIES Guffaw's rows to the Heart instead
+/// of moving them, so both are sold in the same windows, each counted under its
+/// own tracking ids.
+///
+/// REVERT SWITCH: `false` takes Guffaw out of the shop again (the #638 state).
+pub(crate) const GUFFAW_BACK_IN_SHOP_773: bool = true;
+
 /// `IAP_Emote_Guffaw` / `EmoteOffer_Guffaw`, the product the replay serves.
 pub(crate) const GUFFAW_EMOTE_OFFER: Uuid = uuid::uuid!("23931dab-b680-4eb4-900e-1e0e5180bc55");
 
@@ -985,10 +996,12 @@ pub(crate) fn heart_offer_grant() -> RewardGrant {
     }
 }
 
-/// Hand Guffaw's catalogue rows to the Heart (#638), once, as the static data
-/// loads: the key under `wrapper` (`globalShopWindows` holds a list of windows
-/// per product, `globalShopOverrides` one entry), and every string inside the
-/// moved rows that names Guffaw, i.e. the top-level and `maxPurchaseLimits`
+/// Give the Heart a copy of Guffaw's catalogue rows (#638), once, as the static
+/// data loads. Guffaw keeps its own rows while [`GUFFAW_BACK_IN_SHOP_773`] is on;
+/// with it off they are moved, which takes Guffaw out of the shop. In the
+/// Heart's copy the key under `wrapper` is renamed (`globalShopWindows` holds a
+/// list of windows per product, `globalShopOverrides` one entry), and so is every
+/// string inside the copied rows that names Guffaw, i.e. the top-level and `maxPurchaseLimits`
 /// tracking ids, so the caps count Heart purchases and never Guffaw's.
 ///
 /// At load rather than per request so the calendar the replay reads and the
@@ -1003,7 +1016,12 @@ pub(crate) fn swap_guffaw_for_heart(catalog: &mut Value, wrapper: &str) {
     };
     let guffaw = GUFFAW_EMOTE_OFFER.to_string();
     let heart = HEART_EMOTE_OFFER.to_string();
-    let Some(mut rows) = map.remove(&guffaw) else {
+    let rows = if GUFFAW_BACK_IN_SHOP_773 {
+        map.get(&guffaw).cloned()
+    } else {
+        map.remove(&guffaw)
+    };
+    let Some(mut rows) = rows else {
         return;
     };
     fn rename(v: &mut Value, from: &str, to: &str) {
@@ -2945,7 +2963,7 @@ mod replay_tests {
     /// catalogue.  The new product ids have no APK bundle or captured purchase,
     /// but retail gives each the same bare purchase-tracking id and the same price
     /// as an earlier window whose response we did capture.  Resolve those exact
-    /// siblings, and assert that every one of the 546 valid served products now has a
+    /// siblings, and assert that every one of the valid served products now has a
     /// reward.  This is deliberately corpus-wide: fixing only the reporter's next
     /// failed item would leave two indistinguishable 400s behind.
     #[test]
@@ -2960,7 +2978,8 @@ mod replay_tests {
             // typo and can never arrive in this UUID-typed purchase handler.
             .filter_map(|raw| Uuid::parse_str(raw).ok())
             .collect();
-        assert_eq!(ids.len(), 546, "the valid captured storefront population");
+        // 546 captured products, plus the Heart sold beside Guffaw (#638, #773).
+        assert_eq!(ids.len(), 547, "the valid captured storefront population");
 
         let rd = repair_data();
         let mut aliases = Vec::new();
@@ -7174,7 +7193,8 @@ mod last_chance_tests {
     }
 }
 
-/// Tracker #638 (HauDrauf): Guffaw leaves the shop and the Heart takes its slot.
+/// Tracker #638 (HauDrauf): the Heart is sold in Guffaw's slot; since #773 Guffaw
+/// is sold there again beside it.
 /// Every assertion on the served catalogue is paired with a control on the
 /// unswapped replay, so none can pass because the probe looked at the wrong time.
 #[cfg(test)]
@@ -7256,17 +7276,29 @@ mod report638_heart_emote_tests {
         assert!(!offers(&replayed).contains_key(&HEART_EMOTE_OFFER.to_string()));
     }
 
+    /// #773 (HauDrauf, 2026-12-05): with each player choosing on the website
+    /// whether Guffaw reaches them (#678), Guffaw is back on sale in its own
+    /// replayed windows, with its own tracking ids. The Heart stays exactly as #638
+    /// made it: same windows, same once-per-character cap, its own tracking ids.
     #[test]
-    fn the_shop_serves_the_heart_and_not_guffaw() {
+    fn the_shop_serves_both_the_heart_and_guffaw() {
         let served = served_catalog(&shipped(), GUFFAW_LIVE);
         let map = offers(&served);
+        let guffaw = map
+            .get(&GUFFAW_EMOTE_OFFER.to_string())
+            .expect("#773: Guffaw is back in the shop");
+        assert_eq!(
+            guffaw["maxPurchases"], 1,
+            "once per character, as retail sold it"
+        );
+        assert_eq!(guffaw["purchaseTrackingId"], GUFFAW_EMOTE_OFFER.to_string());
         assert!(
-            !map.contains_key(&GUFFAW_EMOTE_OFFER.to_string()),
-            "Guffaw must be out of the shop"
+            !guffaw.to_string().contains(&HEART_EMOTE_OFFER.to_string()),
+            "Guffaw's caps must not count Heart purchases"
         );
         let heart = map
             .get(&HEART_EMOTE_OFFER.to_string())
-            .expect("the Heart is on sale in Guffaw's window");
+            .expect("the Heart is still on sale in Guffaw's window");
         assert_eq!(heart["maxPurchases"], 1, "once per character, like Guffaw");
         let text = heart.to_string();
         assert!(
@@ -7276,17 +7308,47 @@ mod report638_heart_emote_tests {
         assert_eq!(heart["purchaseTrackingId"], HEART_EMOTE_OFFER.to_string());
     }
 
+    /// Over a whole replay cycle Guffaw and the Heart are on sale on exactly the
+    /// same days: the Heart was given Guffaw's windows, and #773 hands them back to
+    /// Guffaw without taking them from the Heart.
     #[test]
-    fn guffaw_is_out_of_the_shop_for_a_whole_replay_cycle() {
+    fn guffaw_and_the_heart_share_every_day_of_a_replay_cycle() {
         let sd = shipped();
-        let mut heart_days = 0;
+        let (mut guffaw_days, mut heart_days) = (0, 0);
         for day in 0..REPLAY_PERIOD_DAYS {
             let now = CALENDAR_START + day * DAY + 12 * 3_600;
             let served = served_catalog(&sd, now);
-            assert!(!offers(&served).contains_key(&GUFFAW_EMOTE_OFFER.to_string()));
-            heart_days += offers(&served).contains_key(&HEART_EMOTE_OFFER.to_string()) as i32;
+            let g = offers(&served).contains_key(&GUFFAW_EMOTE_OFFER.to_string());
+            let h = offers(&served).contains_key(&HEART_EMOTE_OFFER.to_string());
+            assert_eq!(g, h, "day {day}: Guffaw {g}, Heart {h}");
+            guffaw_days += g as i32;
+            heart_days += h as i32;
         }
-        assert!(heart_days > 0, "the Heart must appear in the cycle");
+        assert!(guffaw_days > 0, "Guffaw must appear in the cycle");
+        assert_eq!(guffaw_days, heart_days);
+    }
+
+    /// Guffaw sells as retail sold it at the end: 1 Gem, once, one Guffaw emote.
+    #[test]
+    fn guffaw_costs_one_gem_and_grants_guffaw() {
+        let sd = shipped();
+        assert_eq!(
+            authoritative_prices(&sd, GUFFAW_EMOTE_OFFER, GUFFAW_LIVE),
+            Some(one_gem())
+        );
+        assert!(validate_purchase_prices(&sd, GUFFAW_EMOTE_OFFER, &one_gem(), GUFFAW_LIVE).is_ok());
+        assert_eq!(
+            lifetime_purchase_cap(&sd, GUFFAW_EMOTE_OFFER, GUFFAW_LIVE),
+            Some(1)
+        );
+        let reward = purchase_reward(&sd, &repair_data(), item_table(), GUFFAW_EMOTE_OFFER, 0)
+            .expect("the Guffaw offer must grant");
+        assert_eq!(
+            reward.stackable_items,
+            HashMap::from([(GUFFAW_EMOTE_TEMPLATE, 1)]),
+            "{reward:?}"
+        );
+        assert!(reward.items.is_empty() && reward.currencies.is_empty());
     }
 
     #[test]
