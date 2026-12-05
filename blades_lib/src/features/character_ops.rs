@@ -102,8 +102,14 @@ pub fn apply_respec(ch: &mut CompleteCharacter, stamina: u32, magicka: u32) {
 /// Tracker #505 (HauDrauf, common-good rule, 2026-11-13): tiers 1-8 sell at
 /// HALF the retail price above; tiers 9-11 keep 2,560. To revert #505, put
 /// tiers 1-8 back to the retail 10, 40, 80, 160, 320, 640, 1280, 2560.
-pub const INVENTORY_UPGRADE_GEM_COST: [u64; 12] =
-    [0, 5, 20, 40, 80, 160, 320, 640, 1280, 2560, 2560, 2560];
+///
+/// Tracker #774 (HauDrauf, common-good rule, 2026-12-05): two more +10 tiers,
+/// 12 and 13, "on the same terms as the previous tiers" = 2,560 gems each.
+/// Like 9-11 they need the asset pack's matching `InventoryData` rows
+/// (`patch_common.py --tier 12:120:2560 --tier 13:130:2560`). To revert #774,
+/// drop the last two entries.
+pub const INVENTORY_UPGRADE_GEM_COST: [u64; 14] =
+    [0, 5, 20, 40, 80, 160, 320, 640, 1280, 2560, 2560, 2560, 2560, 2560];
 
 /// Highest backpack tier the server will sell.
 pub const MAX_INVENTORY_LEVEL: u16 = (INVENTORY_UPGRADE_GEM_COST.len() - 1) as u16;
