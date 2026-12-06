@@ -17,9 +17,10 @@
 //!
 //! This also keeps the write off the critical path of the card itself: the client
 //! gets its op49 immediately, and the durable state catches up a few milliseconds
-//! later, well before the player has walked back through
-//! `BackendMatchEnd -> PostMatch -> DisconnectingPlayersAfterMatch` (15 s of
-//! MatchState walk) and re-read `/characters/{id}`.
+//! later. That is NOT "well before the client re-reads `/characters/{id}`": the
+//! client sends that GET the moment the card arrives, and a read that beat the
+//! write made the NEXT card show two fights' trophies (tracker #797). So the
+//! match-end reads wait on [`await_pending_writes`].
 //!
 //! # What gets written
 //!
@@ -135,6 +136,9 @@ pub fn install(pool: DbPool) {
                     outcome.character_id, outcome.gold, outcome.character_xp, outcome.trophy_delta,
                 );
             }
+            // Success or failure, this outcome is no longer in flight: release any
+            // REST read that was holding for it.
+            PENDING.finish(outcome.character_id);
         }
         warn!("arena economy: persistence queue closed; match rewards are no longer durable");
     });
@@ -146,7 +150,13 @@ pub fn install(pool: DbPool) {
 pub fn record(outcome: MatchEconomyOutcome) {
     match SINK.get() {
         Some(tx) => {
+            // Marked BEFORE the send, and `record` runs before the engine flushes
+            // the op49 frame, so the client cannot reach `/characters/{id}` ahead
+            // of the mark (tracker #797).
+            let character_id = outcome.character_id;
+            PENDING.begin(character_id);
             if tx.send(outcome).is_err() {
+                PENDING.finish(character_id);
                 error!("arena economy: persistence writer is gone; a match reward was lost");
             }
         }
@@ -157,6 +167,101 @@ pub fn record(outcome: MatchEconomyOutcome) {
                 outcome.character_id
             );
         }
+    }
+}
+
+/// How long a REST read of a character holds for that character's queued
+/// match-end write before it serves what the database has anyway.
+///
+/// The writer normally finishes in tens of milliseconds; the cap only matters when
+/// the database is sick, and then a slightly stale read beats a hung client.
+pub const PENDING_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Characters with a match-end outcome queued or being written (tracker #797).
+///
+/// The client works out the trophy change on its victory card as the card's
+/// `pvpTrophies` minus the `PvpTrophies` it holds locally (`Match.OnUserNetMessage`:
+/// `PvpTrophiesDelta = card - IPlayerPersistence.get_PvpTrophies()`, RVA 0x178D444).
+/// It refreshes that local value from `GET /characters/{id}`, which it sends the
+/// moment the card arrives — within a second, often in the same millisecond window
+/// as this module's write. A read that wins the race serves the PRE-match trophies,
+/// the client stores them, and the NEXT card shows two matches' worth: HauDrauf saw
+/// +40 (20 + 20) and +37 (20 + 17) for wins that persisted +20 and +17.
+///
+/// So the reads the client sends at match end (character, wallet, inventory) wait
+/// here until the character has nothing in flight.
+#[derive(Default)]
+pub struct PendingWrites {
+    counts: std::sync::Mutex<std::collections::HashMap<Uuid, usize>>,
+    changed: tokio::sync::Notify,
+}
+
+impl PendingWrites {
+    /// One more outcome for `character_id` is queued.
+    pub fn begin(&self, character_id: Uuid) {
+        *self.counts.lock().unwrap().entry(character_id).or_insert(0) += 1;
+    }
+
+    /// One outcome for `character_id` has been applied (or has failed for good).
+    pub fn finish(&self, character_id: Uuid) {
+        {
+            let mut counts = self.counts.lock().unwrap();
+            if let Some(n) = counts.get_mut(&character_id) {
+                *n -= 1;
+                if *n == 0 {
+                    counts.remove(&character_id);
+                }
+            }
+        }
+        self.changed.notify_waiters();
+    }
+
+    pub fn is_pending(&self, character_id: Uuid) -> bool {
+        self.counts.lock().unwrap().contains_key(&character_id)
+    }
+
+    /// Wait until `character_id` has nothing in flight, at most `limit`.
+    /// `true` when settled, `false` when the wait ran out.
+    pub async fn settled(&self, character_id: Uuid, limit: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            // Register for the wake-up BEFORE checking, so a `finish` between the
+            // check and the await cannot be missed.
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_pending(character_id) {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return !self.is_pending(character_id);
+            }
+        }
+    }
+}
+
+static PENDING: std::sync::LazyLock<PendingWrites> =
+    std::sync::LazyLock::new(PendingWrites::default);
+
+/// Hold a REST read of `character_id` until its queued match-end write has
+/// committed (bounded by [`PENDING_WRITE_WAIT`]). Returns at once when nothing is
+/// queued, which is every read outside the second after a fight.
+pub async fn await_pending_writes(character_id: Uuid) {
+    if !PENDING.is_pending(character_id) {
+        return;
+    }
+    let started = std::time::Instant::now();
+    if PENDING.settled(character_id, PENDING_WRITE_WAIT).await {
+        log::debug!(
+            "arena economy: read of {character_id} held {} ms for its match-end write",
+            started.elapsed().as_millis()
+        );
+    } else {
+        warn!(
+            "arena economy: read of {character_id} served after {} ms with its match-end \
+             write still pending; the client may show a stale trophy change next match",
+            started.elapsed().as_millis()
+        );
     }
 }
 
@@ -2245,5 +2350,175 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all_time(&mut conn).await, after_real, "reconcile agrees");
+    }
+}
+
+/// Tracker #797: the trophy change the client shows on its victory card must be
+/// the change that was persisted, under HauDrauf's rule v2.
+#[cfg(test)]
+mod report_797_tests {
+    use super::*;
+    use crate::arena::arena_ladder::MatchOutcome;
+    use crate::arena::ranking::{self, CupsRule, RankingConfig, TrophyDeltaInput};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
+
+    fn v2() -> RankingConfig {
+        RankingConfig {
+            cups_rule: CupsRule::Haudrauf2500V2,
+            ..RankingConfig::default()
+        }
+    }
+
+    fn delta(own: i64, won: u8, lost: u8, h2h: bool, pair_today: usize) -> i64 {
+        ranking::trophy_delta(
+            &v2(),
+            TrophyDeltaInput {
+                outcome: MatchOutcome::new(won, lost),
+                own_trophies: own,
+                opponent_trophies_for_pricing: own,
+                h2h,
+                h2h_pair_matches_today: pair_today,
+            },
+        )
+    }
+
+    /// What the client puts on the card: `card.pvpTrophies` minus the trophies it
+    /// last got from `GET /characters/{id}` (`Match.OnUserNetMessage`, RVA
+    /// 0x178D444). The engine pays `deltas` in order from `start`; after each card
+    /// the background writer applies the change `writer_delay` later, and the
+    /// client's GET arrives at once — waiting on `pending` only when `wait` is set.
+    async fn shown_on_cards(start: i64, deltas: &[i64], wait: bool) -> Vec<i64> {
+        let character = Uuid::from_u128(797);
+        let pending = Arc::new(PendingWrites::default());
+        let stored = Arc::new(AtomicI64::new(start));
+        let mut server_pre = start;
+        let mut client_local = start;
+        let mut shown = Vec::new();
+        for &d in deltas {
+            let card = (server_pre + d).max(0);
+            shown.push(card - client_local);
+            server_pre = card;
+
+            // record(): mark, then the writer commits a little later.
+            pending.begin(character);
+            let (p, s) = (pending.clone(), stored.clone());
+            let writer = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                s.store(card, Ordering::SeqCst);
+                p.finish(character);
+            });
+
+            // The client's GET /characters/{id}, sent on receipt of the card.
+            if wait {
+                assert!(pending.settled(character, PENDING_WRITE_WAIT).await);
+            }
+            client_local = AtomicI64::load(&stored, Ordering::SeqCst);
+            writer.await.unwrap();
+        }
+        shown
+    }
+
+    /// HauDrauf's eleven fights on 2026-12-06 03:32-04:16 UTC, as persisted.
+    const HAUDRAUF_0612: [i64; 11] = [20, 20, 17, 20, 17, 20, 20, 20, 20, 1, 20];
+
+    #[tokio::test]
+    async fn the_card_shows_the_persisted_change_when_the_read_waits_for_the_write() {
+        assert_eq!(
+            shown_on_cards(3911, &HAUDRAUF_0612, true).await,
+            HAUDRAUF_0612.to_vec()
+        );
+    }
+
+    /// The control: the same fights with the read racing the write reproduce what
+    /// HauDrauf reported — 40 (20 + 20) and 37 (20 + 17) on the cards.
+    #[tokio::test]
+    async fn a_read_that_races_the_write_shows_two_fights_on_one_card() {
+        let shown = shown_on_cards(3911, &HAUDRAUF_0612, false).await;
+        assert_eq!(shown, vec![20, 40, 37, 37, 37, 37, 40, 40, 40, 21, 21]);
+    }
+
+    #[tokio::test]
+    async fn settled_returns_at_once_for_a_character_with_nothing_queued() {
+        let pending = PendingWrites::default();
+        let t = std::time::Instant::now();
+        assert!(
+            pending
+                .settled(Uuid::from_u128(1), Duration::from_secs(5))
+                .await
+        );
+        assert!(t.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn settled_waits_for_every_outcome_of_the_character_and_no_other() {
+        let pending = Arc::new(PendingWrites::default());
+        let (me, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        pending.begin(me);
+        pending.begin(me);
+        pending.begin(other);
+        pending.finish(me);
+        assert!(
+            pending.is_pending(me),
+            "one of two outcomes still in flight"
+        );
+        assert!(pending.settled(other, Duration::ZERO).await == false);
+        let p = pending.clone();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            p.finish(me);
+        });
+        assert!(pending.settled(me, Duration::from_secs(5)).await);
+        release.await.unwrap();
+        assert!(pending.is_pending(other));
+    }
+
+    #[tokio::test]
+    async fn settled_gives_up_after_its_limit() {
+        let pending = PendingWrites::default();
+        let me = Uuid::from_u128(3);
+        pending.begin(me);
+        let t = std::time::Instant::now();
+        assert!(!pending.settled(me, Duration::from_millis(50)).await);
+        assert!(t.elapsed() >= Duration::from_millis(50));
+    }
+
+    // --- Rule v2 itself: what the card and the database both carry. -----------
+
+    #[test]
+    fn from_2500_a_human_match_pays_half_the_base_win_or_lose_and_no_award() {
+        // base: 2-0 +40, 2-1 +35, 1-2 -10, 0-2 -15; the +20 never applies here.
+        assert_eq!(delta(3911, 2, 0, true, 0), 20);
+        assert_eq!(delta(3951, 2, 1, true, 0), 17);
+        assert_eq!(delta(4084, 0, 2, true, 0), 7);
+        assert_eq!(delta(2937, 1, 2, true, 0), 5);
+        // Same over the pair's daily cap.
+        assert_eq!(delta(3911, 2, 0, true, 9), 20);
+    }
+
+    #[test]
+    fn from_2500_an_ai_match_pays_one_for_a_win_and_nothing_for_a_loss() {
+        assert_eq!(delta(4085, 2, 0, false, 0), 1);
+        assert_eq!(delta(4085, 2, 1, false, 0), 1);
+        assert_eq!(delta(4085, 0, 2, false, 0), 0);
+        assert_eq!(delta(4085, 1, 2, false, 0), 0);
+        // The threshold itself already counts as "from 2500".
+        assert_eq!(delta(2500, 2, 0, false, 0), 1);
+    }
+
+    #[test]
+    fn below_2500_human_pays_the_base_plus_20_once_and_ai_pays_base_or_half() {
+        // Human, pair under its daily cap: base with the sign dropped, +20 once.
+        assert_eq!(delta(2400, 2, 0, true, 0), 60);
+        assert_eq!(delta(2400, 2, 1, true, 0), 55);
+        // Over the cap: base only.
+        assert_eq!(delta(2400, 2, 0, true, 3), 40);
+        assert_eq!(delta(2400, 0, 2, true, 3), 15);
+        // AI: a win pays the base, a loss half of it, never negative.
+        assert_eq!(delta(2499, 2, 0, false, 0), 32);
+        assert_eq!(delta(2499, 2, 1, false, 0), 28);
+        assert_eq!(delta(2499, 0, 2, false, 0), 10);
+        assert_eq!(delta(2499, 1, 2, false, 0), 8);
     }
 }

@@ -28,6 +28,9 @@ pub async fn get_wallet(
 ) -> Result<Json<GetWalletResponse>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let character_id = path.into_inner();
+    // #797: sent at match end alongside the character read; serve the gold the
+    // card just paid, not the balance from before it.
+    crate::arena::arena_economy::await_pending_writes(character_id).await;
     let mut conn = app_state.db_pool.get().await.unwrap();
     let data_entry = {
         use schema::characters::dsl::*;

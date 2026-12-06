@@ -85,6 +85,10 @@ async fn get_character(
 ) -> Result<Json<CompleteCharacterWithIdAndDataContainer>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let character_id = path.into_inner();
+    // #797: the client sends this the instant the victory card arrives and diffs
+    // its next card against the trophies it gets back — never serve them from
+    // before this match's write.
+    crate::arena::arena_economy::await_pending_writes(character_id).await;
     let mut conn = app_state.db_pool.get().await.unwrap();
     let character_entries = {
         use schema::characters::dsl::*;
