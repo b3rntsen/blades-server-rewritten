@@ -43,7 +43,8 @@
 //!   character created that day is a character like any other: if it is the
 //!   first one loaded, it holds the door.
 //! * The armour a door could not fit is on the holder's own `server_state`, so
-//!   its payout from 25 December follows that character and nobody else.
+//!   its payout (as soon as it fits, tracker #743) follows that character and
+//!   nobody else.
 
 use std::collections::{HashMap, HashSet};
 

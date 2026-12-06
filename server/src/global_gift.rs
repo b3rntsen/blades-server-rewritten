@@ -1617,10 +1617,13 @@ mod deferred_gear_tests {
     /// The claim path on the real 24 December gift (tracker #499): built as the
     /// handler builds it, a backpack at 110 of 120 is handed seven of the twelve
     /// pieces — to exactly 3 free slots — with the Gems and every stackable in full,
-    /// and the other five are on the character's file, payable from the 25th.
+    /// and the other five are on the character's file, paid as soon as they fit
+    /// — the same day, not on 25 December (tracker #743).
     #[test]
     fn claiming_the_24th_into_a_nearly_full_backpack_defers_the_rest() {
-        use blades_lib::features::december_2026::{DEFERRED_ARMOR_FROM_SECS, door_gift_id, gift};
+        use blades_lib::features::december_2026::{DECEMBER_1_SECS, door_gift_id, gift};
+        // 24 December, 12:00 UTC: the door is open and the 25th is hours away.
+        let claimed_at = DECEMBER_1_SECS + 23 * 86_400 + 12 * 3_600;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
         let parsed: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("parsed.json")).unwrap()).unwrap();
@@ -1662,18 +1665,16 @@ mod deferred_gear_tests {
         assert!(
             filed
                 .iter()
-                .all(|d| d.gift_id == gift_id && d.payable_from_secs == DEFERRED_ARMOR_FROM_SECS)
+                .all(|d| d.gift_id == gift_id && d.payable_from_secs <= claimed_at)
         );
 
-        // Not on the 24th, however much room there is…
-        e.inventory.0.backpack.items.0.clear();
-        let (early, owed) =
-            pay_deferred_gear(&mut e, DEFERRED_ARMOR_FROM_SECS - 1, &repair(), counter());
-        assert!(early.is_empty());
+        // While the backpack stays at 3 free slots, nothing is paid…
+        let (none, owed) = pay_deferred_gear(&mut e, claimed_at + 60, &repair(), counter());
+        assert!(none.is_empty());
         assert_eq!(owed, 5);
-        // …and all five from the first second of the 25th.
-        let (paid, owed) =
-            pay_deferred_gear(&mut e, DEFERRED_ARMOR_FROM_SECS, &repair(), counter());
+        // …and once room is made, all five on the 24th itself.
+        e.inventory.0.backpack.items.0.clear();
+        let (paid, owed) = pay_deferred_gear(&mut e, claimed_at + 120, &repair(), counter());
         assert_eq!(paid.items.len(), 5);
         assert_eq!(owed, 0);
     }
