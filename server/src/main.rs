@@ -859,6 +859,7 @@ async fn main() -> Result<()> {
                     .service(arena::top100_renames::get_arena_recent_renames)
                     .service(arena::monthly_matches::get_arena_monthly_matches)
                     .service(arena::monthly_matches::get_arena_season_matches)
+                    .service(arena::fair_play::get_fair_play_matches)
                     .service(admin::rebuild_arena_h2h_ratings)
                     .service(admin::get_current_character)
                     .service(admin::set_current_character_name)
