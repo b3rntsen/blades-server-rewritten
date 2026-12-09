@@ -83,6 +83,7 @@ mod shop_gen;
 mod social;
 mod static_loader;
 mod status;
+mod supporter_agents;
 mod testchar;
 mod town;
 mod town_construction;
@@ -568,6 +569,10 @@ async fn main() -> Result<()> {
                 });
             }
 
+            // Supporter agents: the slow-sell queue visits the merchants every
+            // few minutes for characters whose game is closed.
+            supporter_agents::spawn_queue_worker(server_global.clone());
+
             // Live arena ENet host (real-client path) — needs the shared Arc.
             let enet_globals = server_global.clone();
             actix_web::rt::spawn(async move {
@@ -641,6 +646,7 @@ async fn main() -> Result<()> {
                             }
                             let request_index =
                                 maybe_session.get_session_or_error().ok().map(|session| {
+                                    session.session.note_request();
                                     session
                                         .session
                                         .request_count
@@ -861,6 +867,16 @@ async fn main() -> Result<()> {
                     .service(arena::monthly_matches::get_arena_season_matches)
                     .service(admin::rebuild_arena_h2h_ratings)
                     .service(admin::get_current_character)
+                    .service(supporter_agents::get_state)
+                    .service(supporter_agents::post_quote)
+                    .service(supporter_agents::post_sell)
+                    .service(supporter_agents::post_salvage)
+                    .service(supporter_agents::post_undo)
+                    .service(supporter_agents::post_queue)
+                    .service(supporter_agents::post_queue_cancel)
+                    .service(supporter_agents::get_guild_stock)
+                    .service(supporter_agents::post_guild_scout)
+                    .service(supporter_agents::post_guild_buy)
                     .service(admin::set_current_character_name)
                     .service(character_names::backfill_character_names)
                     .service(character_names::undo_character_name_backfill)
