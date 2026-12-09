@@ -31,6 +31,16 @@ name: CLA
 on:
   pull_request_target:
     types: [opened, reopened, synchronize]
+  # Fallback for pull requests from branches of THIS repository. Since
+  # 2026-12-03 GitHub fails every pull_request_target run here at startup
+  # ("workflow file issue", same file that passed on 12-02), so "CLA accepted"
+  # never reported and every PR sat BLOCKED. A same-repo branch can only come
+  # from someone with push access, so running the PR's copy of this file grants
+  # nothing new; those authors are the maintainer (exempt below) or will be
+  # asked to accept exactly as before. Fork PRs still go through
+  # pull_request_target only.
+  pull_request:
+    types: [opened, reopened, synchronize]
   issue_comment:
     types: [created]
 
@@ -54,7 +64,11 @@ jobs:
     # matching the old name and nothing reports it.
     name: CLA accepted
     # Ignore comments on plain issues; only pull requests carry a CLA question.
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    if: >-
+      github.event_name == 'pull_request_target'
+      || (github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.full_name == github.repository)
+      || github.event.issue.pull_request
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
