@@ -43686,6 +43686,7 @@ pub const PERK_RANKS: [PerkRank; 151] = [
 
 /// Weapon stats for an item template UUID.
 pub fn weapon(template_uuid: &str) -> Option<&'static WeaponStats> {
+    let template_uuid = blades_lib::game_data::newblades_content::base_template_str(template_uuid);
     WEAPONS
         .binary_search_by(|w| w.uuid.cmp(template_uuid))
         .ok()
@@ -43694,6 +43695,7 @@ pub fn weapon(template_uuid: &str) -> Option<&'static WeaponStats> {
 
 /// Armor stats for an item template UUID.
 pub fn armor(template_uuid: &str) -> Option<&'static ArmorStats> {
+    let template_uuid = blades_lib::game_data::newblades_content::base_template_str(template_uuid);
     ARMORS
         .binary_search_by(|a| a.uuid.cmp(template_uuid))
         .ok()
@@ -43708,6 +43710,7 @@ pub fn armor_rating(template_uuid: &str) -> Option<f32> {
 
 /// Shield stats for an item template UUID.
 pub fn shield(template_uuid: &str) -> Option<&'static ShieldStats> {
+    let template_uuid = blades_lib::game_data::newblades_content::base_template_str(template_uuid);
     SHIELDS
         .binary_search_by(|s| s.uuid.cmp(template_uuid))
         .ok()
@@ -44202,6 +44205,33 @@ pub mod ids {
 // here instead of silently changing how the fight plays.
 #[cfg(test)]
 mod tests {
+    /// A Newblades item clone (trophy armour, `itemClones` in
+    /// newblades_content.json) fights exactly like its base: same Armor Rating
+    /// untempered and tempered. Not added to ARMORS — resolved by alias.
+    #[test]
+    fn a_trophy_clone_has_its_base_armor_stats() {
+        const BASE: &str = "b0af182d-d15f-4fed-8be5-b09a3ee02eb2";
+        const CLONE: &str = "d63185ce-5616-4eec-aa56-e9be159ca82a";
+        let reg: blades_lib::game_data::newblades_content::NewbladesContent = serde_json::from_str(
+            include_str!("../../../../deploy/static/newblades_content.json"),
+        )
+        .unwrap();
+        // CONTROL: the clone is not a row of the retail table itself.
+        assert!(
+            super::ARMORS
+                .binary_search_by(|a| a.uuid.cmp(CLONE))
+                .is_err()
+        );
+        blades_lib::game_data::newblades_content::install_clone_bases(reg.clone_bases());
+        assert_eq!(super::armor_rating(CLONE), Some(277.2));
+        assert_eq!(super::armor(CLONE).map(|a| a.uuid), Some(BASE));
+        assert_eq!(
+            super::super::armor_temper::tempered_armor_value(CLONE, 5),
+            super::super::armor_temper::tempered_armor_value(BASE, 5)
+        );
+        assert!(super::super::armor_temper::tempered_armor_value(CLONE, 5).is_some());
+    }
+
     use super::*;
 
     // ---------------------------------------------------------------- anchors
