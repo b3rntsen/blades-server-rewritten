@@ -1420,6 +1420,7 @@ pub fn tempered_armor_value(uuid: &str, tempering_level: u64) -> Option<f32> {
     if tempering_level == 0 {
         return None;
     }
+    let uuid = blades_lib::game_data::newblades_content::base_template_str(uuid);
     let i = ARMOR_TEMPER
         .binary_search_by(|(u, _)| (*u).cmp(uuid))
         .ok()?;
