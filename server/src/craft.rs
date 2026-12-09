@@ -1916,7 +1916,12 @@ fn enchant_roll_log_line(
         v.map_or_else(|| "none".to_string(), |v| v.to_string())
     }
     let recipe = enchanting.recipes.get(&recipe_id)?;
-    let table_index = enchanting.templates.get(&item_template_id).copied();
+    let table_index = enchanting
+        .templates
+        .get(&blades_lib::game_data::newblades_content::base_template(
+            item_template_id,
+        ))
+        .copied();
     let table = table_index.and_then(|i| enchanting.secondary_tables.get(i));
     let secondaries: Vec<String> = rolled.iter().skip(1).map(|p| p.id.to_string()).collect();
     Some(format!(
