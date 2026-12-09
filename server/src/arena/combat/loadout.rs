@@ -4444,6 +4444,118 @@ mod report_562_material_block_bonus {
         );
         assert!((got - 27.0).abs() < 0.5, "frost {got}, retail 27.0");
     }
+
+    /// Report #815: "a high block with a Stalhrim shield may not protect against the
+    /// stun from Ice Spike". Runs the real spell path (`resolve_ability`) against a
+    /// fighter built from the Stalhrim Shield template at temper 10, guarding.
+    ///
+    /// Retail rule for the stun (`AbilityApplyIceSpikeDamage$$OnDamage@0x1e8ea14`):
+    /// the hit's post-mitigation **Frost** component strictly greater than
+    /// `_damageToCauseStagger`, target without Absorb. There is no block exemption.
+    /// The shield's "+Block Rating vs Frost" (2.667 x 360 = 960) is a flat additive
+    /// after the optimal boost (`Actor$$ResolveBlocking@0x1c54284`).
+    mod report_815_ice_spike_vs_matching_shield {
+        use super::*;
+        use crate::arena::combat::damage::{DamageModel, RetailDamageModel};
+        use crate::arena::combat::perks::CasterPerks;
+        use crate::arena::combat::state::{ActiveSide, Fighter};
+        use std::time::{Duration, Instant};
+
+        const ICE_SPIKE: &str = "cfee0b02-6d91-4d34-869c-a7e54329060d";
+
+        /// Post-block, post-resistance Frost of one Ice Spike on a guarding fighter.
+        /// `guard_age` decides the phase: < 2.0 s is a high (optimal) block.
+        fn ice_spike_frost(
+            defender: &Loadout,
+            rank: u8,
+            guard_age: f32,
+            caster: &CasterPerks<'_>,
+        ) -> (f32, f32) {
+            let t0 = Instant::now();
+            let mut f = Fighter::new(1, 565, defender.clone(), t0);
+            f.raise_guard(t0);
+            let now = t0 + Duration::from_secs_f32(guard_age);
+            let r = RetailDamageModel.resolve_ability(
+                ICE_SPIKE,
+                rank,
+                caster,
+                &f,
+                ActiveSide::Middle,
+                now,
+            );
+            assert!(r.blocked, "rank {rank}: the guard must take the spell");
+            let frost = r
+                .components
+                .iter()
+                .filter(|(t, _)| *t == DamageType::Frost)
+                .map(|(_, v)| *v)
+                .sum();
+            let threshold =
+                crate::arena::combat::gamedata::ability_rank_clamped(ICE_SPIKE, rank as u16)
+                    .and_then(|r| r.damage_to_cause_stagger())
+                    .expect("Ice Spike ships _damageToCauseStagger");
+            (frost, threshold)
+        }
+
+        /// An unbuffed Ice Spike of ANY rank is held below its stun threshold by a
+        /// high block with a T10 Stalhrim shield, even without Elemental Protection.
+        #[test]
+        fn a_high_stalhrim_block_stops_every_unbuffed_ice_spike_stun() {
+            let lo = loadout(STALHRIM_SHIELD, 10);
+            for rank in 1..=14u8 {
+                let (frost, threshold) = ice_spike_frost(&lo, rank, 0.5, &CasterPerks::none());
+                assert!(
+                    frost <= threshold,
+                    "rank {rank}: {frost:.1} frost after a high block > stun threshold {threshold:.1}"
+                );
+            }
+        }
+
+        /// The same high block does NOT guarantee safety: the stun compares the
+        /// frost that gets THROUGH, so a caster's flat frost bonuses (Fortify Frost
+        /// Damage, Augmented Frost, Maximum Power) can carry a rank-14 spike over the
+        /// threshold. This is the retail rule, not a block failure.
+        #[test]
+        fn a_buffed_ice_spike_can_still_stun_through_a_high_stalhrim_block() {
+            let lo = loadout(STALHRIM_SHIELD, 10);
+            // Three T10 Fortify Frost Damage pieces (9.66 each, shipped) at Enchantment
+            // Synergy rank 7 (+25 %): 36.2 flat frost.
+            let fortify = [(DamageType::Frost, 3.0 * 9.66_f32 * 1.25)];
+            let caster = CasterPerks {
+                element_fortify: &fortify,
+                ..CasterPerks::none()
+            };
+            let (frost, threshold) = ice_spike_frost(&lo, 14, 0.5, &caster);
+            assert!(
+                frost > threshold,
+                "three Fortify Frost pieces should carry rank 14 through: {frost:.1} vs {threshold:.1}"
+            );
+        }
+
+        /// A LOW block (guard up past 2.0 s) uses R x 1, so a high-rank spike stuns
+        /// through it even with Stalhrim's frost bonus.
+        #[test]
+        fn a_low_stalhrim_block_lets_a_high_rank_spike_stun() {
+            let lo = loadout(STALHRIM_SHIELD, 10);
+            let (frost, threshold) = ice_spike_frost(&lo, 14, 2.5, &CasterPerks::none());
+            assert!(
+                frost > threshold,
+                "rank 14 after a low block: {frost:.1} vs {threshold:.1}"
+            );
+        }
+
+        /// Control: with no matching bonus (Dragonscale T10, same 360 rating), the
+        /// same high block lets an unbuffed rank-12 spike stun.
+        #[test]
+        fn without_the_frost_bonus_a_high_block_does_not_stop_the_stun() {
+            let lo = loadout(DRAGONSCALE_SHIELD, 10);
+            let (frost, threshold) = ice_spike_frost(&lo, 12, 0.5, &CasterPerks::none());
+            assert!(
+                frost > threshold,
+                "rank 12 vs Dragonscale high block: {frost:.1} vs {threshold:.1}"
+            );
+        }
+    }
 }
 
 /// Report #608 follow-up: "check the additional 15% enchantment for all armor".
