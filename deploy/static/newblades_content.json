@@ -14,6 +14,19 @@
         "EQ15_Title": "Newblades: {retail}"
       },
       "extraSpawnGroups": {}
+    },
+    {
+      "id": "nb-trophy-flappety-cuirass",
+      "status": "beta-proof",
+      "requests": ["owner chat 2026-12-09: copy the Dragonbone chest, write Flappety on it, gift it to me"],
+      "summary": "Season-champion trophy feasibility test: retail Dragonplate Armor copied under its own template uid, drawn client-side by cloned bundles (armor_flappety_sab, armor_flappetyarmor) whose chest texture reads 'Flappety'. Same stats as the base through itemClones. Client definition: newcontent/nb-trophy-flappety-cuirass.json in dethele-com/newblades-project.",
+      "itemClones": [
+        {
+          "templateId": "d63185ce-5616-4eec-aa56-e9be159ca82a",
+          "baseTemplateId": "b0af182d-d15f-4fed-8be5-b09a3ee02eb2",
+          "name": "Flappety's Dragonbone Cuirass"
+        }
+      ]
     }
   ]
 }
