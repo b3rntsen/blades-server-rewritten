@@ -3409,6 +3409,61 @@ mod learned_perk_tests {
         );
     }
 
+    /// Report #814 follow-up: Enchantment Synergy counts Elemental Resistance
+    /// Piercing (EDIR) and Elemental Opportunist (EDOC) across gloves, rings and the
+    /// necklace like any other equipped item, adds its bonus once per copy only when
+    /// the same property is on MORE THAN ONE item (`matchCount > 1`), and leaves a
+    /// lone copy at the shipped tier value. T10 = 5.04 EDIR / 10.08 EDOC
+    /// (`property_logic_static.json`; the item text shows them rounded UP, 6 and 11,
+    /// via `Mathf.CeilToInt` in `ItemPropertyBonusInstance.BuildDescription`).
+    #[test]
+    fn synergy_counts_edir_and_edoc_across_gloves_rings_and_necklace() {
+        const EDIR: &str = "98757a01-33b8-40ea-bb45-6acd89811ae3";
+        const EDOC: &str = "2e56b620-15ce-4db2-9eef-2faf139f6185";
+        let t = |s: &str| Uuid::parse_str(s).unwrap();
+        let gauntlets = t("f11986c2-dc3c-4810-a5b8-7a5bd015013c"); // Divine Ebony Gauntlets
+        let ring = t("240eb001-fe3e-4899-b0cc-dd87cb8a72b6"); // Ebony Faerite Ring
+        let necklace = t("54a7fc91-93e7-4908-a29a-0667d0b07179"); // Ebony Faerite Necklace
+        let gear = |with_necklace: bool| {
+            let mut items = vec![
+                item_with_enchants(gauntlets, &[(EDIR, 10), (EDOC, 10)]),
+                item_with_enchants(ring, &[(EDIR, 10)]),
+                item_with_enchants(ring, &[(EDIR, 10)]),
+            ];
+            if with_necklace {
+                items.push(item_with_enchants(necklace, &[(EDOC, 10)]));
+            }
+            inventory(items)
+        };
+        let synergy7 = character(Value::Null, json!({ ENCHANTMENT_SYNERGY: 7 }));
+        let no_synergy = character(Value::Null, Value::Null);
+
+        let lo = from_character(&synergy7, &gear(true));
+        assert!(close(lo.perks.enchantment_synergy, 0.25), "Synergy rank 7");
+        assert!(
+            close(lo.elem_resist_piercing_rating, 3.0 * 5.04 * 1.25),
+            "EDIR on gauntlets + two rings is stacked: 3 x 5.04 x 1.25, got {}",
+            lo.elem_resist_piercing_rating
+        );
+        assert!(
+            close(lo.opportunist_elemental, 2.0 * 10.08 * 1.25),
+            "EDOC on gauntlets + necklace is stacked: 2 x 10.08 x 1.25, got {}",
+            lo.opportunist_elemental
+        );
+
+        let plain = from_character(&no_synergy, &gear(true));
+        assert!(close(plain.elem_resist_piercing_rating, 3.0 * 5.04));
+        assert!(close(plain.opportunist_elemental, 2.0 * 10.08));
+
+        let lone = from_character(&synergy7, &gear(false));
+        assert!(
+            close(lone.opportunist_elemental, 10.08),
+            "a lone EDOC is not stacked and gets no Synergy, got {}",
+            lone.opportunist_elemental
+        );
+        assert!(close(lone.elem_resist_piercing_rating, 3.0 * 5.04 * 1.25));
+    }
+
     #[test]
     fn enchantment_synergy_matches_oracle_v4_stacked_fortify_scope() {
         let weapon = item_with_enchants(
