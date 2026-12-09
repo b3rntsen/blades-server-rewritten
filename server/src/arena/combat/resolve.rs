@@ -10245,11 +10245,12 @@ mod tests {
     fn report_549_releasing_block_keeps_the_bash_guard_for_its_window() {
         let now = Instant::now();
         let mut combat = make_live_combat(now);
-        let press = super::phase4_tests::make_act_frame(true, 0.0, true);
-        let _ = on_c2s_input(&mut combat, 0, &press, now);
-        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
         let bash_at = now + Duration::from_millis(300);
         let _ = cast(&mut combat, STAGGERING_BASH, AbilityTag::Maneuver, bash_at);
+        // Block pressed during the bash (since #819 a bash can't start from a held
+        // guard), then let go.
+        let press = super::phase4_tests::make_act_frame(true, 0.0, true);
+        let _ = on_c2s_input(&mut combat, 0, &press, bash_at + Duration::from_millis(50));
         let release_at = bash_at + Duration::from_millis(100);
         let release = super::phase4_tests::make_act_frame(false, 0.0, true);
         let _ = on_c2s_input(&mut combat, 0, &release, release_at);
@@ -10508,8 +10509,9 @@ mod tests {
                 .find(|a| a.editor_name == name && !a.enemy_only)
                 .map(|a| a.uuid)
                 .unwrap_or_else(|| panic!("{name} missing"));
-            // held_through: block held up to the cast. Otherwise released 0.3 s before.
-            for held_through in [true, false] {
+            // Block released 0.3 s before the cast. (Held up to the cast is refused
+            // since #819: `report_819_no_non_quick_maneuver_from_a_held_guard`.)
+            for held_through in [false] {
                 let now = Instant::now();
                 let mut combat = make_live_combat(now);
                 on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), now);
@@ -10736,7 +10738,10 @@ mod tests {
     #[test]
     fn report_530_a_guard_held_through_a_shield_bash_goes_up_when_it_ends() {
         use super::phase4_tests::make_act_frame;
-        for held_from_before in [true, false] {
+        // A bash cast FROM a held guard is refused since #819 (see
+        // `report_819_no_non_quick_maneuver_from_a_held_guard`); the guard pressed
+        // during the bash and still held is the case #530 is about.
+        for held_from_before in [false] {
             let now = Instant::now();
             let mut combat = make_live_combat(now);
             if held_from_before {
@@ -10817,10 +10822,45 @@ mod tests {
         end + Duration::from_millis(20)
     }
 
+    /// Cast `editor` from Idle, press block during its lock and keep holding with no
+    /// further input; tick until the lock is over and return the end instant.
+    fn press_block_during_cast(
+        combat: &mut MatchCombat,
+        editor: &str,
+        cast_at: Instant,
+    ) -> Instant {
+        use super::phase4_tests::make_act_frame;
+        let uuid = ability_uuid_530(editor);
+        let tag = super::super::loadout::ability_tag_for_template(uuid);
+        assert!(
+            !cast(combat, uuid, tag, cast_at).is_empty(),
+            "{editor}: cast from Idle"
+        );
+        let press = cast_at + Duration::from_millis(150);
+        on_c2s_input(combat, 0, &make_act_frame(true, 0.0, true), press);
+        assert!(combat.fighters[0].guard_held, "{editor}: block held");
+        let mut t = cast_at;
+        let deadline = cast_at + Duration::from_secs(6);
+        while t < deadline
+            && (t < press
+                || combat.fighters[0].maneuver_active(t)
+                || combat.fighters[0].in_channel_pose(t))
+        {
+            t += Duration::from_millis(20);
+            let _ = on_tick(combat, t, false);
+        }
+        let end = t + Duration::from_millis(40);
+        let _ = on_tick(combat, end, false);
+        let _ = on_tick(combat, end + Duration::from_millis(20), false);
+        end + Duration::from_millis(20)
+    }
+
     /// Report #530 follow-up: "high block should also be placed after other
     /// abilities". One case per family that locks the guard out: weapon maneuvers,
     /// every shield bash, and a dodge. Each held guard comes back up as a fresh HIGH
-    /// block when the lock ends.
+    /// block when the lock ends. Since #819 a non-Quick maneuver can't START from a
+    /// held guard, so those families press block during the lock; the Quick dodge is
+    /// still cast from a held guard.
     #[test]
     fn report_530_a_held_guard_returns_high_after_every_maneuver_family() {
         for editor in [
@@ -10834,8 +10874,12 @@ mod tests {
         ] {
             let now = Instant::now();
             let mut combat = make_live_combat(now);
-            let end =
-                hold_block_through_cast(&mut combat, editor, now, now + Duration::from_millis(100));
+            let cast_at = now + Duration::from_millis(100);
+            let end = if editor == "DodgingStrike" {
+                hold_block_through_cast(&mut combat, editor, now, cast_at)
+            } else {
+                press_block_during_cast(&mut combat, editor, cast_at)
+            };
             assert_eq!(
                 combat.fighters[0].actor_state(),
                 ActorStateType::Blocking,
@@ -10847,6 +10891,85 @@ mod tests {
                 "{editor}: as a HIGH block"
             );
         }
+    }
+
+    /// Report #819: "When the Block button is held down, all Shield Bash abilities
+    /// appear disabled … however they can still be activated … and deal damage", and
+    /// the same for Power Attack, Skullcrusher, Guardbreaker and Indomitable Smash.
+    /// Retail's `Actor$$CanCast@0x1c58f54` refuses a non-Quick ability in Blocking;
+    /// the PvP client sends the tap anyway, so the server must refuse it: no frame,
+    /// no cost, no cooldown, no damage, and the guard stays up. Controls: the same
+    /// cast after letting go goes through, and a Quick maneuver (Dodging Strike) is
+    /// still accepted from the guard.
+    #[test]
+    fn report_819_no_non_quick_maneuver_from_a_held_guard() {
+        use super::phase4_tests::make_act_frame;
+        for editor in [
+            "PowerAttack",
+            "Skullcrusher",
+            "Guardbreaker",
+            "IndomitableSmash",
+            "ShieldBash",
+            "HarryingBash",
+            "ReflectingBash",
+            "StaggeringBash",
+        ] {
+            let uuid = ability_uuid_530(editor);
+            let tag = super::super::loadout::ability_tag_for_template(uuid);
+            let now = Instant::now();
+            let mut combat = make_live_combat(now);
+            on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), now);
+            assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+            let (stamina, hp) = (combat.fighters[0].stamina, combat.fighters[1].health);
+            let cast_at = now + Duration::from_millis(300);
+            let out = cast(&mut combat, uuid, tag, cast_at);
+            assert!(out.is_empty(), "{editor}: refused from a held guard");
+            assert_eq!(combat.fighters[0].stamina, stamina, "{editor}: no cost");
+            assert!(
+                !combat.fighters[0].cooldowns.contains_key(uuid),
+                "{editor}: no cooldown"
+            );
+            assert!(
+                !combat.fighters[0].maneuver_active(cast_at),
+                "{editor}: no maneuver"
+            );
+            let mut t = cast_at;
+            while t < cast_at + Duration::from_secs(2) {
+                t += Duration::from_millis(20);
+                let _ = on_tick(&mut combat, t, false);
+            }
+            assert_eq!(combat.fighters[1].health, hp, "{editor}: no damage");
+            assert_eq!(
+                combat.fighters[0].actor_state(),
+                ActorStateType::Blocking,
+                "{editor}: the guard stays up"
+            );
+
+            // Control: let go, then cast.
+            let release = t + Duration::from_millis(20);
+            on_c2s_input(&mut combat, 0, &make_act_frame(false, 0.0, true), release);
+            let _ = on_tick(&mut combat, release + Duration::from_millis(20), false);
+            assert!(
+                !cast(&mut combat, uuid, tag, release + Duration::from_millis(40)).is_empty(),
+                "{editor}: accepted once the guard is down"
+            );
+        }
+
+        // Control: a Quick maneuver is still accepted from a held guard.
+        let now = Instant::now();
+        let mut combat = make_live_combat(now);
+        on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), now);
+        let dodge = ability_uuid_530("DodgingStrike");
+        assert!(
+            !cast(
+                &mut combat,
+                dodge,
+                AbilityTag::Maneuver,
+                now + Duration::from_millis(300)
+            )
+            .is_empty(),
+            "a Quick maneuver goes through from the guard"
+        );
     }
 
     /// Spells are NOT a family that needs the guard restored: a spell cannot be cast
@@ -27202,8 +27325,6 @@ mod report_659_tests {
     fn a_slid_off_release_keeps_a_shield_bash_guard() {
         let t0 = Instant::now();
         let mut c = make_live_combat(t0);
-        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), t0);
-        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking);
         let bash_at = ms(t0, 300);
         c.fighters[0].loadout.abilities.push(EquippedAbility {
             instance_uuid: STAGGERING_BASH.to_string(),
@@ -27214,6 +27335,8 @@ mod report_659_tests {
         let ea = input::parse_execute_ability(&frame).expect("op37 parses");
         let _ = resolve_ability_cast(&mut c, 0, 1, &frame, &ea, bash_at);
         assert!(c.fighters[0].is_ability_guard(), "precondition: bash guard");
+        // Block pressed during the bash (a bash can't start from a held guard, #819).
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 350));
         let _ = on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), ms(t0, 400));
         assert_eq!(
             c.fighters[0].block_phase(ms(t0, 750)),
