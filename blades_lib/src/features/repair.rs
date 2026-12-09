@@ -145,7 +145,11 @@ impl RepairData {
     /// known template carries all 11 temper levels, and a temper level above
     /// [`MAX_TEMPER_LEVEL`] clamps to the top of the ladder rather than missing.
     pub fn max_durability(&self, template: Uuid, temper_level: u64) -> Option<f64> {
-        let levels = self.max_durability.get(&template)?;
+        let levels =
+            self.max_durability
+                .get(&crate::game_data::newblades_content::base_template(
+                    template,
+                ))?;
         let idx = temper_level.min(MAX_TEMPER_LEVEL) as usize;
         Some(levels[idx])
     }
@@ -177,7 +181,12 @@ impl RepairData {
         if max <= 0.0 || item.durability >= max {
             return 0;
         }
-        let Some(full) = self.repair_gold.get(&item.item_template_id) else {
+        let Some(full) = self
+            .repair_gold
+            .get(&crate::game_data::newblades_content::base_template(
+                item.item_template_id,
+            ))
+        else {
             // No recipe (NPC-only / unequippable gear): retail had no repair
             // entry for it either, so it is free.
             return 0;
