@@ -2315,6 +2315,13 @@ pub struct Fighter {
     /// request (63) itself carries no payload. `None` until the client uploads its
     /// loadout. [Phase 4.3 wire trigger]
     pub equipped_consumable: Option<String>,
+    /// Every consumable this fighter drank in THIS MATCH, by item uuid (report
+    /// #818). Retail's game server reported the same tally to the backend at match
+    /// end (`MatchDetails.Round.Participant.ConsumablesUsed`, a
+    /// `Dictionary<string, int>`, dump.cs:591245), which took the potions out of the
+    /// character's inventory. Counted only for an accepted drink (an op64 went out),
+    /// never reset between rounds, and debited by `arena_economy::persist`.
+    pub consumed_this_match: std::collections::BTreeMap<String, u32>,
     /// An in-flight potion. Retail spreads a restoration over
     /// `_restorationDuration` (2.5 s for every shipped tier) rather than
     /// applying it in one lump, so this is drained by `apply_regen_tick`
@@ -2705,6 +2712,7 @@ impl Fighter {
             continuous_carry: 0.0,
             stats_reduction_carry: 0.0,
             equipped_consumable: None,
+            consumed_this_match: std::collections::BTreeMap::new(),
             pending_restore: None,
             absorb_carry: [0.0; 3],
             active_poison: None,
