@@ -16,14 +16,21 @@
 //!   curves) excludes content by meaning with [`NewbladesContent::is_newblades_quest`]
 //!   instead of by name.
 //!
+//! * An item clone (a season-champion trophy: a retail armour piece under its
+//!   own template uid, drawn by its own client bundles) is listed under
+//!   `itemClones` and behaves exactly like its base: [`apply`] adds it to the
+//!   item table, and every stat lookup keyed by template resolves it to the base
+//!   through [`base_template`].
+//!
 //! [`apply`]: NewbladesContent::apply
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{GameData, GameDataEnemySpawnGroup};
+use super::{GameData, GameDataEnemySpawnGroup, GameDataItem};
 
 /// The label every piece of new content carries in its player-facing name.
 pub const PREFIX: &str = "Newblades:";
@@ -56,6 +63,56 @@ pub struct ContentEntry {
     /// `enemyGeneratedData`.
     #[serde(default)]
     pub extra_spawn_groups: HashMap<Uuid, HashMap<Uuid, u64>>,
+    /// New item templates that are copies of a retail one (trophy armour).
+    #[serde(default)]
+    pub item_clones: Vec<ItemClone>,
+}
+
+/// A new item template that is a copy of a retail template: same type, same
+/// stats, its own uid and name. The client learns it from a pack (template row,
+/// `PrefabsData`, localization); the server learns it here.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemClone {
+    pub template_id: Uuid,
+    pub base_template_id: Uuid,
+    /// The display name the client pack gives it. A trophy is named after its
+    /// champion, so the `Newblades:` prefix rule for content names does not
+    /// apply: the name is the player's, and the item is ours by its uid.
+    pub name: String,
+}
+
+static CLONE_BASES: OnceLock<HashMap<Uuid, Uuid>> = OnceLock::new();
+static CLONE_BASES_STR: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+/// The retail template an item clone copies, or `template` itself. Every lookup
+/// of a per-template stat (durability, armour rating, sell value, enchant
+/// table…) goes through this, so a clone behaves exactly like its base.
+pub fn base_template(template: Uuid) -> Uuid {
+    CLONE_BASES
+        .get()
+        .and_then(|m| m.get(&template).copied())
+        .unwrap_or(template)
+}
+
+/// [`base_template`] for the arena tables, which are keyed by uuid string.
+pub fn base_template_str(template: &str) -> &str {
+    match CLONE_BASES_STR.get().and_then(|m| m.get(template)) {
+        Some(base) => base.as_str(),
+        None => template,
+    }
+}
+
+/// Install the clone map process-wide. First call wins; returns false if a map
+/// was already installed (a second registry load is a no-op, not a swap).
+pub fn install_clone_bases(map: HashMap<Uuid, Uuid>) -> bool {
+    let strs = map
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let first = CLONE_BASES.set(map).is_ok();
+    let _ = CLONE_BASES_STR.set(strs);
+    first
 }
 
 impl NewbladesContent {
@@ -75,6 +132,7 @@ impl NewbladesContent {
             return Err(format!("prefix is {:?}, must be {PREFIX:?}", self.prefix));
         }
         let mut seen = std::collections::HashSet::new();
+        let mut seen_clones = std::collections::HashSet::new();
         for c in &self.content {
             if !c.id.starts_with("nb-") {
                 return Err(format!("content id {:?} must start with \"nb-\"", c.id));
@@ -82,7 +140,11 @@ impl NewbladesContent {
             if !seen.insert(c.id.as_str()) {
                 return Err(format!("content id {:?} is listed twice", c.id));
             }
-            if c.quest_ids.is_empty() && c.dungeon_ids.is_empty() && c.enemy_data_ids.is_empty() {
+            if c.quest_ids.is_empty()
+                && c.dungeon_ids.is_empty()
+                && c.enemy_data_ids.is_empty()
+                && c.item_clones.is_empty()
+            {
                 return Err(format!("{}: names nothing", c.id));
             }
             if !c.quest_ids.is_empty() && c.loc.is_empty() {
@@ -111,6 +173,32 @@ impl NewbladesContent {
                     return Err(format!("{}: dungeon {d} is not a client dungeon", c.id));
                 }
             }
+            for clone in &c.item_clones {
+                if !game_data
+                    .items_template
+                    .contains_key(&clone.base_template_id)
+                {
+                    return Err(format!(
+                        "{}: clone base {} is not a client item template",
+                        c.id, clone.base_template_id
+                    ));
+                }
+                if game_data.items_template.contains_key(&clone.template_id) {
+                    return Err(format!(
+                        "{}: clone {} collides with a retail item template",
+                        c.id, clone.template_id
+                    ));
+                }
+                if !seen_clones.insert(clone.template_id) {
+                    return Err(format!(
+                        "{}: clone {} is listed twice",
+                        c.id, clone.template_id
+                    ));
+                }
+                if clone.name.trim().is_empty() {
+                    return Err(format!("{}: clone {} has no name", c.id, clone.template_id));
+                }
+            }
             for (d, groups) in &c.extra_spawn_groups {
                 if !c.dungeon_ids.contains(d) {
                     return Err(format!(
@@ -134,12 +222,33 @@ impl NewbladesContent {
         Ok(())
     }
 
-    /// Merge the added spawn groups into `game_data`. Validates first and
-    /// changes nothing on failure. Returns how many groups were added.
+    /// Every item clone, clone uid -> base uid.
+    pub fn clone_bases(&self) -> HashMap<Uuid, Uuid> {
+        self.content
+            .iter()
+            .flat_map(|c| c.item_clones.iter())
+            .map(|k| (k.template_id, k.base_template_id))
+            .collect()
+    }
+
+    /// Merge the added spawn groups and item clones into `game_data`. Validates
+    /// first and changes nothing on failure. Returns how many groups and clones
+    /// were added.
     pub fn apply(&self, game_data: &mut GameData) -> Result<usize, String> {
         self.validate(game_data)?;
         let mut added = 0;
         for c in &self.content {
+            for clone in &c.item_clones {
+                let base_type = game_data.items_template[&clone.base_template_id].r#type;
+                game_data.items_template.insert(
+                    clone.template_id,
+                    GameDataItem {
+                        name: clone.name.clone(),
+                        r#type: base_type,
+                    },
+                );
+                added += 1;
+            }
             for (d, groups) in &c.extra_spawn_groups {
                 let dungeon = game_data.dungeons.get_mut(d).expect("validated");
                 for (g, quantity) in groups {
@@ -174,6 +283,7 @@ pub fn load(
     let added = reg
         .apply(game_data)
         .map_err(|e| format!("{path:?} refused: {e}"))?;
+    install_clone_bases(reg.clone_bases());
     Ok(Some((reg, added)))
 }
 
@@ -324,5 +434,101 @@ mod tests {
             "nothing merged"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- item clones (season-champion trophies) ----
+
+    const DRAGONPLATE_ARMOR: &str = "b0af182d-d15f-4fed-8be5-b09a3ee02eb2";
+    const FLAPPETY_CUIRASS: &str = "d63185ce-5616-4eec-aa56-e9be159ca82a";
+
+    fn clone_registry(template: &str, base: &str) -> NewbladesContent {
+        serde_json::from_str(&format!(
+            r#"{{"prefix":"Newblades:","content":[{{"id":"nb-t","status":"t",
+                "itemClones":[{{"templateId":"{template}","baseTemplateId":"{base}","name":"T's Armor"}}]}}]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_committed_trophy_clone_becomes_gear_like_its_base() {
+        let mut gd = parsed();
+        let clone: Uuid = FLAPPETY_CUIRASS.parse().unwrap();
+        let base: Uuid = DRAGONPLATE_ARMOR.parse().unwrap();
+        // CONTROL: before the registry is applied the clone is unknown, and an
+        // unknown template in a gift line is granted as a (broken) stackable.
+        assert!(!crate::features::gifts::is_gear_line(
+            clone,
+            &gd.items_template
+        ));
+        committed()
+            .apply(&mut gd)
+            .expect("committed registry applies");
+        assert!(crate::features::gifts::is_gear_line(
+            clone,
+            &gd.items_template
+        ));
+        assert_eq!(
+            gd.items_template[&clone].r#type,
+            gd.items_template[&base].r#type
+        );
+        assert_eq!(
+            gd.items_template[&clone].name,
+            "Flappety's Dragonbone Cuirass"
+        );
+        assert_eq!(committed().clone_bases().get(&clone), Some(&base));
+    }
+
+    #[test]
+    fn a_clone_of_an_unknown_base_is_refused() {
+        let reg = clone_registry(FLAPPETY_CUIRASS, "00000000-0000-4000-8000-0000000000aa");
+        let mut gd = parsed();
+        assert!(
+            reg.apply(&mut gd)
+                .unwrap_err()
+                .contains("not a client item template")
+        );
+        assert!(
+            !gd.items_template
+                .contains_key(&FLAPPETY_CUIRASS.parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_clone_reusing_a_retail_uid_is_refused() {
+        // Dragonplate Boots: a real template, so the "clone" would overwrite it.
+        let reg = clone_registry("01d19d80-cd29-4afc-80d1-0d8ff4a0219f", DRAGONPLATE_ARMOR);
+        assert!(reg.validate(&parsed()).unwrap_err().contains("collides"));
+    }
+
+    #[test]
+    fn the_resolver_maps_a_clone_to_its_base_and_nothing_else() {
+        install_clone_bases(committed().clone_bases());
+        let clone: Uuid = FLAPPETY_CUIRASS.parse().unwrap();
+        let base: Uuid = DRAGONPLATE_ARMOR.parse().unwrap();
+        assert_eq!(base_template(clone), base);
+        assert_eq!(base_template(base), base);
+        assert_eq!(base_template_str(FLAPPETY_CUIRASS), DRAGONPLATE_ARMOR);
+        assert_eq!(base_template_str("not-a-clone"), "not-a-clone");
+        // and a durability lookup through it reads the base's real row
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static/");
+        let repair = crate::features::repair::RepairData::from_json(
+            &serde_json::from_str(
+                &std::fs::read_to_string(format!("{dir}item_durability.json")).unwrap(),
+            )
+            .unwrap(),
+            &serde_json::from_str(
+                &std::fs::read_to_string(format!("{dir}repair_costs.json")).unwrap(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(repair.max_durability(base, 0), Some(325.0));
+        assert_eq!(
+            repair.max_durability(clone, 0),
+            repair.max_durability(base, 0)
+        );
+        assert_eq!(
+            repair.max_durability(clone, 10),
+            repair.max_durability(base, 10)
+        );
     }
 }
