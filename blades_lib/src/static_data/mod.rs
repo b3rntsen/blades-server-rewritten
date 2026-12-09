@@ -235,7 +235,9 @@ pub struct EnchantingData {
 impl EnchantingData {
     pub fn table_for(&self, item_template_id: &Uuid) -> Option<&SecondaryEnchantTable> {
         self.templates
-            .get(item_template_id)
+            .get(&crate::game_data::newblades_content::base_template(
+                *item_template_id,
+            ))
             .and_then(|&i| self.secondary_tables.get(i))
     }
 
