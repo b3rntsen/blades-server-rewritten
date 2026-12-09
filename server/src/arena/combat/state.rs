@@ -1180,9 +1180,17 @@ pub struct Loadout {
     /// `None` for every other loadout. See `resolve::sync_spellbreaker_ward`.
     pub spellbreaker_ward: Option<(f32, f32)>,
 
-    /// Reserved for weapon-alchemy poison status effectiveness. Venom Strikes ships
-    /// `_poisonEffectIncrease`, but retail applies that to poison effects/duration,
-    /// not to direct Poison damage components.
+    /// **Venom Strikes' poison boost** while one of its hits is landing: the summed
+    /// `EnhancePoisonEffect` sources, so a weapon poison delivered by that hit gets
+    /// `_effectivenessMultiplier = 1 + this` (report #818). 0.0 at every other time.
+    ///
+    /// Retail: `AbilityDoVenomStrikes$$Register@0x1e9aa00` (called from
+    /// `BeginExecution`) adds `GetPoisonEffect@0x1e9abd0` =
+    /// `_poisonEffectIncrease x ManeuverParameters._effectivenessMultiplier` to the
+    /// caster's `_enhancePoisonEffectSources` (+0x150), and `Cleanup` unregisters it.
+    /// `PoisonAlchemy$$ApplyAlchemyEffect@0x1dd9070` starts at 1.0, adds every source
+    /// (`<ApplyAlchemyEffect>b__0`) and writes the sum into the new status'
+    /// `_effectivenessMultiplier` (+0x1C). It never touches direct Poison damage.
     pub poison_effect_multiplier: f32,
 
     /// Resolved perk bonuses, computed once at parse time. `Default` (every
