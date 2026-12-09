@@ -4134,6 +4134,7 @@ fn apply_shipped_effects_phased(
     if let Some(secs) = r.freeze_duration().or_else(|| r.paralyze_duration()) {
         if secs > 0.0 && target_slot < viewers && !combat.fighters[target_slot].is_dead() {
             let f = &mut combat.fighters[target_slot];
+            let stagger_removes = f.end_stagger_for_paralysis(now);
             f.paralyze_secs = secs;
             f.set_actor_state(ActorStateType::Paralyzed, now);
             f.clear_scheduled_states();
@@ -4158,6 +4159,7 @@ fn apply_shipped_effects_phased(
                     out.push((v, frame.clone()));
                 }
             }
+            push_stagger_removes(combat, target_slot, stagger_removes, &mut out);
         }
     }
     out
@@ -4199,6 +4201,9 @@ fn try_paralyze(
     }
     let secs = super::state::paralyze_duration_secs(rank);
     let f = &mut combat.fighters[target_slot];
+    // A paralysis ends a stagger it lands on, and the stagger's weakness with it
+    // (report #814, [`super::state::Fighter::end_stagger_for_paralysis`]).
+    let stagger_removes = f.end_stagger_for_paralysis(now);
     f.set_actor_state(ActorStateType::Paralyzed, now);
     f.clear_scheduled_states();
     f.blocking_until = None;
@@ -4220,7 +4225,28 @@ fn try_paralyze(
     for slot in 0..combat.fighters.len() {
         out.push((slot, frame.clone()));
     }
+    push_stagger_removes(combat, target_slot, stagger_removes, &mut out);
     out
+}
+
+/// Send the op51 removes for a stagger that a paralysis just ended (report #814).
+fn push_stagger_removes(
+    combat: &MatchCombat,
+    slot: usize,
+    removes: Vec<(super::state::StatusEffectType, f32)>,
+    out: &mut Vec<(usize, Vec<u8>)>,
+) {
+    if removes.is_empty() {
+        return;
+    }
+    info!("combat: slot {slot} paralysis ends its stagger ({removes:?})");
+    let obj = combat.fighters[slot].net_object_id;
+    for (status, secs) in removes {
+        let frame = messages::change_combat_status_effect(obj, false, status, secs);
+        for viewer in 0..combat.fighters.len() {
+            out.push((viewer, frame.clone()));
+        }
+    }
 }
 
 fn echo_damage_type(loadout: &super::state::Loadout) -> super::state::DamageType {
@@ -17660,6 +17686,89 @@ mod shipped_effects_tests {
             !c.fighters[1].is_paralyzed(),
             "it must release after its own duration"
         );
+    }
+
+    /// Report #814: a paralysis that lands on a STAGGERED fighter ends the stagger.
+    ///
+    /// `Actor$$ReactToStatusAdded(Paralyzed 9)` removes Staggered, and that removes
+    /// `StaggeredWeakness` (`Actor$$ReactToStatusRemoved@0x1c57850`). We kept both:
+    /// Powerful Block's weakness kept amplifying hits on the paralysed fighter, and a
+    /// 2.5 s stun outlived a 2.0 s paralysis, so the server went on refusing inputs
+    /// as "staggered" after the client had let the fighter act.
+    #[test]
+    fn report_814_a_paralysis_ends_the_stagger_it_lands_on() {
+        let t0 = Instant::now();
+        let mut c = combat2(t0);
+        // A high-block stun (2.5 s) carrying a Powerful Block weakness.
+        assert!(c.fighters[1].apply_stagger_for(t0, 2.5));
+        c.fighters[1].weakness_rating = 50.4;
+        assert!(c.fighters[1].has_staggered_weakness(t0));
+
+        // Rank 1 Paralyze (2.0 s) lands 0.1 s into the stun.
+        let at = t0 + Duration::from_millis(100);
+        let out = try_paralyze(&mut c, 0, 1, 1, 1_000.0, false, at);
+        assert!(c.fighters[1].is_paralyzed(), "the paralysis must land");
+        assert!(
+            !c.fighters[1].is_staggered(at),
+            "the stagger must end when the paralysis lands"
+        );
+        assert!(
+            !c.fighters[1].has_staggered_weakness(at) && c.fighters[1].weakness_rating == 0.0,
+            "Powerful Block's weakness ends with the stagger"
+        );
+
+        // Wire: the Paralyzed apply, then the weakness and Staggered removes.
+        let frames = op51s_669(&out);
+        let viewer0: Vec<_> = frames
+            .iter()
+            .filter(|(i, ..)| out[*i].0 == 0)
+            .map(|(_, st, apply, _)| (*st, *apply))
+            .collect();
+        assert_eq!(
+            viewer0,
+            vec![
+                (StatusEffectType::Paralyzed as i64, true),
+                (StatusEffectType::StaggeredWeakness as i64, false),
+                (StatusEffectType::Staggered as i64, false),
+            ],
+            "op51 order to viewer 0"
+        );
+
+        // After the 2.0 s paralysis the fighter is free, although the stun alone
+        // would have run to 2.5 s.
+        let after = at + Duration::from_millis(2050);
+        reconcile_paralysis(&mut c.fighters[1], after);
+        assert!(!c.fighters[1].is_paralyzed());
+        assert!(
+            !c.fighters[1].is_staggered(after),
+            "no ghost stagger after the paralysis"
+        );
+    }
+
+    /// Control: a paralysis on a fighter that is NOT staggered sends no removes.
+    #[test]
+    fn report_814_a_paralysis_without_a_stagger_sends_no_removes() {
+        let t0 = Instant::now();
+        let mut c = combat2(t0);
+        let out = try_paralyze(&mut c, 0, 1, 1, 1_000.0, false, t0);
+        let frames = op51s_669(&out);
+        assert!(c.fighters[1].is_paralyzed());
+        assert!(
+            frames.iter().all(|(_, _, apply, _)| *apply),
+            "only the Paralyzed apply: {frames:?}"
+        );
+    }
+
+    /// The stun gate is unchanged: a paralysed fighter still cannot be staggered
+    /// (`Actor$$get_CanBeStaggered@0x1c5b9f4`), so an Ice Spike on a paralysed target
+    /// does not stun it.
+    #[test]
+    fn report_814_a_paralysed_fighter_still_cannot_be_staggered() {
+        let t0 = Instant::now();
+        let mut c = combat2(t0);
+        try_paralyze(&mut c, 0, 1, 1, 1_000.0, false, t0);
+        assert!(!c.fighters[1].apply_stagger_for(t0 + Duration::from_millis(100), 2.5));
+        assert!(c.fighters[1].is_paralyzed());
     }
 
     /// The actual cast path must consume the effective jewellery-raised rank, not

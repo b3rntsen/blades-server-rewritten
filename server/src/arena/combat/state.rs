@@ -3346,6 +3346,45 @@ impl Fighter {
         removes
     }
 
+    /// End a running stagger because a paralysis landed on top of it (report #814).
+    ///
+    /// `Actor$$ReactToStatusAdded` for Paralyzed (9) enters `ActorParalyzedState` and
+    /// **removes Staggered** (combat-spec 08 §4.2, 12 §4.4), and removing Staggered
+    /// removes `StaggeredWeakness` with it (`Actor$$ReactToStatusRemoved@0x1c57850`).
+    /// We used to keep both running under the paralysis: Powerful Block's weakness
+    /// kept amplifying hits on the paralysed fighter, and a stun longer than the
+    /// paralysis outlived it, so the server refused the fighter's inputs as
+    /// "staggered" after the client (which had already dropped Staggered) let them
+    /// act again.
+    ///
+    /// Returns the op51 removes the clients are owed, weakness first as captured
+    /// (s417: remove 10, then 3), and marks them sent so the end-of-tick diff does not
+    /// repeat them. Does not touch the logical state: the caller enters Paralyzed.
+    /// Empty when the fighter is not staggered.
+    pub fn end_stagger_for_paralysis(&mut self, now: Instant) -> Vec<(StatusEffectType, f32)> {
+        if !self.is_staggered(now) {
+            return Vec::new();
+        }
+        let mut removes = Vec::new();
+        if self.has_staggered_weakness(now)
+            || self
+                .announced_statuses
+                .contains(&StatusEffectType::StaggeredWeakness)
+        {
+            removes.push((StatusEffectType::StaggeredWeakness, 0.0));
+        }
+        let remaining = self.staggered_until.map_or(0.0, |until| {
+            until.saturating_duration_since(now).as_secs_f32()
+        });
+        removes.push((StatusEffectType::Staggered, remaining));
+        self.staggered_until = None;
+        self.weakness_rating = 0.0;
+        for (status, _) in &removes {
+            self.acknowledge_status_removed(*status);
+        }
+        removes
+    }
+
     /// Clear an expired stagger, returning true when the fighter just recovered.
     pub fn reconcile_stagger(&mut self, now: Instant) -> bool {
         if let Some(t) = self.staggered_until {
