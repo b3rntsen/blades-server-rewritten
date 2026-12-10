@@ -27,14 +27,19 @@
 //! replaced by primary + Ravage Magicka + Ravage Stamina and the counter is cleared.
 //! The counter lives in `server_state.enchantPityMisses`, which the client never sees.
 //!
-//! A class with a `pityAtRange` has no fixed threshold (tracker #645, HauDrauf
-//! 2026-11-28, set Arcane II weapons to 45..=55; tracker #493, 2026-12-04, took it out
-//! of the shipped file again, so no class uses it today and Arcane II weapons are back
-//! on the fixed 50th enchant): the enchant number the pair is due on is drawn from
-//! the range per character, kept in `server_state.enchantPityDraws`, and re-drawn
-//! every time the class's counter restarts, i.e. after every "hit" (the pair, forced by
-//! the timer or rolled naturally). The draw is seeded from the character, the class and
-//! how many draws that class has made, so it is reproducible and changes every time.
+//! A class with a `pityAtRange` has no fixed threshold: the enchant number the pair is
+//! due on is drawn from the range per character, kept in `server_state.enchantPityDraws`,
+//! and re-drawn every time the class's counter restarts, i.e. after every "hit" (the
+//! pair, forced by the timer or rolled naturally). The draw is seeded from the
+//! character, the class and how many draws that class has made, so it is reproducible
+//! and changes every time. Any class can be drawn, weapon or `shield:`.
+//!
+//! The shipped rule is HauDrauf's (tracker #513, 2026-12-10, "rotating counters"):
+//! Arcane II weapons 50..=55, Arcane I weapons 170..=175, plain weapons 350..=355, and
+//! no shield counter at all. Started counters are kept: `enchantPityMisses` is never
+//! reset by a config change, a class with no stored point draws its first on its next
+//! counted enchant, and a stored point outside a changed range is re-drawn (earlier
+//! history: #645 drew Arcane II weapons from 45..=55, #493 had them fixed on the 50th).
 
 use std::collections::BTreeMap;
 
@@ -350,9 +355,8 @@ mod tests {
         e
     }
 
-    /// The shipped tuning plus the #645 drawn range for Arcane II weapons (45..=55),
-    /// which #493 took back out of the shipped file on 2026-12-04. The mechanism stays
-    /// so the rule can be switched on again by config; these tests keep it honest.
+    /// The shipped tuning with the #645 drawn range for Arcane II weapons (45..=55)
+    /// instead of #513's 50..=55, so the mechanism tests keep their own numbers.
     fn with_drawn_range() -> EnchantingData {
         let mut e = shipped();
         e.tuning
@@ -362,66 +366,311 @@ mod tests {
         e
     }
 
-    /// HauDrauf, tracker #493 (2026-12-04): Arcane II weapons are back on the fixed
-    /// 50th enchant. After 48 misses the 49th enchant is an ordinary miss; after 49
-    /// misses the 50th gets the pair, every time, and nothing is drawn. Red before:
-    /// the shipped `pityAtRange.arcane2` [45, 55] made the due enchant a per-character
-    /// draw, so a 49-miss character could be forced early (45..=49) or late (51..=55).
+    /// The shipped tuning without `pityAtRange`: the fixed `tries` fallback (the
+    /// thresholds before #513, and what a revert of the ranges falls back to).
+    fn fixed_only() -> EnchantingData {
+        let mut e = shipped();
+        e.tuning.double_ravage_pity.pity_at_range.clear();
+        e
+    }
+
+    /// The weapon classes #513 put on rotating counters, with their ranges.
+    const RANGES_513: [(&str, Option<u64>, u32, u32); 3] = [
+        ("arcane2", Some(2), 50, 55),
+        ("arcane1", Some(1), 170, 175),
+        ("normal", None, 350, 355),
+    ];
+
+    /// HauDrauf's rule (tracker #513, 2026-12-10): each weapon class draws the enchant
+    /// its pair is due on from its own range, the pair is forced on exactly that
+    /// enchant, and the hit draws the next point. Red before: only `arcane2` had a
+    /// range (45..=55), and Arcane I / plain weapons were forced on the fixed 191st /
+    /// 381st enchant.
     #[test]
-    fn shipped_arcane_two_weapons_get_the_pair_on_the_fiftieth_enchant() {
+    fn shipped_weapon_classes_are_forced_on_a_point_drawn_from_their_range() {
         let e = shipped();
-        let before = item(MADNESS_BATTLEAXE, Some(2));
-        let mut d = BTreeMap::new();
-        let mut m = misses(&[("arcane2", 48)]);
-        let mut rolled = with_enchant(before.clone(), &[FORTIFY_A, RAVAGE_MAGICKA]);
-        let out = super::apply(
-            &e,
-            CHARACTER,
-            &before,
-            MAGICKA_DAMAGE_T10,
-            &mut rolled,
-            &mut m,
-            &mut d,
-        );
-        assert_eq!(
-            out,
-            PityOutcome::Miss {
-                class: "arcane2".into(),
-                misses: 49
-            },
-            "the 49th enchant is not forced"
-        );
-        assert!(!has_double_ravage(&rolled.properties.enchanting));
-        let mut rolled = with_enchant(before.clone(), &[FORTIFY_A, RAVAGE_MAGICKA]);
-        let out = super::apply(
-            &e,
-            CHARACTER,
-            &before,
-            MAGICKA_DAMAGE_T10,
-            &mut rolled,
-            &mut m,
-            &mut d,
-        );
-        assert_eq!(
-            out,
-            PityOutcome::Forced {
-                class: "arcane2".into(),
-                misses: 49,
-                threshold: 49
-            },
-            "the 50th enchant gets the pair"
-        );
-        assert!(has_double_ravage(&rolled.properties.enchanting));
-        assert!(m.is_empty(), "the counter restarts");
-        assert!(d.is_empty(), "no point is drawn");
-        // The same for any character, and a point left over from #645 is ignored.
-        for c in [Uuid::from_u128(1), Uuid::from_u128(0xBEEF), CHARACTER] {
-            let mut d = BTreeMap::from([("arcane2".to_string(), drawn(45, 4))]);
-            let mut m = misses(&[("arcane2", 47)]);
-            let mut rolled = with_enchant(before.clone(), &[FORTIFY_A]);
-            let out = super::apply(&e, c, &before, MAGICKA_DAMAGE_T10, &mut rolled, &mut m, &mut d);
-            assert!(matches!(out, PityOutcome::Miss { misses: 48, .. }), "{c}: {out:?}");
+        for (class, tier, lo, hi) in RANGES_513 {
+            assert_eq!(
+                e.tuning.double_ravage_pity.pity_at_range[class],
+                [lo, hi],
+                "{class}"
+            );
+            let before = item(MADNESS_BATTLEAXE, tier);
+            for c in [CHARACTER, Uuid::from_u128(0xBEEF), Uuid::from_u128(7)] {
+                let (mut m, mut d) = (BTreeMap::new(), BTreeMap::new());
+                // First counted enchant: draws point #1 within the range.
+                let mut rolled = with_enchant(before.clone(), &[FORTIFY_A]);
+                let out = super::apply(
+                    &e,
+                    c,
+                    &before,
+                    MAGICKA_DAMAGE_T10,
+                    &mut rolled,
+                    &mut m,
+                    &mut d,
+                );
+                assert_eq!(
+                    out,
+                    PityOutcome::Miss {
+                        class: class.into(),
+                        misses: 1
+                    }
+                );
+                let p = d[class];
+                assert_eq!(p, drawn(draw_pity_at(c, class, 0, lo, hi), 1), "{class}");
+                assert!((lo..=hi).contains(&p.at), "{class}: {p:?}");
+                // One enchant short of the point: an ordinary miss.
+                m.insert(class.to_string(), p.at - 2);
+                let mut rolled = with_enchant(before.clone(), &[FORTIFY_A]);
+                let out = super::apply(
+                    &e,
+                    c,
+                    &before,
+                    MAGICKA_DAMAGE_T10,
+                    &mut rolled,
+                    &mut m,
+                    &mut d,
+                );
+                assert_eq!(
+                    out,
+                    PityOutcome::Miss {
+                        class: class.into(),
+                        misses: p.at - 1
+                    },
+                    "{class}: enchant {} is not forced",
+                    p.at - 1
+                );
+                assert_eq!(d[class], p, "a miss keeps the point");
+                // Enchant number `at`: the pair, the counter restarts, a new point.
+                let mut rolled = with_enchant(before.clone(), &[FORTIFY_A]);
+                let out = super::apply(
+                    &e,
+                    c,
+                    &before,
+                    MAGICKA_DAMAGE_T10,
+                    &mut rolled,
+                    &mut m,
+                    &mut d,
+                );
+                assert_eq!(
+                    out,
+                    PityOutcome::Forced {
+                        class: class.into(),
+                        misses: p.at - 1,
+                        threshold: p.at - 1
+                    },
+                    "{class}: enchant {} gets the pair",
+                    p.at
+                );
+                assert!(has_double_ravage(&rolled.properties.enchanting));
+                assert!(!m.contains_key(class), "{class}: the counter restarts");
+                let next = d[class];
+                assert_eq!(next, drawn(draw_pity_at(c, class, 1, lo, hi), 2), "{class}");
+                assert!((lo..=hi).contains(&next.at), "{class}: {next:?}");
+            }
+            // The draws cover the whole range and nothing outside it.
+            let seen: std::collections::BTreeSet<u32> = (0..600)
+                .map(|n| draw_pity_at(CHARACTER, class, n, lo, hi))
+                .collect();
+            assert_eq!(seen, (lo..=hi).collect(), "{class}");
         }
+    }
+
+    /// #513: "angefangene Zählerstände nicht zurücksetzen". A character's misses from
+    /// before the change are kept: a plain or Arcane I weapon with no stored point
+    /// draws one and counts on from its old misses; an Arcane II point left from #645's
+    /// 45..=55 that is outside 50..=55 is re-drawn (draw count kept), one inside it is
+    /// kept; and misses already past the new point get the pair on the next enchant.
+    #[test]
+    fn started_counters_are_kept_across_the_change() {
+        let e = shipped();
+        let enchant = |tier: Option<u64>,
+                       m: &mut BTreeMap<String, u32>,
+                       d: &mut BTreeMap<String, EnchantPityDraw>| {
+            let before = item(MADNESS_BATTLEAXE, tier);
+            let mut rolled = with_enchant(before.clone(), &[FORTIFY_A]);
+            super::apply(
+                &e,
+                CHARACTER,
+                &before,
+                MAGICKA_DAMAGE_T10,
+                &mut rolled,
+                m,
+                d,
+            )
+        };
+        // Plain weapon at 200 misses (old threshold 380): counts on to 201.
+        let mut m = misses(&[("normal", 200), ("arcane1", 100), ("shield:normal", 40)]);
+        let mut d = BTreeMap::new();
+        assert_eq!(
+            enchant(None, &mut m, &mut d),
+            PityOutcome::Miss {
+                class: "normal".into(),
+                misses: 201
+            }
+        );
+        assert_eq!(
+            d["normal"],
+            drawn(draw_pity_at(CHARACTER, "normal", 0, 350, 355), 1)
+        );
+        // Arcane I at 100 misses: counts on to 101; the others are untouched.
+        assert_eq!(
+            enchant(Some(1), &mut m, &mut d),
+            PityOutcome::Miss {
+                class: "arcane1".into(),
+                misses: 101
+            }
+        );
+        assert_eq!(
+            m,
+            misses(&[("normal", 201), ("arcane1", 101), ("shield:normal", 40)]),
+            "no counter is reset"
+        );
+        // Arcane II: a #645 point of 47 is outside 50..=55 and is re-drawn as draw
+        // #6; the 30 misses are kept.
+        let mut m = misses(&[("arcane2", 30)]);
+        let mut d = BTreeMap::from([("arcane2".to_string(), drawn(47, 5))]);
+        enchant(Some(2), &mut m, &mut d);
+        assert_eq!(
+            d["arcane2"],
+            drawn(draw_pity_at(CHARACTER, "arcane2", 5, 50, 55), 6)
+        );
+        assert_eq!(m, misses(&[("arcane2", 31)]));
+        // A #645 point of 53 is inside the new range and is kept.
+        let mut d = BTreeMap::from([("arcane2".to_string(), drawn(53, 5))]);
+        let mut m = misses(&[("arcane2", 30)]);
+        enchant(Some(2), &mut m, &mut d);
+        assert_eq!(d["arcane2"], drawn(53, 5));
+        // 370 plain misses (under the old 380, past every new point): the next plain
+        // enchant gets the pair.
+        let mut m = misses(&[("normal", 370)]);
+        let mut d = BTreeMap::new();
+        assert!(matches!(
+            enchant(None, &mut m, &mut d),
+            PityOutcome::Forced { misses: 370, .. }
+        ));
+        assert!(m.is_empty());
+    }
+
+    /// #513: "Schilde ohne Zähler". With the shipped file no shield is counted or
+    /// forced, plain or arcane, however many misses it has on record, and its stored
+    /// counter is left alone. Red before: shields were forced after 66 / 33 / 49.
+    #[test]
+    fn shipped_shields_are_never_counted_or_forced() {
+        use rand::SeedableRng;
+        let e = shipped();
+        let pity = &e.tuning.double_ravage_pity;
+        assert!(
+            !pity
+                .tries
+                .keys()
+                .chain(pity.pity_at_range.keys())
+                .any(|k| k.starts_with("shield:")),
+            "{pity:?}"
+        );
+        let start = misses(&[
+            ("shield:normal", 10_000),
+            ("shield:arcane1", 10_000),
+            ("shield:arcane2", 10_000),
+        ]);
+        for tier in [None, Some(1), Some(2)] {
+            let before = item(DIVINE_DAEDRIC_LIGHT_SHIELD, tier);
+            let (mut m, mut d) = (start.clone(), BTreeMap::new());
+            let mut rolled = shield_enchant(tier, &[FORTIFY_A, SHIELD_RAVAGE_MAGICKA]);
+            let kept = rolled.clone();
+            let out = super::apply(
+                &e,
+                CHARACTER,
+                &before,
+                SHIELD_FIRE_DAMAGE_T10,
+                &mut rolled,
+                &mut m,
+                &mut d,
+            );
+            assert_eq!(out, PityOutcome::NotCounted, "{tier:?}");
+            assert_eq!(rolled, kept, "{tier:?}: roll untouched");
+            assert_eq!(m, start, "{tier:?}: counters untouched");
+            assert!(d.is_empty(), "{tier:?}: nothing drawn");
+        }
+        // Real rolls: never forced.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(513);
+        for tier in [None, Some(1), Some(2)] {
+            let before = item(DIVINE_DAEDRIC_LIGHT_SHIELD, tier);
+            let (mut m, mut d) = (BTreeMap::new(), BTreeMap::new());
+            for _ in 0..1_000 {
+                let mut rolled =
+                    crate::craft::roll_item_for_test(&before, SHIELD_FIRE_DAMAGE_T10, &e, &mut rng);
+                assert_eq!(
+                    super::apply(
+                        &e,
+                        CHARACTER,
+                        &before,
+                        SHIELD_FIRE_DAMAGE_T10,
+                        &mut rolled,
+                        &mut m,
+                        &mut d
+                    ),
+                    PityOutcome::NotCounted
+                );
+            }
+        }
+    }
+
+    /// #513: "Arkan 1 Schilde sollten eine schlechtere Chance haben, wie bei Waffen
+    /// auch". With no shield timer, Arcane I shields get the shield Ravage pair less
+    /// often than Arcane II shields, by the same factor as Arcane I vs Arcane II
+    /// weapons (both roll two secondaries half the time against Arcane II's fixed two).
+    /// Measured on real rolls with the shipped file: ~3.0% vs ~6.1% per enchant.
+    #[test]
+    fn arcane_one_shields_have_a_worse_pair_chance_than_arcane_two_like_weapons() {
+        use rand::SeedableRng;
+        let e = shipped();
+        let p2 = |template: Uuid, tier| {
+            let t = e.table_for(&template).unwrap();
+            e.roll_count_odds(t, tier)[2]
+        };
+        let (w1, w2) = (
+            p2(MADNESS_BATTLEAXE, Some(1)),
+            p2(MADNESS_BATTLEAXE, Some(2)),
+        );
+        let (s1, s2) = (
+            p2(DIVINE_DAEDRIC_LIGHT_SHIELD, Some(1)),
+            p2(DIVINE_DAEDRIC_LIGHT_SHIELD, Some(2)),
+        );
+        assert_eq!(
+            (w1, w2),
+            (0.5, 1.0),
+            "weapons: Arcane I half, Arcane II fixed two"
+        );
+        assert_eq!((s1, s2), (w1, w2), "shields like weapons");
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5130);
+        let n = 40_000;
+        let rate = |tier, rng: &mut rand::rngs::StdRng| {
+            let before = item(DIVINE_DAEDRIC_LIGHT_SHIELD, tier);
+            let hits = (0..n)
+                .filter(|_| {
+                    let rolled =
+                        crate::craft::roll_item_for_test(&before, SHIELD_FIRE_DAMAGE_T10, &e, rng);
+                    has_pair(
+                        &rolled.properties.enchanting,
+                        [SHIELD_RAVAGE_MAGICKA, SHIELD_RAVAGE_STAMINA],
+                    )
+                })
+                .count();
+            hits as f64 / n as f64
+        };
+        let (r1, r2) = (rate(Some(1), &mut rng), rate(Some(2), &mut rng));
+        let pair = 2.0 * 0.16 * 0.16 / 0.84;
+        assert!(
+            (r2 - pair).abs() < 0.006,
+            "Arcane II shield pair {r2:.4} vs {pair:.4}"
+        );
+        assert!(
+            (r1 - 0.5 * pair).abs() < 0.005,
+            "Arcane I shield pair {r1:.4} vs {:.4}",
+            0.5 * pair
+        );
+        assert!(r1 < r2, "Arcane I {r1:.4} is worse than Arcane II {r2:.4}");
     }
 
     fn drawn(at: u32, draws: u32) -> EnchantPityDraw {
@@ -632,11 +881,12 @@ mod tests {
         assert!(points.len() >= 8, "the point moves around: {points:?}");
     }
 
-    /// Negative control (#645 is Arcane II WEAPONS only): Arcane I and plain weapons and
-    /// Arcane II shields keep their fixed thresholds and never draw a point.
+    /// The fixed-threshold fallback: with `pityAtRange` removed (a revert of #513's
+    /// ranges), Arcane I and plain weapons are forced after their `tries` and never draw
+    /// a point.
     #[test]
-    fn arcane_one_plain_weapons_and_shields_keep_their_fixed_thresholds() {
-        let e = shipped();
+    fn without_ranges_weapons_fall_back_to_their_fixed_thresholds() {
+        let e = fixed_only();
         for (before, recipe, class, threshold, secondaries) in [
             (
                 item(MADNESS_BATTLEAXE, Some(1)),
@@ -653,11 +903,11 @@ mod tests {
                 vec![FORTIFY_A],
             ),
             (
-                item(DIVINE_DAEDRIC_LIGHT_SHIELD, Some(2)),
-                SHIELD_FIRE_DAMAGE_T10,
-                "shield:arcane2",
+                item(MADNESS_BATTLEAXE, Some(2)),
+                MAGICKA_DAMAGE_T10,
+                "arcane2",
                 49,
-                vec![FORTIFY_A, SHIELD_RAVAGE_MAGICKA],
+                vec![FORTIFY_A, RAVAGE_MAGICKA],
             ),
         ] {
             let mut d = BTreeMap::new();
@@ -957,104 +1207,67 @@ mod tests {
         );
     }
 
-    /// Real Arcane II shield and weapon rolls with the shipped thresholds never go
-    /// past 50 enchants without their pair (#463; weapons again since #493 took the
-    /// #645 range back out).
+    /// Real weapon rolls with the shipped #513 ranges, state persisting between
+    /// enchants: no run goes past `hi` enchants without the pair, every forced pair
+    /// lands on the stored point, and the points stay within the range and move.
     #[test]
-    fn shipped_thresholds_cap_arcane_two_runs_at_fifty() {
+    fn shipped_real_weapon_rolls_never_run_past_their_range() {
         use rand::SeedableRng;
-        let mut e = enchanting();
-        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../deploy/static/enchant_tuning.json");
-        e.tuning = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(463);
-        for (before, recipe, pair) in [
-            (
-                item(MADNESS_BATTLEAXE, Some(2)),
-                MAGICKA_DAMAGE_T10,
-                [RAVAGE_MAGICKA, RAVAGE_STAMINA],
-            ),
-            (
-                item(DIVINE_DAEDRIC_LIGHT_SHIELD, Some(2)),
-                SHIELD_FIRE_DAMAGE_T10,
-                [SHIELD_RAVAGE_MAGICKA, SHIELD_RAVAGE_STAMINA],
-            ),
-        ] {
+        let e = shipped();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5131);
+        for (class, tier, lo, hi) in RANGES_513 {
+            let before = item(MADNESS_BATTLEAXE, tier);
             let (mut m, mut d) = (BTreeMap::new(), BTreeMap::new());
             let (mut streak, mut longest, mut forced) = (0u32, 0u32, 0);
-            for _ in 0..3_000 {
-                let mut rolled = crate::craft::roll_item_for_test(&before, recipe, &e, &mut rng);
-                match super::apply(&e, CHARACTER, &before, recipe, &mut rolled, &mut m, &mut d) {
-                    PityOutcome::Forced { .. } => forced += 1,
-                    PityOutcome::NotCounted => panic!("arcane II counts"),
+            let mut points = std::collections::BTreeSet::new();
+            let n = hi * 40;
+            for _ in 0..n {
+                let mut rolled =
+                    crate::craft::roll_item_for_test(&before, MAGICKA_DAMAGE_T10, &e, &mut rng);
+                let point = d.get(class).copied();
+                match super::apply(
+                    &e,
+                    CHARACTER,
+                    &before,
+                    MAGICKA_DAMAGE_T10,
+                    &mut rolled,
+                    &mut m,
+                    &mut d,
+                ) {
+                    PityOutcome::Forced { misses, .. } => {
+                        forced += 1;
+                        assert_eq!(misses + 1, point.unwrap().at, "{class}");
+                    }
+                    PityOutcome::NotCounted => panic!("{class} counts"),
                     _ => {}
                 }
-                if has_pair(&rolled.properties.enchanting, pair) {
+                let now: EnchantPityDraw = d[class];
+                assert!((lo..=hi).contains(&now.at), "{class}: {now:?}");
+                points.insert(now.at);
+                if has_double_ravage(&rolled.properties.enchanting) {
                     streak = 0;
                 } else {
                     streak += 1;
                     longest = longest.max(streak);
                 }
             }
-            assert!(longest < 50, "longest run without the pair: {longest}");
-            if pair[0] == RAVAGE_MAGICKA {
-                assert!(forced > 0, "weapons at 1.05% hit the timer in 3,000 tries");
-            }
+            assert!(
+                longest < hi,
+                "{class}: longest run without the pair {longest}"
+            );
+            assert!(forced > 0, "{class}: {n} rolls hit the timer");
+            assert!(points.len() >= 3, "{class}: the point moves {points:?}");
         }
     }
 
-    /// Shields like weapons (#493): a plain shield counts under `shield:normal` with the
-    /// shipped threshold, so real rolls never go past it without the shield Ravage pair.
+    /// The #493 Arcane I fixed timer, now the fallback under #513's range: with
+    /// `pityAtRange` removed, an Arcane I weapon gets the pair after 190 misses, and a
+    /// ONE-secondary roll is rewritten to primary + the pair.
     #[test]
-    fn shipped_thresholds_count_plain_shields() {
+    fn fallback_arcane_one_timer_fires_at_190() {
         use rand::SeedableRng;
-        let mut e = enchanting();
-        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../deploy/static/enchant_tuning.json");
-        e.tuning = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
-        let threshold = e.tuning.double_ravage_pity.tries["shield:normal"];
-        let before = item(DIVINE_DAEDRIC_LIGHT_SHIELD, None);
-        let pair = [SHIELD_RAVAGE_MAGICKA, SHIELD_RAVAGE_STAMINA];
-        let mut rng = rand::rngs::StdRng::seed_from_u64(493);
-        let mut m = BTreeMap::new();
-        let (mut streak, mut longest, mut forced) = (0u32, 0u32, 0);
-        for _ in 0..5_000 {
-            let mut rolled =
-                crate::craft::roll_item_for_test(&before, SHIELD_FIRE_DAMAGE_T10, &e, &mut rng);
-            match apply(&e, &before, SHIELD_FIRE_DAMAGE_T10, &mut rolled, &mut m) {
-                PityOutcome::Forced { class, .. } => {
-                    assert_eq!(class, "shield:normal");
-                    forced += 1;
-                }
-                PityOutcome::NotCounted => panic!("a plain shield counts"),
-                _ => {}
-            }
-            if has_pair(&rolled.properties.enchanting, pair) {
-                streak = 0;
-            } else {
-                streak += 1;
-                longest = longest.max(streak);
-            }
-        }
-        assert!(longest <= threshold, "longest run {longest} > {threshold}");
-        assert!(forced > 0, "5,000 plain shields at ~1.5% hit the timer");
-    }
-
-    /// HauDrauf's rule (tracker #493, 2026-11-12): an Arcane I weapon gets the pair on
-    /// the 191st enchant in a row without it (190 misses), and an Arcane I shield after
-    /// 33, each on its own counter. Red before: the shipped file had no `arcane1` key,
-    /// so Arcane I was `NotCounted` and the roll left alone.
-    #[test]
-    fn shipped_arcane_one_timer_fires_at_190_for_weapons_and_33_for_shields() {
-        use rand::SeedableRng;
-        let mut e = enchanting();
-        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../deploy/static/enchant_tuning.json");
-        e.tuning = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+        let e = fixed_only();
         assert_eq!(e.tuning.double_ravage_pity.tries["arcane1"], 190);
-        assert_eq!(e.tuning.double_ravage_pity.tries["shield:arcane1"], 33);
-
-        // A ONE-secondary Arcane I roll at the threshold is rewritten to the pair.
         let before = item(MADNESS_BATTLEAXE, Some(1));
         let mut m = misses(&[("normal", 5), ("arcane1", 190)]);
         let mut rolled = with_enchant(before.clone(), &[FORTIFY_A]);
@@ -1070,7 +1283,6 @@ mod tests {
         let ids: Vec<Uuid> = rolled.properties.enchanting.iter().map(|p| p.id).collect();
         assert_eq!(&ids[1..], &[RAVAGE_MAGICKA, RAVAGE_STAMINA]);
         assert_eq!(m, misses(&[("normal", 5)]), "only arcane1 restarts");
-        // One short is an ordinary miss.
         let mut m = misses(&[("arcane1", 189)]);
         let mut rolled = with_enchant(before.clone(), &[FORTIFY_A]);
         assert_eq!(
@@ -1080,51 +1292,26 @@ mod tests {
                 misses: 190
             }
         );
-
-        // Real rolls: no run past the threshold, for weapons and shields.
         let mut rng = rand::rngs::StdRng::seed_from_u64(4931);
-        for (before, recipe, pair, class, n) in [
-            (
-                item(MADNESS_BATTLEAXE, Some(1)),
-                MAGICKA_DAMAGE_T10,
-                [RAVAGE_MAGICKA, RAVAGE_STAMINA],
-                "arcane1",
-                6_000,
-            ),
-            (
-                item(DIVINE_DAEDRIC_LIGHT_SHIELD, Some(1)),
-                SHIELD_FIRE_DAMAGE_T10,
-                [SHIELD_RAVAGE_MAGICKA, SHIELD_RAVAGE_STAMINA],
-                "shield:arcane1",
-                3_000,
-            ),
-        ] {
-            let threshold = e.tuning.double_ravage_pity.tries[class];
-            let mut m = BTreeMap::new();
-            let (mut streak, mut longest, mut forced) = (0u32, 0u32, 0);
-            for _ in 0..n {
-                let mut rolled = crate::craft::roll_item_for_test(&before, recipe, &e, &mut rng);
-                match apply(&e, &before, recipe, &mut rolled, &mut m) {
-                    PityOutcome::Forced { class: c, .. } => {
-                        assert_eq!(c, class);
-                        forced += 1;
-                    }
-                    PityOutcome::NotCounted => panic!("{class} counts"),
-                    _ => {}
-                }
-                if has_pair(&rolled.properties.enchanting, pair) {
-                    streak = 0;
-                } else {
-                    streak += 1;
-                    longest = longest.max(streak);
-                }
+        let mut m = BTreeMap::new();
+        let (mut streak, mut longest, mut forced) = (0u32, 0u32, 0);
+        for _ in 0..6_000 {
+            let mut rolled =
+                crate::craft::roll_item_for_test(&before, MAGICKA_DAMAGE_T10, &e, &mut rng);
+            if let PityOutcome::Forced { .. } =
+                apply(&e, &before, MAGICKA_DAMAGE_T10, &mut rolled, &mut m)
+            {
+                forced += 1;
             }
-            assert!(longest <= threshold, "{class}: run {longest} > {threshold}");
-            assert!(
-                forced > 0,
-                "{class}: {n} rolls at ~1/threshold hit the timer"
-            );
+            if has_double_ravage(&rolled.properties.enchanting) {
+                streak = 0;
+            } else {
+                streak += 1;
+                longest = longest.max(streak);
+            }
         }
+        assert!(longest <= 190, "run {longest} > 190");
+        assert!(forced > 0);
     }
 
     #[test]
