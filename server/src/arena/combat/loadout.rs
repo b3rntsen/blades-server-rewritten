@@ -233,6 +233,7 @@ pub fn from_character(character: &CompleteCharacter, inventory: &CompleteInvento
             armor_pieces.push((a.equipment_slot, a.armor_set));
         }
         collect_grade_bonus_for_item(&template, &eq.item.properties.grading, &mut grade_bonus);
+        collect_template_grade_bonus(&template, &mut grade_bonus);
         for (property_uuid, _) in gamedata::mandatory_properties(&template)
             .iter()
             .chain(super::artifact_properties::mandatory_properties(&template))
@@ -1730,6 +1731,33 @@ fn apply_grade_bonuses(
         }
         a.level = raised.min(u16::from(u8::MAX)) as u8;
     }
+}
+
+/// The TEMPLATE's rank-bonus properties, folded in exactly as an instance GRADING
+/// affix is (report #709).
+///
+/// Fixed jewellery (Master Ring of Shock, Ring of Dremora, Amulet of Mara, ...)
+/// authors its `FireballBonusRanks`-style properties on the template, and retail
+/// instances carry no GRADING of their own (`fixed_templates`: 0 of 25 captured
+/// instances), so `collect_grade_bonus` over the instance saw nothing. The client
+/// puts mandatory properties into the same `Item._properties` list
+/// (`Item$$SetupDefaultProperties@0x1f2bae0`), where `AbilityBonusRanksBonusInstance`
+/// reads them like any other.
+fn collect_template_grade_bonus(template: &str, out: &mut HashMap<String, u16>) {
+    let grading: Vec<blades_lib::user_data::ItemSingleProperty> =
+        gamedata::mandatory_properties(template)
+            .iter()
+            .chain(super::artifact_properties::mandatory_properties(template))
+            .filter(|(id, _)| gamedata::grade_property(id).is_some())
+            .filter_map(|(id, tier)| {
+                Some(blades_lib::user_data::ItemSingleProperty {
+                    id: Uuid::parse_str(id).ok()?,
+                    tier: u64::from(*tier),
+                })
+            })
+            .collect();
+    // The grant follows the template's own tier (#773), as for an instance affix.
+    collect_grade_bonus_for_item(template, &grading, out);
 }
 
 fn push_resist(lo: &mut Loadout, ty: DamageType, rating: f32) {
@@ -4904,6 +4932,191 @@ mod report_562_material_block_bonus {
                 "rank 12 vs Dragonscale high block: {frost:.1} vs {threshold:.1}"
             );
         }
+    }
+}
+
+/// Report #709: the fixed jewellery templates (Master Ring of Shock, Band of the
+/// Wraith, Ring of Dremora, ...) author their properties on the TEMPLATE, exactly
+/// like artifact weapons and armour. `gamedata::mandatory_properties` covers only the
+/// weapon/armour/shield tables, so every one of them but Warlock's Ring reached the
+/// arena with no properties at all.
+#[cfg(test)]
+mod report_709_jewellery_template_props {
+    use super::*;
+    use blades_lib::user_data::{
+        Backpack, Item, ItemPropertiesAll, ItemSingleProperty, SingleEquippedItem, Treasury,
+    };
+    use serde_json::json;
+
+    const MASTER_RING_OF_SHOCK: &str = "85c44edf-2fc6-4b4d-b8a9-3340f127f9f0";
+    const GRAND_INQUISITORS_RING: &str = "01f4a08e-ffd7-45eb-8a65-0a4ca6d0b7fd";
+    const BAND_OF_THE_WRAITH: &str = "5a67da20-ddaa-4468-9b93-a4e60320f95c";
+    const RING_OF_NAMIRA: &str = "05862206-b6db-4cd4-9f7a-ed2e03fc90af";
+    const WARLOCKS_RING: &str = "23607f09-a103-4ed3-a0de-33e0498f8018";
+    /// An ordinary merchant ring with no template properties (control).
+    const BRASS_PEARL_RING: &str = "869bf6f4-f7fb-43cf-b264-02b84f9a5425";
+
+    const ABSORB_MAGICKA: &str = "94aa3774-cd7e-400c-9d17-a4652fb88a93";
+    const WARLOCK_SPELL_REVENGE_FIRE: &str = "874f28f1-cdc3-4af5-af4e-4e4d0e2a4969";
+    const FIREBALL: &str = "d07a8d30-9a1c-49b0-866d-97a8aa1534cf";
+    const LIGHTNING_BOLT: &str = "7fc15804-1637-40a9-8dcc-3ea1eb0f778d";
+    /// `FireballBonusRanks`, a ring GRADING property.
+    const FIREBALL_BONUS_RANKS: &str = "7f66e203-4e89-47fc-8287-7e27590ad673";
+
+    /// A retail instance of a fixed ring: `properties` empty (captured instances
+    /// carry `null`; see `fixed_templates`), everything comes from the template.
+    fn bare(template: &str) -> Item {
+        Item {
+            item_template_id: Uuid::parse_str(template).unwrap(),
+            tempering_level: 0,
+            durability: 75.0,
+            grade: None,
+            arcane_tier: None,
+            properties: ItemPropertiesAll {
+                enchanting: vec![],
+                grading: vec![],
+            },
+        }
+    }
+
+    fn inventory(items: Vec<Item>) -> CompleteInventory {
+        let mut lo = blades_lib::user_data::Loadout::default();
+        for (i, item) in items.into_iter().enumerate() {
+            let slot = Uuid::from_u128(1000 + i as u128);
+            lo.equipped_items.0.insert(
+                slot,
+                SingleEquippedItem {
+                    id: Uuid::from_u128(2000 + i as u128),
+                    slot,
+                    item,
+                },
+            );
+        }
+        CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: lo,
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        }
+    }
+
+    fn character() -> CompleteCharacter {
+        CompleteCharacter {
+            level: 50,
+            equipped_abilities: json!({ "0": FIREBALL, "1": LIGHTNING_BOLT }),
+            abilities: json!({ FIREBALL: 3, LIGHTNING_BOLT: 3 }),
+            ..Default::default()
+        }
+    }
+
+    fn level_of(lo: &Loadout, ability: &str) -> u8 {
+        lo.abilities
+            .iter()
+            .find(|a| a.instance_uuid == ability)
+            .map(|a| a.level)
+            .unwrap_or_else(|| panic!("{ability} not equipped"))
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    /// Master Ring of Shock: Absorb Magicka, Physical Opportunist and Physical
+    /// Adrenaline at tier 10. Expected magnitudes are the SHIPPED
+    /// `_xValueByTier[10]` (`property_logic_static.json`: 25.2 for both adders).
+    #[test]
+    fn master_ring_of_shock_carries_its_enchantments() {
+        let control = from_character(&character(), &inventory(vec![bare(BRASS_PEARL_RING)]));
+        assert!(control.absorb.is_empty());
+        assert!(close(control.opportunist_physical, 0.0));
+        assert!(close(control.adrenaline_physical, 0.0));
+
+        let lo = from_character(&character(), &inventory(vec![bare(MASTER_RING_OF_SHOCK)]));
+        assert_eq!(
+            lo.absorb
+                .iter()
+                .filter(|a| a.stat == DamageType::Magicka)
+                .count(),
+            1,
+            "Absorb Magicka t10"
+        );
+        assert!(
+            close(lo.opportunist_physical, 25.2),
+            "Physical Opportunist t10, got {}",
+            lo.opportunist_physical
+        );
+        assert!(
+            close(lo.adrenaline_physical, 25.2),
+            "Physical Adrenaline t10, got {}",
+            lo.adrenaline_physical
+        );
+    }
+
+    /// The template's GRADING-list properties (rank bonuses) raise abilities the
+    /// same way an instance GRADING affix does. Tier-10 rings, so the grant is the
+    /// same with or without the template-tier formula (report #705): +4 for a
+    /// tier-1 rank property.
+    #[test]
+    fn template_rank_bonuses_raise_equipped_abilities() {
+        let bare_lo = from_character(&character(), &inventory(vec![]));
+        assert_eq!(level_of(&bare_lo, FIREBALL), 3);
+        assert_eq!(level_of(&bare_lo, LIGHTNING_BOLT), 3);
+
+        // Grand Inquisitor's Ring: FireballBonusRanks t1.
+        let gi = from_character(&character(), &inventory(vec![bare(GRAND_INQUISITORS_RING)]));
+        assert_eq!(level_of(&gi, FIREBALL), 7, "Fireball 3 + 4");
+        assert_eq!(level_of(&gi, LIGHTNING_BOLT), 3, "no Lightning Bolt rank");
+
+        // Master Ring of Shock: LightningBoltBonusRanks t1.
+        let shock = from_character(&character(), &inventory(vec![bare(MASTER_RING_OF_SHOCK)]));
+        assert_eq!(level_of(&shock, LIGHTNING_BOLT), 7, "Lightning Bolt 3 + 4");
+        assert_eq!(level_of(&shock, FIREBALL), 3);
+
+        // Equivalence: the template grant matches an instance GRADING affix of the
+        // same property and tier on the same template tier.
+        let mut graded = bare(BAND_OF_THE_WRAITH);
+        graded.properties.grading.push(ItemSingleProperty {
+            id: Uuid::parse_str(FIREBALL_BONUS_RANKS).unwrap(),
+            tier: 1,
+        });
+        let via_instance = from_character(&character(), &inventory(vec![graded]));
+        assert_eq!(level_of(&via_instance, FIREBALL), level_of(&gi, FIREBALL));
+    }
+
+    /// Ring of Namira: Fortify Stamina t3 = the shipped 75.0.
+    #[test]
+    fn ring_of_namira_fortifies_stamina() {
+        let control = from_character(&character(), &inventory(vec![]));
+        let lo = from_character(&character(), &inventory(vec![bare(RING_OF_NAMIRA)]));
+        assert!(
+            close(lo.max_stamina_bonus - control.max_stamina_bonus, 75.0),
+            "Fortify Stamina t3, got +{}",
+            lo.max_stamina_bonus - control.max_stamina_bonus
+        );
+    }
+
+    /// Template properties count actor-wide for Enchantment Synergy, as artifact
+    /// gauntlets' do: two rings carrying Absorb Magicka match.
+    #[test]
+    fn template_jewellery_properties_count_for_synergy() {
+        let lo = from_character(
+            &character(),
+            &inventory(vec![bare(GRAND_INQUISITORS_RING), bare(BAND_OF_THE_WRAITH)]),
+        );
+        let absorb = Uuid::parse_str(ABSORB_MAGICKA).unwrap();
+        assert_eq!(lo.property_ids.iter().filter(|p| **p == absorb).count(), 2);
+    }
+
+    /// Warlock's Ring was already handled by hand; moving it into the jewellery
+    /// table must not register its properties twice.
+    #[test]
+    fn warlocks_ring_registers_once() {
+        let lo = from_character(&character(), &inventory(vec![bare(WARLOCKS_RING)]));
+        let id = Uuid::parse_str(WARLOCK_SPELL_REVENGE_FIRE).unwrap();
+        assert_eq!(lo.property_ids.iter().filter(|p| **p == id).count(), 1);
+        assert_eq!(lo.spell_revenge.len(), 4);
     }
 }
 
