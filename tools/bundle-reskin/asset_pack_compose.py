@@ -56,6 +56,21 @@ global name order and rewrites the AssetBundleManifest object, so the result
 still depends only on the set of layers. A set with no added bundle takes
 exactly the old code path and produces exactly the old bytes.
 
+## Added bundles may JOIN export groups
+
+The client registers prefab names (``ResourceManager.SetupResource``) only for
+bundles listed in an ``_ExtraData`` export group, and downloads a group's
+bundles up front (``ExportGroupBundleDownloadFilter``). A new prefab bundle in
+no group is never resolvable by name (docs/trophy-armour.md, measured with
+Frida). So an adding layer may append its added bundles' table slots to
+existing groups. Nothing else in the section may change: the group count, every
+group's Uid and download mask, and every stock member list (in order) stay
+byte-for-byte; a group may only GROW by added slots of the same layer, once
+each. Composition renumbers those slots with the bundles (global name order)
+and appends them to the same groups, so an untouched group stays byte-identical
+and a joined one is its stock bytes plus the new members at the end. The client
+reads a group into a ``HashSet<Hash128>``, so member order carries no meaning.
+
 ## Why the manifest needs a container rewrite
 
 The manifest is a UnityFS bundle whose payload is LZ4-compressed, so a byte
@@ -601,6 +616,60 @@ def extradata_append(blob, added):
             + blob[lay.records_end:])
 
 
+def parse_export_groups(blob, lay=None):
+    """The export groups of a whole `_ExtraData`: ``[(uid16, mask, [table index])]``."""
+    blob = bytes(blob)
+    lay = lay or parse_extradata(blob)
+    i = lay.records_end
+    (count,) = struct.unpack_from("<H", blob, i)
+    i += 2
+    groups = []
+    for _ in range(count):
+        uid = blob[i:i + HASH_LEN]
+        mask, n = struct.unpack_from("<IH", blob, i + HASH_LEN)
+        members = list(struct.unpack_from("<%dH" % n, blob, i + 22))
+        groups.append((uid, mask, members))
+        i += 22 + 2 * n
+    return groups
+
+
+def encode_export_groups(groups):
+    """The bytes of an export-group section (inverse of `parse_export_groups`)."""
+    out = bytearray(struct.pack("<H", len(groups)))
+    for uid, mask, members in groups:
+        if len(uid) != HASH_LEN:
+            raise ComposeError("export group Uid is not 16 bytes")
+        if len(members) > 0xFFFF:
+            raise ComposeError("export group cannot hold %d bundles" % len(members))
+        out += uid + struct.pack("<IH", mask, len(members))
+        out += struct.pack("<%dH" % len(members), *members)
+    return bytes(out)
+
+
+def extradata_join_groups(blob, joins):
+    """`blob` with table slots appended to export groups.
+
+    `joins` is ``{group position: [table index]}``. Each index must be a table
+    slot of this file that the group does not hold yet; it is appended after
+    the group's existing members. Every other byte of the file is unchanged."""
+    blob = bytes(blob)
+    lay = parse_extradata(blob)
+    groups = parse_export_groups(blob, lay)
+    out = []
+    for g, (uid, mask, members) in enumerate(groups):
+        extra = list(joins.get(g, []))
+        for x in extra:
+            if not 0 <= x < lay.count:
+                raise ComposeError("export group %d: slot %d is not in the table" % (g, x))
+            if x in members or extra.count(x) > 1:
+                raise ComposeError("export group %d already holds slot %d" % (g, x))
+        out.append((uid, mask, members + extra))
+    stray = [g for g in joins if not 0 <= g < len(groups)]
+    if stray:
+        raise ComposeError("no export group %d" % stray[0])
+    return blob[:lay.records_end] + encode_export_groups(out)
+
+
 # ---------------------------------------------------------------------------
 # The AssetBundleManifest object, read and written without UnityPy
 # ---------------------------------------------------------------------------
@@ -820,7 +889,7 @@ class Layer(object):
     """One pack's edits, proven against the stock pair."""
 
     def __init__(self, pack_id, bundles, manifest_slots, table_slots, windows,
-                 added=None, needed_by=None):
+                 added=None, needed_by=None, groups=None):
         self.pack_id = pack_id
         self.bundles = bundles              # {name: new hash hex}
         self.manifest_slots = manifest_slots  # {payload offset: 16 new bytes}
@@ -831,6 +900,8 @@ class Layer(object):
         # depends on}}. Empty for every pack that only replaces.
         self.added = added or {}
         self.needed_by = needed_by or {}
+        # {added name: [export group positions it joins]}; empty for most packs.
+        self.groups = groups or {}
 
 
 def analyse_layer(pack_id, stock_fs, stock_ed, manifest, extra, bundles, sizes):
@@ -1032,8 +1103,7 @@ def _analyse_added_layer(pack_id, stock_fs, stock_ed, manifest, extra, bundles,
     for (a0, a1), (b0, b1) in zip(st.records, ly.records):
         if b0 - a0 != shift or b1 - a1 != shift:
             raise ComposeError("%s: a stock record changed length" % pack_id)
-    if extra[ly.records_end:] != stock_ed[st.records_end:]:
-        raise ComposeError("%s: the export groups differ from stock" % pack_id)
+    joins = _export_group_joins(pack_id, stock_ed, st, extra, ly, added)
     added_info = {}
     for name, h, (r0, r1) in zip(added, new_hashes, ly.records[st.count:]):
         _, size, crc, assets = parse_record(extra, r0, r1)
@@ -1118,7 +1188,47 @@ def _analyse_added_layer(pack_id, stock_fs, stock_ed, manifest, extra, bundles,
                                % (pack_id, name, unknown[0]))
         out_added[name] = (lh, [name_of[d] for d in ldeps], added_info[name][1])
     return Layer(pack_id, dict(bundles), base.manifest_slots, base.table_slots,
-                 base.windows, added=out_added, needed_by=needed_by)
+                 base.windows, added=out_added, needed_by=needed_by, groups=joins)
+
+
+def _export_group_joins(pack_id, stock_ed, st, extra, ly, added):
+    """Which export groups each added bundle joins: ``{name: [group position]}``.
+
+    The layer's group section must be the stock one with nothing changed but
+    added table slots of THIS layer appended to some groups, each at most once
+    per group. Anything else -- a group added, dropped, reordered, its Uid or
+    download mask changed, a stock member removed or moved, a stock bundle
+    added to a group, an index past the table -- refuses the layer."""
+    if extra[ly.records_end:] == stock_ed[st.records_end:]:
+        return {}
+    try:
+        s_groups = parse_export_groups(stock_ed, st)
+        l_groups = parse_export_groups(extra, ly)
+    except (struct.error, IndexError) as e:
+        raise ComposeError("%s: malformed export groups: %s" % (pack_id, e))
+    if len(l_groups) != len(s_groups):
+        raise ComposeError("%s: the export groups differ from stock (%d groups, stock %d)"
+                           % (pack_id, len(l_groups), len(s_groups)))
+    joins = {}
+    for g, ((su, sm, smem), (lu, lm, lmem)) in enumerate(zip(s_groups, l_groups)):
+        if (lu, lm) != (su, sm):
+            raise ComposeError("%s: export group %d's Uid or download mask differs from "
+                               "stock" % (pack_id, g))
+        if lmem[:len(smem)] != smem:
+            raise ComposeError("%s: export group %d's stock members changed"
+                               % (pack_id, g))
+        grown = lmem[len(smem):]
+        if len(set(grown)) != len(grown):
+            raise ComposeError("%s: export group %d lists a bundle twice" % (pack_id, g))
+        for x in grown:
+            if not st.count <= x < st.count + len(added):
+                raise ComposeError("%s: export group %d gains slot %d, which is not one "
+                                   "of this pack's added bundles" % (pack_id, g, x))
+            joins.setdefault(added[x - st.count], []).append(g)
+    # The parse is exact, but prove it: re-encoding must give the layer's bytes.
+    if encode_export_groups(l_groups) != extra[ly.records_end:]:
+        raise ComposeError("%s: export groups do not re-encode" % pack_id)
+    return joins
 
 
 def check_conflicts(layers):
@@ -1225,6 +1335,16 @@ def _compose_added(stock_fs, payload, extra, layers):
     model = ManifestModel(m.name, names, list(m.variants), infos)
     out_manifest = mf.rewritten(model)
     out_extra = extradata_append(extra, [(added[n][0], added[n][2]) for n in order])
+    groups = {}
+    for layer in layers:
+        groups.update(layer.groups)
+    if groups:
+        first = _extradata_count(extra)     # the first added slot
+        joins = {}
+        for j, name in enumerate(order):
+            for g in groups.get(name, ()):
+                joins.setdefault(g, []).append(first + j)
+        out_extra = extradata_join_groups(out_extra, joins)
     return out_manifest, out_extra
 
 

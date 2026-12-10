@@ -8,11 +8,12 @@ bundles it has never heard of, and can replace stock bundles in the same pack:
         --id nb-banner-r1 --name "New banner" \\
         --add nb_banner_sab=build/nb_banner_sab --needed-by town_textures_sab \\
         [--depends-on shaders_sab] [--asset-path Assets/NB/Banner.prefab] \\
+        [--export-group-like armor_dragonplatearmor | --export-group <32-hex Uid>] \\
         [--add another_sab=... --needed-by ...] \\
         [--replace town_textures_sab=patched/town_textures_sab --sizes bundle_sizes.json]
 
-`--depends-on`, `--needed-by` and `--asset-path` apply to the `--add` before
-them. Writes `pack-<id>/` (pack.json + files named by hash), the same shape as
+`--depends-on`, `--needed-by`, `--asset-path`, `--export-group` and
+`--export-group-like` apply to the `--add` before them. Writes `pack-<id>/` (pack.json + files named by hash), the same shape as
 build_pack_v2.py, so it registers through the console like any other pack and
 the mirror composes it with other packs. docs/add-bundle.md has a worked
 example.
@@ -39,6 +40,15 @@ into a `Dictionary<Hash128, ...>`, so order does not matter for lookup, but a
 bundle's table POSITION is what every asset-dependency pair `(bundle index,
 pool path index)` and every export group refers to. Inserting in the middle
 would renumber ~93,000 references and change most stock records.
+
+Export groups (`--export-group-like BUNDLE` = every group that stock BUNDLE
+is in; `--export-group UID` = one group by its Uid): the new bundle's table
+slot is appended to each chosen group, nothing else in the section changes.
+The client registers prefab NAMES only for bundles in an export group and
+downloads a group's bundles up front, so a bundle carrying
+`Assets/Export/Resources/...` prefabs must join one (the tool refuses
+otherwise) -- usually the group of the stock bundle it was cloned from. A bundle
+in an export group counts as requested, so it needs no `--needed-by`.
 
 Why no asset dependencies: a pair says "asset X of this bundle needs path P
 from bundle B". That is per-asset bookkeeping the client uses on top of the
@@ -95,7 +105,8 @@ class _Add(argparse.Action):
         if not sep or not name or not path:
             parser.error("--add wants NAME=FILE, got %r" % value)
         ns.adds = (ns.adds or []) + [{"name": name, "file": path, "depends_on": [],
-                                      "needed_by": [], "asset_paths": []}]
+                                      "needed_by": [], "asset_paths": [],
+                                      "export_group": [], "export_group_like": []}]
 
 
 class _ForLastAdd(argparse.Action):
@@ -128,6 +139,13 @@ def parse_args(argv):
     ap.add_argument("--asset-path", action=_ForLastAdd, dest="asset_paths", metavar="PATH",
                     help="asset path for the last --add's _ExtraData record (repeatable; "
                          "default: the bundle's own container paths)")
+    ap.add_argument("--export-group", action=_ForLastAdd, dest="export_group", metavar="UID",
+                    help="the last --add joins the _ExtraData export group with this 32-hex "
+                         "Uid (repeatable)")
+    ap.add_argument("--export-group-like", action=_ForLastAdd, dest="export_group_like",
+                    metavar="BUNDLE",
+                    help="the last --add joins every export group stock BUNDLE is in "
+                         "(repeatable)")
     ap.add_argument("--replace", action="append", default=[], metavar="NAME=FILE",
                     help="also replace a stock bundle, exactly as build_pack_v2.py does "
                          "(FILE may end in @needle or #0xOFFSET)")
@@ -162,6 +180,30 @@ def container_paths(path):
                 if key not in out:
                     out.append(key)
     return out
+
+
+EXPORT_PREFIX = "assets/export/resources/"
+
+
+def resolve_groups(a, groups, alpha):
+    """Export-group POSITIONS the add joins, from --export-group / --export-group-like."""
+    out = []
+    by_uid = {uid.hex(): g for g, (uid, _, _) in enumerate(groups)}
+    for uid in a.get("export_group", []):
+        g = by_uid.get(uid.lower())
+        if g is None:
+            raise SystemExit("%s: no export group with Uid %s" % (a["name"], uid))
+        out.append(g)
+    for like in a.get("export_group_like", []):
+        if like not in alpha:
+            raise SystemExit("%s: --export-group-like %s is not a stock bundle"
+                             % (a["name"], like))
+        slot = alpha.index(like)
+        hit = [g for g, (_, _, members) in enumerate(groups) if slot in members]
+        if not hit:
+            raise SystemExit("%s: stock bundle %s is in no export group" % (a["name"], like))
+        out.extend(hit)
+    return sorted(set(out))
 
 
 def validate(adds, stock_names, stock_hashes):
@@ -199,7 +241,7 @@ def validate(adds, stock_names, stock_hashes):
         for d in a["depends_on"]:
             if d in parents:
                 parents[d].add(a["name"])
-    reach = set()
+    reach = {a["name"] for a in adds if a.get("groups")}
     changed = True
     while changed:
         changed = False
@@ -210,8 +252,8 @@ def validate(adds, stock_names, stock_hashes):
     lost = sorted(set(added) - reach)
     if lost:
         raise SystemExit("nothing stock will ever request %s: give --needed-by "
-                         "<an existing bundle> (directly or through another added bundle)"
-                         % ", ".join(lost))
+                         "<an existing bundle> (directly or through another added bundle) "
+                         "or an export group" % ", ".join(lost))
     return added
 
 
@@ -233,6 +275,9 @@ def build(args):
         if stock_ed[6 + 16 * i:22 + 16 * i].hex() != stock_hashes[n]:
             raise SystemExit("_ExtraData slot %d is not %s's hash — not a pair" % (i, n))
 
+    groups = apc.parse_export_groups(stock_ed, lay)
+    for a in args.adds:
+        a["groups"] = resolve_groups(a, groups, alpha)
     added = validate(args.adds, index, stock_hashes.values())
     order = sorted(added)
 
@@ -279,11 +324,22 @@ def build(args):
                                  "your prefab a unique path (see docs/add-bundle.md)"
                                  % (n, p, taken[p.lower()]))
             taken[p.lower()] = n
+        if not a["groups"] and any(p.lower().startswith(EXPORT_PREFIX) for p in paths):
+            raise SystemExit("%s exports %s prefabs but joins no export group: the client "
+                             "would never register their names (docs/trophy-armour.md). "
+                             "Give --export-group-like <the stock bundle it was cloned from>"
+                             % (n, EXPORT_PREFIX))
         a["paths"] = paths
         a["size"] = os.path.getsize(a["file"])
         rec = apc.encode_record(a["size"], 0, [(p, []) for p in paths])
         records.append((bytes.fromhex(a["hash"]), rec))
     ed_out = apc.extradata_append(bytes(ed), records)
+    joins = {}
+    for j, n in enumerate(order):
+        for g in added[n]["groups"]:
+            joins.setdefault(g, []).append(lay.count + j)
+    if joins:
+        ed_out = apc.extradata_join_groups(ed_out, joins)
 
     # 3. Manifest.
     top = max(names)
@@ -322,10 +378,12 @@ def build(args):
         shutil.copy(a["file"], os.path.join(out, a["hash"]))
         entries.append({"bundleName": n, "bundleHash": a["hash"], "sizeBytes": a["size"],
                         "added": True, "neededBy": sorted(a["needed_by"]),
-                        "dependsOn": sorted(a["depends_on"])})
-        print("  + %-32s %s  (%d bytes)  index %d / slot %d  needed by %s"
+                        "dependsOn": sorted(a["depends_on"]),
+                        "exportGroups": [groups[g][0].hex() for g in a["groups"]]})
+        print("  + %-32s %s  (%d bytes)  index %d / slot %d  needed by %s  groups %s"
               % (n, a["hash"], a["size"], new_index[n], lay.count + order.index(n),
-                 ", ".join(a["needed_by"])))
+                 ", ".join(a["needed_by"]) or "-",
+                 ", ".join(groups[g][0].hex()[:8] for g in a["groups"]) or "-"))
     desc = {"id": args.id, "name": args.name, "description": args.description,
             "manifestHash": manifest_hash, "extraDataHash": ed_hash,
             "gameVersion": args.game_version, "platform": args.platform,
@@ -381,7 +439,19 @@ def self_check(stock_manifest, stock_ed, out, desc, added, replaced, new_index):
     alpha = sorted(s_names.values())
     shift = 16 * len(added)
     assert ed[ly.table_end:ly.pool_end] == stock_ed[st.table_end:st.pool_end], "pool"
-    assert ed[ly.records_end:] == stock_ed[st.records_end:], "export groups"
+    s_groups = apc.parse_export_groups(stock_ed, st)
+    l_groups = apc.parse_export_groups(ed, ly)
+    assert len(l_groups) == len(s_groups), "export group count"
+    want_join = {}
+    for j, n in enumerate(sorted(added)):
+        for g in added[n]["groups"]:
+            want_join.setdefault(g, []).append(st.count + j)
+    for g, ((su, sm, smem), (lu, lm, lmem)) in enumerate(zip(s_groups, l_groups)):
+        assert (lu, lm) == (su, sm), "export group %d Uid/mask" % g
+        assert lmem == smem + want_join.get(g, []), "export group %d members" % g
+    untouched = [g for g in range(len(s_groups)) if g not in want_join]
+    assert all(apc.encode_export_groups([l_groups[g]]) == apc.encode_export_groups([s_groups[g]])
+               for g in untouched), "an untouched export group changed"
     for i, n in enumerate(alpha):
         a0, a1 = st.records[i]
         b0, b1 = ly.records[i]
@@ -413,9 +483,13 @@ def self_check(stock_manifest, stock_ed, out, desc, added, replaced, new_index):
         manifest = fh.read()
     layer = apc.analyse_layer(desc["id"], stock_fs, stock_ed, manifest, ed, bundles, sizes)
     assert sorted(layer.added) == sorted(added), "composer sees other added bundles"
+    assert layer.groups == {n: a["groups"] for n, a in added.items() if a["groups"]}, \
+        "composer sees other export-group joins"
     print("  self-check: %d stock + %d added bundles found by hash; stock records "
-          "byte-identical (%d replaced); composer accepts the layer"
-          % (len(s_names), len(added), len(replaced)))
+          "byte-identical (%d replaced); %d of %d export groups untouched, %d joined; "
+          "composer accepts the layer"
+          % (len(s_names), len(added), len(replaced), len(untouched), len(s_groups),
+             len(want_join)))
 
 
 def main(argv=None):

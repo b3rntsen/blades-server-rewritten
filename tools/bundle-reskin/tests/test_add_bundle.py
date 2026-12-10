@@ -124,7 +124,12 @@ def stock_records():
     return recs
 
 
-def extradata(hashes, records, extra_hashes=b"", extra_records=b""):
+#: Two export groups: (Uid, download mask, member table slots).
+GROUPS = [(b"\x22" * 16, 2, [0, 3]), (b"\x33" * 16, 1, [2, 5, 1])]
+
+
+def extradata(hashes, records, extra_hashes=b"", extra_records=b"", joins=None):
+    """`joins`: {group position: [slots appended]} (what add_bundle.py writes)."""
     alpha = sorted(NAMES)
     out = bytearray(struct.pack("<IH", 1, len(alpha) + len(extra_hashes) // 16))
     out += b"".join(hashes[n] for n in alpha) + extra_hashes
@@ -132,7 +137,11 @@ def extradata(hashes, records, extra_hashes=b"", extra_records=b""):
     for p in POOL:
         out += apc._leb128_bytes(len(p)) + p
     out += b"".join(records[n] for n in alpha) + extra_records
-    out += struct.pack("<H", 1) + b"\x22" * 16 + struct.pack("<IH", 2, 2) + struct.pack("<HH", 0, 3)
+    out += struct.pack("<H", len(GROUPS))
+    for g, (uid, mask, members) in enumerate(GROUPS):
+        members = members + list((joins or {}).get(g, []))
+        out += uid + struct.pack("<IH", mask, len(members))
+        out += struct.pack("<%dH" % len(members), *members)
     return bytes(out)
 
 
@@ -140,10 +149,13 @@ STOCK_M = lit_unityfs(serialized_file(apc.encode_manifest_object(stock_model()))
 STOCK_E = extradata(HASH, stock_records())
 
 
-def add_layer(pack_id, adds, replace=None, tamper=None, bodies=None):
+def add_layer(pack_id, adds, replace=None, tamper=None, bodies=None, groups=None,
+              raw_joins=None):
     """What add_bundle.py writes, built with the composer's own codecs (the real
     tool uses UnityPy for the manifest; its half is covered by the real-data
-    test below). `adds`: {name: (needed_by list, depends_on list)}."""
+    test below). `adds`: {name: (needed_by list, depends_on list)}; `groups`:
+    {added name: [export group positions it joins]}; `raw_joins` overrides the
+    group section's appended slots verbatim ({position: [slots]})."""
     replace = replace or {}
     files, bundles, sizes = {}, {}, {}
     hashes, records = dict(HASH), stock_records()
@@ -185,7 +197,12 @@ def add_layer(pack_id, adds, replace=None, tamper=None, bodies=None):
     model = apc.ManifestModel(m.name, names, [], [(i, infos[i][0], infos[i][1])
                                                  for i in sorted(infos)])
     manifest = lit_unityfs(serialized_file(apc.encode_manifest_object(model), 512), 77)
-    extra = extradata(hashes, records, new_tab, new_recs)
+    joins = {}
+    for j, n in enumerate(order):
+        for g in (groups or {}).get(n, []):
+            joins.setdefault(g, []).append(len(NAMES) + j)
+    extra = extradata(hashes, records, new_tab, new_recs,
+                      raw_joins if raw_joins is not None else joins)
     assert alpha == sorted(NAMES)
     return {"id": pack_id, "manifest": manifest, "extra": extra, "bundles": bundles,
             "sizes": sizes}
@@ -322,6 +339,105 @@ class MiniatureComposer(unittest.TestCase):
         with self.assertRaises(apc.ComposeError):
             apc.analyse_layer("clash", apc.UnityFS(STOCK_M), STOCK_E, li["manifest"],
                               li["extra"], li["bundles"], li["sizes"])
+
+
+class ExportGroupJoins(unittest.TestCase):
+    """Added bundles may join export groups; nothing else in the section moves."""
+
+    stock_fs = apc.UnityFS(STOCK_M)
+
+    def analyse(self, li):
+        return apc.analyse_layer(li["id"], self.stock_fs, STOCK_E, li["manifest"],
+                                 li["extra"], li["bundles"], li["sizes"])
+
+    def groups_of(self, extra):
+        return apc.parse_export_groups(extra)
+
+    def test_a_join_is_proven(self):
+        li = add_layer("add1", {"nb_new": ([], ["alpha_sab"])}, groups={"nb_new": [1]})
+        layer = self.analyse(li)
+        self.assertEqual(layer.groups, {"nb_new": [1]})
+        g = self.groups_of(li["extra"])
+        self.assertEqual(g[0], GROUPS[0])
+        self.assertEqual(g[1][2], GROUPS[1][2] + [len(NAMES)])
+
+    def test_no_join_is_the_old_shape(self):
+        li = add_layer("add1", {"nb_new": (["delta_kit"], [])})
+        self.assertEqual(self.analyse(li).groups, {})
+
+    def test_composed_joins_follow_the_global_slots(self):
+        a = add_layer("add1", {"nb_zed": ([], [])}, groups={"nb_zed": [0, 1]})
+        b = add_layer("add2", {"nb_abe": (["zeta"], [])}, replace={"beta": 1},
+                      groups={"nb_abe": [1]})
+        man, extra = apc.compose_layers(STOCK_M, STOCK_E, [a, b])
+        self.assertEqual(apc.compose_layers(STOCK_M, STOCK_E, [b, a]), (man, extra),
+                         "composition depends on layer order")
+        n = len(NAMES)
+        # global name order: nb_abe -> slot n, nb_zed -> slot n + 1
+        g = self.groups_of(extra)
+        self.assertEqual(g[0], (GROUPS[0][0], GROUPS[0][1], GROUPS[0][2] + [n + 1]))
+        self.assertEqual(g[1], (GROUPS[1][0], GROUPS[1][1], GROUPS[1][2] + [n, n + 1]))
+        table = [extra[6 + 16 * i:22 + 16 * i].hex() for i in range(n + 2)]
+        self.assertEqual(table[n], b["bundles"]["nb_abe"])
+        self.assertEqual(table[n + 1], a["bundles"]["nb_zed"])
+        st, ly = apc.parse_extradata(STOCK_E), apc.parse_extradata(extra)
+        for (a0, a1), (b0, b1), name in zip(st.records, ly.records, sorted(NAMES)):
+            if name != "beta":
+                self.assertEqual(extra[b0:b1], STOCK_E[a0:a1], name)
+
+    def test_untouched_groups_stay_byte_identical(self):
+        a = add_layer("add1", {"nb_new": ([], [])}, groups={"nb_new": [1]})
+        rep = add_layer("add2", {"nb_other": (["zeta"], [])})
+        _, extra = apc.compose_layers(STOCK_M, STOCK_E, [a, rep])
+        g = self.groups_of(extra)
+        self.assertEqual(apc.encode_export_groups([g[0]]),
+                         apc.encode_export_groups([GROUPS[0]]))
+        st = apc.parse_extradata(STOCK_E)
+        stock_section = STOCK_E[st.records_end:]
+        ly = apc.parse_extradata(extra)
+        # group 0 is the first group: its bytes sit right after the u16 count
+        g0 = 2 + 22 + 2 * len(GROUPS[0][2])
+        self.assertEqual(extra[ly.records_end:ly.records_end + g0], stock_section[:g0])
+
+    def test_a_single_joining_layer_is_served_verbatim(self):
+        li = add_layer("add1", {"nb_new": ([], [])}, groups={"nb_new": [0]})
+        self.assertEqual(apc.compose_layers(STOCK_M, STOCK_E, [li]),
+                         (li["manifest"], li["extra"]))
+
+    def test_refusals(self):
+        n = len(NAMES)
+        bad = {
+            "a stock bundle joins a group": {0: [5]},
+            "a slot past the table": {0: [n + 1]},
+            "the same slot twice": {1: [n, n]},
+        }
+        for why, raw in bad.items():
+            li = add_layer("bad", {"nb_new": ([], [])}, raw_joins=raw)
+            with self.assertRaises(apc.ComposeError, msg=why):
+                self.analyse(li)
+        li = add_layer("ok", {"nb_new": ([], [])}, groups={"nb_new": [0]})
+        lay = apc.parse_extradata(li["extra"])
+        groups = apc.parse_export_groups(li["extra"], lay)
+        edits = {
+            "Uid changed": [(b"\x44" * 16,) + groups[0][1:]] + groups[1:],
+            "mask changed": [(groups[0][0], 4, groups[0][2])] + groups[1:],
+            "stock member dropped": [(groups[0][0], groups[0][1], groups[0][2][1:])] + groups[1:],
+            "stock members reordered": [groups[0], (groups[1][0], groups[1][1],
+                                                    [5, 2, 1])],
+            "group added": groups + [(b"\x55" * 16, 2, [n])],
+            "group dropped": groups[:1],
+        }
+        for why, gs in edits.items():
+            tampered = dict(li, extra=li["extra"][:lay.records_end]
+                            + apc.encode_export_groups(gs))
+            with self.assertRaises(apc.ComposeError, msg=why):
+                self.analyse(tampered)
+
+    def test_join_helper_refuses_bad_input(self):
+        for joins in ({0: [0]}, {0: [99]}, {7: [1]}):
+            with self.assertRaises(apc.ComposeError, msg=joins):
+                apc.extradata_join_groups(STOCK_E, joins)
+        self.assertEqual(apc.extradata_join_groups(STOCK_E, {}), STOCK_E)
 
 
 def _swap_hash(model, old, new):
@@ -521,6 +637,62 @@ class RealStockPair(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("is already exported by", r.stderr)
+
+    EXPORT_PATH = "Assets/Export/Resources/NB_TestGroup/NB_TestGroup_Thing.prefab"
+
+    def _group_pack(self, out, *extra):
+        return run_tool("--manifest", str(self.manifest), "--extradata", str(self.extra),
+                        "--id", "group-test", "--name", "group test", "--out", out,
+                        "--add", "nb_test_addbundle=" + self.new,
+                        "--asset-path", self.EXPORT_PATH, *extra)
+
+    def test_export_group_like_joins_the_stock_bundles_groups(self):
+        pack = os.path.join(self.tmp, "pack-group")
+        out = self._group_pack(pack, "--export-group-like", "armor_dragonplatearmor")
+        self.assertIn("export groups untouched, 1 joined", out)
+        _, li = load_pack(pack)
+        names, _ = manifest_tree(self.stock_m)
+        alpha = sorted(names.values())
+        st = apc.parse_extradata(self.stock_e)
+        s_groups = apc.parse_export_groups(self.stock_e, st)
+        l_groups = apc.parse_export_groups(li["extra"])
+        armor = alpha.index("armor_dragonplatearmor")
+        joined = [g for g, (_, _, m) in enumerate(s_groups) if armor in m]
+        self.assertEqual(len(joined), 1)
+        for g, (s, l) in enumerate(zip(s_groups, l_groups)):
+            if g in joined:
+                self.assertEqual(l[:2], s[:2])
+                self.assertEqual(l[2], s[2] + [st.count])
+            else:
+                self.assertEqual(apc.encode_export_groups([l]), apc.encode_export_groups([s]),
+                                 "untouched group %d changed" % g)
+        # composes with a build_pack_v2.py pack, and the join survives
+        other = self._replace_pack("grouptest-other", "audio_sab",
+                                   STOCK / "bisect/audio_sab.orig", "grp")
+        _, rep = load_pack(other)
+        _, extra = apc.compose_layers(self.stock_m, self.stock_e, [li, rep])
+        c_groups = apc.parse_export_groups(extra)
+        self.assertEqual(c_groups[joined[0]][2], s_groups[joined[0]][2] + [st.count])
+        self.assertEqual(extra[6 + 16 * st.count:22 + 16 * st.count].hex(),
+                         li["bundles"]["nb_test_addbundle"])
+
+    def test_export_group_by_uid(self):
+        st = apc.parse_extradata(self.stock_e)
+        uid = apc.parse_export_groups(self.stock_e, st)[3][0].hex()
+        pack = os.path.join(self.tmp, "pack-uid")
+        self._group_pack(pack, "--export-group", uid)
+        _, li = load_pack(pack)
+        self.assertEqual(apc.parse_export_groups(li["extra"])[3][2][-1], st.count)
+
+    def test_refuses_export_prefabs_without_a_group(self):
+        r = subprocess.run([sys.executable, str(TOOLS / "add_bundle.py"),
+                            "--manifest", str(self.manifest), "--extradata", str(self.extra),
+                            "--id", "x", "--name", "x", "--out", os.path.join(self.tmp, "x"),
+                            "--add", "nb_test_addbundle=" + self.new,
+                            "--needed-by", "kit_mainmenu_sab", "--asset-path", self.EXPORT_PATH],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("joins no export group", r.stderr)
 
     def _replace_pack(self, pack_id, name, src, tag):
         """A pack from the EXISTING builder, build_pack_v2.py, replacing `name`."""
