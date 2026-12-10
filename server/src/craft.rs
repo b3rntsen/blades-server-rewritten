@@ -3005,8 +3005,8 @@ mod tests {
         );
         assert!(shipped.tuning.double_ravage_pity.enabled);
         assert_eq!(shipped.tuning.double_ravage_pity.tries["arcane2"], 49);
-        // HauDrauf's rule (#513, 2026-12-10): rotating counters for every weapon class,
-        // and no shield counter at all.
+        // HauDrauf's rule (#513, 2026-12-10): rotating counters for every weapon class;
+        // shields on fixed counters, Arcane I 58 and Arcane II 49, plain shields none.
         assert_eq!(
             shipped.tuning.double_ravage_pity.pity_at_range,
             [
@@ -3016,15 +3016,24 @@ mod tests {
             ]
             .into()
         );
+        let tries = &shipped.tuning.double_ravage_pity.tries;
+        assert_eq!(
+            tries
+                .iter()
+                .filter(|(k, _)| k.starts_with("shield:"))
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect::<Vec<_>>(),
+            [("shield:arcane1", 58), ("shield:arcane2", 49)],
+            "fixed shield counters; plain shields have none"
+        );
         assert!(
             !shipped
                 .tuning
                 .double_ravage_pity
-                .tries
+                .pity_at_range
                 .keys()
-                .chain(shipped.tuning.double_ravage_pity.pity_at_range.keys())
                 .any(|k| k.starts_with("shield:")),
-            "shields have no counter"
+            "shield counters are fixed, not rotating"
         );
         // Arcane I shields roll two secondaries half the time, like Arcane I weapons,
         // against Arcane II's fixed two (a worse chance of the pair, as on weapons).

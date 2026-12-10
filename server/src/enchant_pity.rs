@@ -35,8 +35,9 @@
 //! and changes every time. Any class can be drawn, weapon or `shield:`.
 //!
 //! The shipped rule is HauDrauf's (tracker #513, 2026-12-10, "rotating counters"):
-//! Arcane II weapons 50..=55, Arcane I weapons 170..=175, plain weapons 350..=355, and
-//! no shield counter at all. Started counters are kept: `enchantPityMisses` is never
+//! Arcane II weapons 50..=55, Arcane I weapons 170..=175, plain weapons 350..=355;
+//! shields are on fixed counters (Arcane I 58, Arcane II 49 misses in a row) and plain
+//! shields have none. Started counters are kept: `enchantPityMisses` is never
 //! reset by a config change, a class with no stored point draws its first on its next
 //! counted enchant, and a stored point outside a changed range is re-drawn (earlier
 //! history: #645 drew Arcane II weapons from 45..=55, #493 had them fixed on the 50th).
@@ -552,73 +553,140 @@ mod tests {
         assert!(m.is_empty());
     }
 
-    /// #513: "Schilde ohne Zähler". With the shipped file no shield is counted or
-    /// forced, plain or arcane, however many misses it has on record, and its stored
-    /// counter is left alone. Red before: shields were forced after 66 / 33 / 49.
+    /// #513 (HauDrauf, 2026-12-10 13:10): "Die Arkan 2 Schilde bei 49 lassen, Arkan 1
+    /// auf 58 erhöhen". Arcane shields are on FIXED counters, not rotating ones: an
+    /// Arcane I shield gets the shield Ravage pair after 58 misses in a row, an Arcane
+    /// II shield after 49; nothing is drawn. Plain shields have no counter: never
+    /// counted or forced, however many misses are on record, and the stored counter is
+    /// left alone. Red before: no shield was counted at all (#818).
     #[test]
-    fn shipped_shields_are_never_counted_or_forced() {
+    fn shipped_arcane_shields_are_forced_on_fixed_counters_plain_shields_never() {
         use rand::SeedableRng;
         let e = shipped();
         let pity = &e.tuning.double_ravage_pity;
+        assert_eq!(pity.tries["shield:arcane1"], 58, "{pity:?}");
+        assert_eq!(pity.tries["shield:arcane2"], 49, "{pity:?}");
+        assert!(!pity.tries.contains_key("shield:normal"), "{pity:?}");
         assert!(
-            !pity
-                .tries
-                .keys()
-                .chain(pity.pity_at_range.keys())
-                .any(|k| k.starts_with("shield:")),
-            "{pity:?}"
+            !pity.pity_at_range.keys().any(|k| k.starts_with("shield:")),
+            "shield counters are fixed, not rotating: {pity:?}"
         );
-        let start = misses(&[
-            ("shield:normal", 10_000),
-            ("shield:arcane1", 10_000),
-            ("shield:arcane2", 10_000),
-        ]);
-        for tier in [None, Some(1), Some(2)] {
+        for (tier, class, threshold) in [
+            (Some(1), "shield:arcane1", 58u32),
+            (Some(2), "shield:arcane2", 49),
+        ] {
             let before = item(DIVINE_DAEDRIC_LIGHT_SHIELD, tier);
-            let (mut m, mut d) = (start.clone(), BTreeMap::new());
-            let mut rolled = shield_enchant(tier, &[FORTIFY_A, SHIELD_RAVAGE_MAGICKA]);
-            let kept = rolled.clone();
-            let out = super::apply(
-                &e,
-                CHARACTER,
-                &before,
-                SHIELD_FIRE_DAMAGE_T10,
-                &mut rolled,
-                &mut m,
-                &mut d,
+            let enchant = |m: &mut BTreeMap<String, u32>,
+                           d: &mut BTreeMap<String, EnchantPityDraw>| {
+                let mut rolled = shield_enchant(tier, &[FORTIFY_A, SHIELD_RAVAGE_MAGICKA]);
+                let out = super::apply(
+                    &e,
+                    CHARACTER,
+                    &before,
+                    SHIELD_FIRE_DAMAGE_T10,
+                    &mut rolled,
+                    m,
+                    d,
+                );
+                (out, rolled)
+            };
+            // One short: an ordinary miss on the shield's own counter, nothing drawn.
+            let mut m = misses(&[(class, threshold - 1), ("arcane2", 7)]);
+            let mut d = BTreeMap::new();
+            let (out, _) = enchant(&mut m, &mut d);
+            assert_eq!(
+                out,
+                PityOutcome::Miss {
+                    class: class.into(),
+                    misses: threshold
+                }
             );
-            assert_eq!(out, PityOutcome::NotCounted, "{tier:?}");
-            assert_eq!(rolled, kept, "{tier:?}: roll untouched");
-            assert_eq!(m, start, "{tier:?}: counters untouched");
-            assert!(d.is_empty(), "{tier:?}: nothing drawn");
+            assert!(d.is_empty(), "{class}: a fixed counter draws nothing");
+            // At the threshold: the next enchant is the shield pair, counter restarts,
+            // the weapon counter is not touched.
+            let (out, rolled) = enchant(&mut m, &mut d);
+            assert_eq!(
+                out,
+                PityOutcome::Forced {
+                    class: class.into(),
+                    misses: threshold,
+                    threshold
+                }
+            );
+            let ids: Vec<Uuid> = rolled.properties.enchanting.iter().map(|p| p.id).collect();
+            assert_eq!(&ids[1..], &[SHIELD_RAVAGE_MAGICKA, SHIELD_RAVAGE_STAMINA]);
+            assert_eq!(m, misses(&[("arcane2", 7)]), "{class}");
+            assert!(d.is_empty(), "{class}: still nothing drawn");
         }
-        // Real rolls: never forced.
+        // Plain shields: never counted, stored counter untouched.
+        let start = misses(&[("shield:normal", 10_000)]);
+        let before = item(DIVINE_DAEDRIC_LIGHT_SHIELD, None);
+        let (mut m, mut d) = (start.clone(), BTreeMap::new());
+        let mut rolled = shield_enchant(None, &[FORTIFY_A, SHIELD_RAVAGE_MAGICKA]);
+        let kept = rolled.clone();
+        let out = super::apply(
+            &e,
+            CHARACTER,
+            &before,
+            SHIELD_FIRE_DAMAGE_T10,
+            &mut rolled,
+            &mut m,
+            &mut d,
+        );
+        assert_eq!(out, PityOutcome::NotCounted);
+        assert_eq!(rolled, kept, "roll untouched");
+        assert_eq!(m, start, "counter untouched");
+        assert!(d.is_empty());
+        // Real rolls, state persisting: plain shields are never counted; an Arcane
+        // shield never goes past threshold + 1 enchants without the pair.
         let mut rng = rand::rngs::StdRng::seed_from_u64(513);
-        for tier in [None, Some(1), Some(2)] {
+        for (tier, threshold) in [(None, None), (Some(1), Some(58u32)), (Some(2), Some(49))] {
             let before = item(DIVINE_DAEDRIC_LIGHT_SHIELD, tier);
             let (mut m, mut d) = (BTreeMap::new(), BTreeMap::new());
-            for _ in 0..1_000 {
+            let (mut streak, mut longest, mut forced) = (0u32, 0u32, 0);
+            for _ in 0..3_000 {
                 let mut rolled =
                     crate::craft::roll_item_for_test(&before, SHIELD_FIRE_DAMAGE_T10, &e, &mut rng);
-                assert_eq!(
-                    super::apply(
-                        &e,
-                        CHARACTER,
-                        &before,
-                        SHIELD_FIRE_DAMAGE_T10,
-                        &mut rolled,
-                        &mut m,
-                        &mut d
-                    ),
-                    PityOutcome::NotCounted
+                let out = super::apply(
+                    &e,
+                    CHARACTER,
+                    &before,
+                    SHIELD_FIRE_DAMAGE_T10,
+                    &mut rolled,
+                    &mut m,
+                    &mut d,
                 );
+                match (threshold, &out) {
+                    (None, o) => assert_eq!(*o, PityOutcome::NotCounted),
+                    (Some(_), PityOutcome::NotCounted) => panic!("{tier:?}: arcane shields count"),
+                    (Some(_), PityOutcome::Forced { .. }) => forced += 1,
+                    _ => {}
+                }
+                if has_pair(
+                    &rolled.properties.enchanting,
+                    [SHIELD_RAVAGE_MAGICKA, SHIELD_RAVAGE_STAMINA],
+                ) {
+                    streak = 0;
+                } else {
+                    streak += 1;
+                    longest = longest.max(streak);
+                }
+            }
+            if let Some(t) = threshold {
+                assert!(
+                    longest <= t,
+                    "{tier:?}: longest run without the pair {longest}"
+                );
+                assert!(forced > 0, "{tier:?}: the counter fires in 3,000 enchants");
+            } else {
+                assert!(m.is_empty() && d.is_empty());
             }
         }
     }
 
     /// #513: "Arkan 1 Schilde sollten eine schlechtere Chance haben, wie bei Waffen
-    /// auch". With no shield timer, Arcane I shields get the shield Ravage pair less
-    /// often than Arcane II shields, by the same factor as Arcane I vs Arcane II
+    /// auch". Before their counters fire, Arcane I shields get the shield Ravage pair
+    /// less often than Arcane II shields, by the same factor as Arcane I vs Arcane II
     /// weapons (both roll two secondaries half the time against Arcane II's fixed two).
     /// Measured on real rolls with the shipped file: ~3.0% vs ~6.1% per enchant.
     #[test]
