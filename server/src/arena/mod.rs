@@ -25,6 +25,7 @@ pub mod match_registry;
 pub mod matchmaker;
 pub mod matchmaking;
 pub mod monthly_matches;
+pub mod player_analysis;
 pub mod presence;
 pub mod promotion_gem_backfill;
 pub mod pvp_tuning;
