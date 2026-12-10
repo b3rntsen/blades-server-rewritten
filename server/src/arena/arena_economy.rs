@@ -108,6 +108,11 @@ pub struct MatchEconomyOutcome {
     /// op61), or `None` if it reported none. Remembered on the character so the next
     /// match's round-1 profile carries it (tracker #568).
     pub hide_helmet: Option<bool>,
+    /// Consumables this player drank in the match, `(item template, count)`
+    /// (report #818). Debited from the backpack in the same transaction as the
+    /// reward, as retail's backend did from the game server's
+    /// `MatchDetails…ConsumablesUsed`. Empty when nothing was drunk.
+    pub consumables_used: Vec<(Uuid, u64)>,
 }
 
 /// The queue endpoint. `None` until [`install`] runs — which is the normal state
@@ -325,6 +330,38 @@ fn add_promotion_items(
     let added = grant.len() as u64;
     reward.items.extend(grant);
     added
+}
+
+/// Take the consumables a player drank in the arena out of the backpack (report
+/// #818). Before this the arena only spent the round's consumable budget, so a
+/// stack never went down and a potion could be drunk forever.
+///
+/// Never goes below zero: a stack smaller than the tally (a potion the backpack no
+/// longer holds, say) is emptied and the shortfall logged. Returns how many items
+/// were taken.
+fn debit_consumables(
+    inventory: &mut blades_lib::user_data::CompleteInventory,
+    used: &[(Uuid, u64)],
+    tracker: &mut InventoryChangeTracker,
+    character_id: Uuid,
+) -> u64 {
+    let mut debited = 0;
+    for &(template, count) in used {
+        let take = count.min(inventory.backpack.stackable_items.count(template));
+        if take < count {
+            warn!(
+                "arena economy: character {character_id} drank {count} x {template} but holds {take}; \
+                 debiting {take}"
+            );
+        }
+        if take == 0 {
+            continue;
+        }
+        if blades_lib::economy::consume_stackable(inventory, template, take, tracker).is_ok() {
+            debited += take;
+        }
+    }
+    debited
 }
 
 /// The match's own reward — gold, XP and the arena Gems — before promotion loot
@@ -624,6 +661,12 @@ async fn persist(pool: &DbPool, outcome: &MatchEconomyOutcome) -> Result<(), any
                     &mut entry.character.0,
                     &mut tracker,
                 );
+                let consumables_debited = debit_consumables(
+                    &mut entry.inventory.0,
+                    &o.consumables_used,
+                    &mut tracker,
+                    entry.id,
+                );
                 let character_id = entry.id;
                 let user_id = entry.user_id;
                 // THE WEAPON GIFT (owner-approved #390/#391): count this finished
@@ -682,14 +725,23 @@ async fn persist(pool: &DbPool, outcome: &MatchEconomyOutcome) -> Result<(), any
                 // stackables, the card weapon, promotion items when the card shows
                 // them), plus one more for promotion items the card hid — so the card
                 // never claims a version holding items it did not carry (#319,
-                // `arena_ladder::backpack_bumps`).
+                // `arena_ladder::backpack_bumps`). Potions drunk in the fight (#818)
+                // are such a hidden change: the card does not list them, so the
+                // database moves past the card and the client refetches the stack.
                 let items_on_card = arena_ladder::promotion_items_on_card();
                 let (_, durable_bump) = arena_ladder::backpack_bumps(
                     !promo.stackable_items.is_empty()
                         || delivered.is_some()
                         || (items_on_card && promotion_items > 0),
-                    !items_on_card && promotion_items > 0,
+                    (!items_on_card && promotion_items > 0) || consumables_debited > 0,
                 );
+                if consumables_debited > 0 {
+                    info!(
+                        "arena economy: character {character_id} drank {consumables_debited} \
+                         consumable(s) in {:?}; debited {:?}",
+                        o.game_session_id, o.consumables_used
+                    );
+                }
                 entry.inventory.0.backpack_version += durable_bump;
                 if let Some(hide) = o.hide_helmet {
                     entry.server_state.0.arena_hide_helmet = Some(hide);
@@ -1355,6 +1407,7 @@ mod tests {
             opponent_character_id: None,
             h2h: false,
             hide_helmet: None,
+            consumables_used: Vec::new(),
         });
     }
 
@@ -1377,6 +1430,42 @@ mod tests {
                 .stackable_items
                 .get(&Uuid::parse_str("d94bab85-53d5-4c9c-a637-acd94fc66c98").unwrap()),
             Some(&3)
+        );
+    }
+
+    /// Report #818: the potions a player drank in the arena leave the backpack, one
+    /// per accepted drink; a stack never goes negative and an emptied stack is
+    /// removed and recorded as changed.
+    #[test]
+    fn drunk_consumables_are_debited_and_never_go_negative() {
+        let health = Uuid::parse_str("61b31323-8ba2-49f2-befe-f43111c6e2c7").unwrap();
+        let stamina = Uuid::parse_str("8da5101c-2e7c-446b-b3bd-d1b9aa5c44f6").unwrap();
+        let unowned = Uuid::parse_str("5bcb4692-3c94-4732-9a27-63868a25ba5f").unwrap();
+        let mut inv = empty_inventory();
+        inv.backpack.stackable_items.add(health, 10);
+        inv.backpack.stackable_items.add(stamina, 1);
+        let mut tracker = InventoryChangeTracker::default();
+
+        let debited = debit_consumables(
+            &mut inv,
+            &[(health, 2), (stamina, 3), (unowned, 1)],
+            &mut tracker,
+            Uuid::nil(),
+        );
+
+        assert_eq!(
+            debited, 3,
+            "2 health + the 1 stamina held; nothing for the unowned one"
+        );
+        assert_eq!(inv.backpack.stackable_items.count(health), 8);
+        assert_eq!(inv.backpack.stackable_items.count(stamina), 0);
+        assert_eq!(inv.backpack.stackable_items.count(unowned), 0);
+        assert!(tracker.modified_backpack.stackable_items.contains(&health));
+        assert!(tracker.modified_backpack.stackable_items.contains(&stamina));
+        assert!(!tracker.modified_backpack.stackable_items.contains(&unowned));
+        assert_eq!(
+            debit_consumables(&mut inv, &[], &mut tracker, Uuid::nil()),
+            0
         );
     }
 
@@ -1600,6 +1689,7 @@ mod tests {
             opponent_character_id: None,
             h2h: false,
             hide_helmet: None,
+            consumables_used: Vec::new(),
         }
     }
 
@@ -1834,6 +1924,7 @@ mod tests {
             opponent_character_id: Some(opponent_id),
             h2h: true,
             hide_helmet: None,
+            consumables_used: Vec::new(),
         }
     }
 

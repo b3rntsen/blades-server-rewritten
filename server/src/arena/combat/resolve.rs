@@ -12432,6 +12432,11 @@ fn on_consume_consumable(
     if !use_consumable(combat, sender, now) {
         return Vec::new();
     }
+    // Report #818: the drink is accepted, so it leaves the inventory at match end.
+    *combat.fighters[sender]
+        .consumed_this_match
+        .entry(uuid.clone())
+        .or_insert(0) += 1;
     let obj = combat.fighters[sender].net_object_id;
 
     // Apply what the potion actually restores (tracker #29). Until this, the
@@ -15398,6 +15403,55 @@ mod phase4_tests {
             .filter(|(_, f)| messages::user_message_gmid(f) == Some(64))
             .count();
         assert_eq!(op64_again, 2, "the budget resets between rounds");
+    }
+
+    /// Report #818: an arena potion never left the inventory. The match now keeps a
+    /// tally of ACCEPTED drinks for the match-end debit: a refused request (no item
+    /// declared yet, or the round's one drink already spent) adds nothing, and the
+    /// tally survives the round reset that refills the per-round budget.
+    #[test]
+    fn only_accepted_drinks_are_tallied_for_the_inventory_debit() {
+        let now = Instant::now();
+        let mut combat = live_combat(now);
+        let obj = combat.fighters[0].net_object_id;
+        const POTION: &str = "d826ea12-e583-47c1-a50f-4de608281735";
+        let tally = |c: &MatchCombat| {
+            c.fighters[0]
+                .consumed_this_match
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect::<Vec<_>>()
+        };
+
+        assert!(on_c2s_input(&mut combat, 0, &make_request_consume_frame(obj), now).is_empty());
+        assert!(tally(&combat).is_empty(), "nothing declared: nothing drunk");
+
+        on_c2s_input(
+            &mut combat,
+            0,
+            &make_equip_consumable_frame(obj, POTION, 6),
+            now,
+        );
+        assert!(!on_c2s_input(&mut combat, 0, &make_request_consume_frame(obj), now).is_empty());
+        assert!(on_c2s_input(&mut combat, 0, &make_request_consume_frame(obj), now).is_empty());
+        assert_eq!(
+            tally(&combat),
+            vec![(POTION.to_string(), 1)],
+            "the refused second drink is not counted"
+        );
+        assert!(
+            combat.fighters[1].consumed_this_match.is_empty(),
+            "per fighter"
+        );
+
+        combat.reset_fighters_for_next_round(now);
+        combat.phase = FlowState::StateTimeout;
+        assert!(!on_c2s_input(&mut combat, 0, &make_request_consume_frame(obj), now).is_empty());
+        assert_eq!(
+            tally(&combat),
+            vec![(POTION.to_string(), 2)],
+            "the tally spans rounds"
+        );
     }
 
     /// Report #280: the highest stamina tier must travel through the retail wire path

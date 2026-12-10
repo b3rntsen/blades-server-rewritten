@@ -2629,6 +2629,15 @@ impl MatchInstance {
                     }),
                     h2h: h2h_match,
                     hide_helmet: self.reported_hide_helmet(slot),
+                    consumables_used: f
+                        .consumed_this_match
+                        .iter()
+                        .filter_map(|(item, n)| {
+                            uuid::Uuid::parse_str(item)
+                                .ok()
+                                .map(|id| (id, u64::from(*n)))
+                        })
+                        .collect(),
                 });
             }
         }
