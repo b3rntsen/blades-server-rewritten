@@ -4863,7 +4863,19 @@ fn emit_damage_with_outcome(
         .map(|(_, v)| *v)
         .sum();
     let most_resisted = resolved.most_resisted;
-    let flags = resolved.flags;
+    // A hit that took NO health (a shield's Stamina/Magicka retaliation — "of
+    // Exhaustion" / "of Nullifying" — sent back as Revenge with only a pool
+    // component) is still sent, so both clients drain the pool, but without
+    // SHOW_DAMAGE. `ShowDamageText@0x1989584` lets every Revenge (6) frame through
+    // and prints its rounded total, so with SHOW set the client drew a "0" over the
+    // opponent on every high block (report #823, recording 429). Retail never put a
+    // zero-health op50 on the wire: 0 of 3,494 op50 frames in s615/s616 carry a total
+    // of 0, and frames without SHOW exist (flags 2, 14 Spell frames).
+    let flags = if total > 0.0 {
+        resolved.flags
+    } else {
+        resolved.flags & !super::damage::flags::SHOW_DAMAGE
+    };
     let block_physical = resolved.block_physical;
     let blocked = resolved.blocked;
 
@@ -19295,6 +19307,69 @@ mod shipped_effects_tests {
                 (c.fighters[1].stamina, c.fighters[1].magicka),
                 defender_before,
                 "the blocker's own pools are untouched"
+            );
+        }
+    }
+
+    /// Report #823 (recording 429): on every high block the player saw a "0" over
+    /// the opponent. It was the shield's Stamina retaliation ("of Exhaustion"), sent
+    /// as a Revenge op50 with no health component and SHOW_DAMAGE set; the client's
+    /// `ShowDamageText` prints any Revenge frame's rounded total. A pool-only frame
+    /// must still drain the pool but carry no SHOW bit; a health retaliation keeps it.
+    #[test]
+    fn report_823_a_pool_only_retaliation_shows_no_zero() {
+        let now = Instant::now();
+        let revenge_flags = |out: &[(usize, Vec<u8>)]| -> Vec<(i64, f32)> {
+            out.iter()
+                .filter(|(v, f)| *v == 1 && messages::user_message_gmid(f) == Some(50))
+                .filter_map(|(_, f)| {
+                    let nd = arena_proto::parse_netdata(&f[2..]);
+                    (nd.int(6) == Some(DamageSource::Revenge as i64)).then(|| {
+                        let total = match nd.props.get(&8) {
+                            Some(arena_proto::NetDataValue::Float(v)) => *v,
+                            _ => f32::NAN,
+                        };
+                        (nd.int(7).unwrap_or(-1), total)
+                    })
+                })
+                .collect()
+        };
+        for (ty, want_show) in [(DamageType::Stamina, false), (DamageType::Fire, true)] {
+            let mut c = combat2(now);
+            c.fighters[1].loadout.shield_enchant_damage = vec![(ty, 100.0)];
+            let hit = ResolvedDamage {
+                source: DamageSource::Attack,
+                active_side: ActiveSide::Right,
+                flags: flags::SHOW_DAMAGE | flags::HAS_ATTACKER | flags::WAS_OPTIMAL_BLOCKING,
+                pre_mitigation_components: vec![(DamageType::Slashing, 10.0)],
+                components: vec![(DamageType::Slashing, 10.0)],
+                raw_components: vec![(DamageType::Slashing, 10.0)],
+                total: 10.0,
+                most_resisted: DamageType::None,
+                negated: false,
+                heal: 0.0,
+                block_physical: 1.0,
+                blocked: true,
+                resistance_scale: 1.0,
+                replay: None,
+            };
+            let out = emit_damage(&mut c, 0, 1, &hit, now);
+            let frames = revenge_flags(&out);
+            assert_eq!(
+                frames.len(),
+                1,
+                "{ty:?}: one retaliation frame to the blocker"
+            );
+            let (fl, total) = frames[0];
+            assert_eq!(
+                fl & flags::SHOW_DAMAGE as i64 != 0,
+                want_show,
+                "{ty:?}: flags {fl}, total {total}"
+            );
+            assert_ne!(
+                fl & flags::HAS_ATTACKER as i64,
+                0,
+                "{ty:?}: still from the blocker"
             );
         }
     }
