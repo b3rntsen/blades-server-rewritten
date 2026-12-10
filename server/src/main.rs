@@ -48,8 +48,8 @@ mod community_hunt;
 mod craft;
 mod credentials;
 mod daily_reward;
-mod dev_alt_lock;
 mod december;
+mod dev_alt_lock;
 mod dungeon;
 mod dungeon_update;
 #[cfg(test)]
@@ -349,7 +349,7 @@ async fn main() -> Result<()> {
                 &mut game_data,
             ) {
                 Ok(Some((reg, added))) => log::info!(
-                    "[newblades] {} content entr(ies), {added} added spawn group(s)",
+                    "[newblades] {} content entr(ies), {added} added spawn group(s) and item clone(s)",
                     reg.content.len()
                 ),
                 Ok(None) => {}

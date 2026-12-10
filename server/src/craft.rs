@@ -948,7 +948,15 @@ async fn collect_craft(
     let town_xp = craft_town_xp(&job, &reward);
 
     let mut tracker = InventoryChangeTracker::default();
-    apply_reward(
+    // A temper or enchant hands back the player's OWN item, which left the backpack
+    // when the job started: the artifact rule (#705) must not refuse it, or a
+    // character holding another copy would lose the one in the smithy.
+    let apply = if is_item_mod_job(&job) {
+        blades_lib::economy::apply_own_items_reward
+    } else {
+        apply_reward
+    };
+    apply(
         &reward,
         &mut entry.wallet.0,
         &mut entry.inventory.0,
@@ -1595,6 +1603,12 @@ fn item_mod_crafting_type(tempering_level: u64) -> Uuid {
     }
 }
 
+/// A temper or enchant job: it holds an item the player already owned.
+fn is_item_mod_job(job: &CraftJob) -> bool {
+    job.crafting_type_id == item_mod_crafting_type(1)
+        || job.crafting_type_id == item_mod_crafting_type(0)
+}
+
 fn batch_size_from_results(results: &Value) -> u32 {
     let from_stackables = results
         .get("stackableItems")
@@ -1902,7 +1916,12 @@ fn enchant_roll_log_line(
         v.map_or_else(|| "none".to_string(), |v| v.to_string())
     }
     let recipe = enchanting.recipes.get(&recipe_id)?;
-    let table_index = enchanting.templates.get(&item_template_id).copied();
+    let table_index = enchanting
+        .templates
+        .get(&blades_lib::game_data::newblades_content::base_template(
+            item_template_id,
+        ))
+        .copied();
     let table = table_index.and_then(|i| enchanting.secondary_tables.get(i));
     let secondaries: Vec<String> = rolled.iter().skip(1).map(|p| p.id.to_string()).collect();
     Some(format!(
@@ -3010,12 +3029,9 @@ mod tests {
             shipped.tuning.double_ravage_pity.tries["shield:arcane2"],
             49
         );
-        // HauDrauf's rule (#645): Arcane II WEAPONS draw the enchant the pair is due on
-        // from 45..=55 instead (overriding the 49 above); shields keep the fixed 50th.
-        assert_eq!(
-            shipped.tuning.double_ravage_pity.pity_at_range,
-            [("arcane2".to_string(), [45, 55])].into()
-        );
+        // #645 drew the Arcane II weapon enchant from 45..=55; #493 (2026-12-04) put
+        // them back on the fixed 50th, so no class draws.
+        assert!(shipped.tuning.double_ravage_pity.pity_at_range.is_empty());
         // Every table is covered by a rule, so editing the file reaches every type.
         for (i, t) in shipped.secondary_tables.iter().enumerate() {
             assert!(
@@ -6183,11 +6199,119 @@ mod tests {
                 [("normal".to_string(), 7)].into(),
                 "arcane2 cleared, the other class untouched"
             );
-            // #645: the Arcane II weapon class drew its point on this enchant and drew
-            // again on the hit; both persist in server_state, within 45..=55.
-            let d = row.server_state.0.enchant_pity_draws["arcane2"];
-            assert_eq!(d.draws, 2, "{d:?}");
-            assert!((45..=55).contains(&d.at), "{d:?}");
+            // #493 (2026-12-04): Arcane II weapons are on the fixed 50th enchant again,
+            // so nothing is drawn (the #645 range is out of the shipped file).
+            assert!(
+                row.server_state.0.enchant_pity_draws.is_empty(),
+                "{:?}",
+                row.server_state.0.enchant_pity_draws
+            );
+        }
+
+        /// Starts an enchant on the seeded item, then makes the item in the smithy an
+        /// artifact (Ebony Mail), as if the player had put their artifact in. Returns
+        /// the job id.
+        async fn artifact_in_the_smithy(conn: &mut AsyncPgConnection, s: &Seeded) -> Uuid {
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            start_craft(conn, &sd, rd, deploy_items(), s.user_id, s.character_id, request(s.item_id, 0))
+                .await
+                .expect("enchant starts");
+            let mut row = stored(conn, s).await;
+            let job = &mut row.server_state.0.craft_jobs[0];
+            job.results["items"][0]["itemTemplateId"] = serde_json::json!(EBONY_MAIL_705.to_string());
+            let craft_id = job.id;
+            diesel::sql_query("UPDATE characters SET server_state = $1::jsonb WHERE id = $2")
+                .bind::<diesel::sql_types::Text, _>(serde_json::to_string(&row.server_state.0).unwrap())
+                .bind::<diesel::sql_types::Uuid, _>(s.character_id)
+                .execute(conn)
+                .await
+                .unwrap();
+            craft_id
+        }
+
+        async fn give_backpack_copy(conn: &mut AsyncPgConnection, s: &Seeded, id: Uuid) {
+            let mut inv = stored(conn, s).await.inventory.0;
+            let mut copy = madness_battleaxe(Some(2));
+            copy.item_template_id = EBONY_MAIL_705;
+            inv.backpack.items.0.insert(id, copy);
+            diesel::sql_query("UPDATE characters SET inventory = $1::jsonb WHERE id = $2")
+                .bind::<diesel::sql_types::Text, _>(serde_json::to_string(&inv).unwrap())
+                .bind::<diesel::sql_types::Uuid, _>(s.character_id)
+                .execute(conn)
+                .await
+                .unwrap();
+        }
+
+        const EBONY_MAIL_705: Uuid = Uuid::from_u128(0xdef810af_e9f5_4e23_9247_1edf391d82e1);
+
+        /// #705 review, scenario A (five such characters on prod): a character holding
+        /// two Ebony Mails enchants one. Collecting must hand it back; the artifact
+        /// rule only stops NEW copies, never the player's own item.
+        #[tokio::test]
+        async fn collecting_a_modded_artifact_returns_it_when_another_copy_is_held() {
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, 100_000).await;
+            let craft_id = artifact_in_the_smithy(&mut conn, &s).await;
+            give_backpack_copy(&mut conn, &s, Uuid::new_v4()).await;
+
+            let fin = collect_craft(&mut conn, &sd, rd, None, s.user_id, s.character_id, craft_id, false)
+                .await
+                .expect("finish");
+            assert_eq!(fin.reward.items.len(), 1);
+            let row = stored(&mut conn, &s).await;
+            let mails = row
+                .inventory
+                .0
+                .backpack
+                .items
+                .0
+                .values()
+                .filter(|i| i.item_template_id == EBONY_MAIL_705)
+                .count();
+            assert_eq!(mails, 2, "the enchanted copy came back; nothing was deleted");
+            assert!(row.inventory.0.backpack.items.0.contains_key(&fin.reward.items[0].id));
+        }
+
+        /// #705 review, scenario B: a one-copy player's artifact is in the smithy. It
+        /// still counts as held, so a grant in the meantime (store chest, daily chest,
+        /// gift) does not hand out a fresh copy, and the collect then returns theirs.
+        #[tokio::test]
+        async fn an_artifact_in_the_smithy_counts_as_held_and_comes_back() {
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, 100_000).await;
+            let craft_id = artifact_in_the_smithy(&mut conn, &s).await;
+
+            let row = stored(&mut conn, &s).await;
+            assert!(
+                !row.inventory.0.item_templates().contains(&EBONY_MAIL_705),
+                "control: the backpack alone does not show it"
+            );
+            let held = blades_lib::economy::held_item_templates(&row.inventory.0, &row.server_state.0);
+            assert!(held.contains(&EBONY_MAIL_705), "the smithy's item is held");
+            let mut gift = RewardGrant {
+                items: vec![blades_lib::economy::RewardItem {
+                    id: Uuid::new_v4(),
+                    item: madness_battleaxe(None),
+                }],
+                ..Default::default()
+            };
+            gift.items[0].item.item_template_id = EBONY_MAIL_705;
+            assert_eq!(
+                blades_lib::economy::strip_duplicate_artifacts(&mut gift, &held),
+                vec![EBONY_MAIL_705],
+                "a grant while it is in the smithy gives no second copy"
+            );
+
+            collect_craft(&mut conn, &sd, rd, None, s.user_id, s.character_id, craft_id, false)
+                .await
+                .expect("finish");
+            let row = stored(&mut conn, &s).await;
+            assert!(row.inventory.0.item_templates().contains(&EBONY_MAIL_705), "it came back");
         }
 
         #[tokio::test]
