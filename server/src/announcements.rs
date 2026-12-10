@@ -69,9 +69,10 @@ pub async fn get_announcements(
     // until this, nothing told a client the id existed — so it could never be
     // asked for. Derived from the open rows rather than a second table, so the
     // advert and the gift cannot drift apart.
-    for gift in crate::free_for_all::open_gifts(&mut conn, now).await {
-        announcements.push(authored_gift_announcement(&gift, now));
-    }
+    announcements.extend(authored_gift_announcements(
+        &crate::free_for_all::open_gifts(&mut conn, now).await,
+        now,
+    ));
 
     // The arena trophy track's town gifts (HauDrauf #625). ONE at a time, as the
     // weapon gift: the oldest unclaimed for the alt playing now; the next
@@ -283,6 +284,25 @@ fn free_for_all_announcement(run: &crate::free_for_all::FreeForAllRun) -> Announ
 /// reads to a player as the game being broken. A gift with no end date (0, what
 /// the admin form writes for "always") gets a rolling month so the feed does
 /// not carry a banner forever.
+/// The banners for every open authored gift EXCEPT a December calendar door's.
+///
+/// A `gift_overrides` row under a door's id changes what the door pays, never
+/// who is shown it or when (tracker #791): the door's own banner
+/// (`crate::december::door_announcements`) advertises it to the alt holding
+/// today's door for its account, for that door's day. Advertised from here, the
+/// row reached every alt, whose Claim then answered "not its account's holder
+/// today" — and the door's own banner skipped it as already advertised.
+fn authored_gift_announcements(
+    gifts: &[crate::free_for_all::GiftOverrideRow],
+    now: i64,
+) -> Vec<Announcement> {
+    gifts
+        .iter()
+        .filter(|gift| blades_lib::features::december_2026::door(gift.gift_id).is_none())
+        .map(|gift| authored_gift_announcement(gift, now))
+        .collect()
+}
+
 fn authored_gift_announcement(
     gift: &crate::free_for_all::GiftOverrideRow,
     now: i64,
@@ -637,6 +657,106 @@ mod tests {
             a.start_time <= now && now < a.ttl,
             "banner must be live now"
         );
+    }
+
+    // --- tracker #791: a calendar door's override changes contents, never visibility ---
+
+    fn door_override(day: u32) -> crate::free_for_all::GiftOverrideRow {
+        crate::free_for_all::GiftOverrideRow {
+            gift_id: blades_lib::features::december_2026::door_gift_id(day),
+            // `start_time`/`end_time` 0: "always", as the admin form writes it —
+            // the worst case, a window wider than the door's own day.
+            ..a_gift(0, 0)
+        }
+    }
+
+    /// The feed as `get_announcements` assembles its gift banners: the
+    /// authored rows first, then today's door unless already advertised.
+    fn gift_feed(
+        rows: &[crate::free_for_all::GiftOverrideRow],
+        now: i64,
+        holds_today: bool,
+    ) -> Vec<Announcement> {
+        let mut feed = authored_gift_announcements(rows, now);
+        let advertised: std::collections::HashSet<String> =
+            feed.iter().map(|a| a.id.clone()).collect();
+        feed.extend(crate::december::door_announcements(
+            &std::collections::HashMap::new(),
+            &advertised,
+            now,
+            now,
+            holds_today,
+        ));
+        feed
+    }
+
+    fn sixth_of_december_noon() -> i64 {
+        blades_lib::features::december_2026::DECEMBER_1_SECS + 5 * 86_400 + 12 * 3_600
+    }
+
+    /// THE BUG (#791): door 6 got a `gift_overrides` row to raise its gems, and
+    /// the generic authored-gift path then advertised it to every alt of the
+    /// account. An alt that does not hold today's door must see no banner —
+    /// its Claim answers 400 "not its account's holder today".
+    #[test]
+    fn an_overridden_door_is_not_advertised_to_an_alt_that_does_not_hold_it() {
+        let now = sixth_of_december_noon();
+        let door6 = blades_lib::features::december_2026::door_gift_id(6).to_string();
+        let feed = gift_feed(&[door_override(6)], now, false);
+        assert!(
+            feed.iter().all(|a| a.id != door6),
+            "non-holder alt was shown door 6: {:?}",
+            feed.iter().map(|a| &a.id).collect::<Vec<_>>()
+        );
+    }
+
+    /// The holder still gets exactly one banner for the overridden door, dated
+    /// by the door's own day. What it pays is the override's: the claim and
+    /// the view resolve the id through `effective_gift`, row first
+    /// (`free_for_all::tests`, the override-replaces-a-door test).
+    #[test]
+    fn an_overridden_door_is_advertised_once_to_its_holder_for_its_day() {
+        let now = sixth_of_december_noon();
+        let door6 = blades_lib::features::december_2026::door_gift_id(6);
+        let feed = gift_feed(&[door_override(6)], now, true);
+        let banners: Vec<_> = feed.iter().filter(|a| a.id == door6.to_string()).collect();
+        assert_eq!(banners.len(), 1, "holder must see door 6 exactly once");
+        let door = blades_lib::features::december_2026::door(door6).unwrap();
+        assert_eq!(banners[0].start_time, door.opens_at_secs);
+        assert_eq!(banners[0].ttl, door.closes_at_secs);
+        assert!(banners[0].asset_url.ends_with(&format!("/gift/{door6}")));
+    }
+
+    /// An override of a door that is not open today advertises nothing, to
+    /// anyone: its day decides when it is shown, not the row's window.
+    #[test]
+    fn an_override_of_another_days_door_is_not_advertised_today() {
+        let now = sixth_of_december_noon();
+        let door7 = blades_lib::features::december_2026::door_gift_id(7).to_string();
+        for holds in [false, true] {
+            let feed = gift_feed(&[door_override(7)], now, holds);
+            assert!(feed.iter().all(|a| a.id != door7), "holds={holds}");
+        }
+    }
+
+    /// Without an override nothing changes: the holder sees today's door, an
+    /// alt that does not hold it sees nothing, and an ordinary authored gift is
+    /// advertised to every alt as before.
+    #[test]
+    fn without_an_override_the_door_and_ordinary_gifts_are_unchanged() {
+        let now = sixth_of_december_noon();
+        let door6 = blades_lib::features::december_2026::door_gift_id(6).to_string();
+        let ordinary = a_gift(0, 0);
+        let ordinary_id = ordinary.gift_id.to_string();
+        let rows = [ordinary];
+
+        let holder = gift_feed(&rows, now, true);
+        assert_eq!(holder.iter().filter(|a| a.id == door6).count(), 1);
+        assert_eq!(holder.iter().filter(|a| a.id == ordinary_id).count(), 1);
+
+        let other = gift_feed(&rows, now, false);
+        assert!(other.iter().all(|a| a.id != door6));
+        assert_eq!(other.iter().filter(|a| a.id == ordinary_id).count(), 1);
     }
 }
 

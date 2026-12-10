@@ -109,6 +109,28 @@ pub struct CraftJob {
     pub batch_size: Option<u32>,
 }
 
+impl CraftJob {
+    /// The item templates this job hands back on collect: its instanced
+    /// `results.items[].itemTemplateId`. A temper or enchant holds the player's own
+    /// item here while it is in the smithy, so for the artifact rule (#705) the item
+    /// is still theirs and still held.
+    pub fn item_templates(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.results
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("itemTemplateId")?.as_str()?.parse().ok())
+    }
+}
+
+impl ServerState {
+    /// Every item template sitting in one of this character's craft jobs.
+    pub fn crafting_item_templates(&self) -> std::collections::HashSet<Uuid> {
+        self.craft_jobs.iter().flat_map(CraftJob::item_templates).collect()
+    }
+}
+
 /// Reversible audit trail for support-initiated current-character renames.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
