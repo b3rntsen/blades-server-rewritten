@@ -911,23 +911,24 @@ const ALT_ROW_TABLES: &[AltRowTable] = &[
     AltRowTable {
         key: "parkedGuildApplications",
         by: AltRowKey::CharacterOrUser,
-        park: Some((
-            r#"
-UPDATE character_versions
-   SET server_state = server_state || jsonb_build_object('parkedGuildApplications',
-         COALESCE((SELECT jsonb_agg(to_jsonb(a) - 'character_id' - 'user_id')
-                     FROM guild_applications a
-                    WHERE a.character_id = $2 OR a.user_id = $3), '[]'::jsonb))
- WHERE id = $1"#,
-            "DELETE FROM guild_applications WHERE character_id = $1 OR user_id = $2",
-        )),
+        // Report #832: a join request stays in its guild's queue, keyed by
+        // (account, alt), while the alt that sent it is not played — the
+        // leaders can decide it at any time. Parking it here made it visible
+        // only while that alt was played. Versions that parked one still bring
+        // it back, filed under the alt being restored (already on the row).
+        park: None,
         restore: r#"
-INSERT INTO guild_applications (guild_id, user_id, character_id, state, creation_time)
-SELECT r.guild_id, $2, $1, COALESCE(r.state, 'APPLIED'), COALESCE(r.creation_time, 0)
+INSERT INTO guild_applications (guild_id, user_id, character_id, state, creation_time, alt_key)
+SELECT r.guild_id, $2, $1, COALESCE(r.state, 'APPLIED'), COALESCE(r.creation_time, 0),
+       (SELECT COALESCE(c.source_alt_uuid, c.id) FROM characters c WHERE c.id = $1)
   FROM jsonb_array_elements($3) e,
        LATERAL jsonb_populate_record(NULL::guild_applications, e) r
  WHERE r.guild_id IS NOT NULL
    AND EXISTS (SELECT 1 FROM guilds g WHERE g.id = r.guild_id)
+   AND NOT EXISTS (SELECT 1 FROM guild_applications o
+                    WHERE o.user_id = $2 AND o.guild_id = r.guild_id
+                      AND o.alt_key IS NOT DISTINCT FROM
+                          (SELECT COALESCE(c.source_alt_uuid, c.id) FROM characters c WHERE c.id = $1))
 ON CONFLICT DO NOTHING"#,
     },
     AltRowTable {
@@ -1033,7 +1034,7 @@ ON CONFLICT DO NOTHING"#,
 /// The migrations that create every [`ALT_ROW_TABLES`] table, for test fixtures
 /// that exercise a switch: the real DDL, not a copy that could drift.
 #[cfg(test)]
-pub(crate) const ALT_ROW_TABLE_MIGRATIONS: [&str; 9] = [
+pub(crate) const ALT_ROW_TABLE_MIGRATIONS: [&str; 10] = [
     include_str!("../../migrations/2026-06-20-010000-0000_add_guilds/up.sql"),
     include_str!("../../migrations/2026-11-22-000000-0000_guild_co_masters/up.sql"),
     include_str!("../../migrations/2026-11-23-000000-0000_alts_stay_in_guilds/up.sql"),
@@ -1041,6 +1042,7 @@ pub(crate) const ALT_ROW_TABLE_MIGRATIONS: [&str; 9] = [
     include_str!("../../migrations/2026-10-26-000000-0000_guild_exchange_partial_redeem/up.sql"),
     include_str!("../../migrations/2026-11-29-000000-0000_guild_exchange_requester_alt/up.sql"),
     include_str!("../../migrations/2026-08-25-000000-0000_add_guild_applications_and_ranks/up.sql"),
+    include_str!("../../migrations/2026-12-10-000002-0000_guild_applications_by_alt/up.sql"),
     include_str!("../../migrations/2026-09-18-000000-0000_add_free_for_all/up.sql"),
     include_str!("../../migrations/2026-09-20-000000-0000_add_character_creation_allowance/up.sql"),
 ];
@@ -8782,6 +8784,100 @@ mod tests {
                         ('gx', 'Banned From', '0003')",
                 )
                 .await;
+            }
+
+            /// Report #832: a join request belongs to the alt that sent it and
+            /// stays in the guild's queue while another alt is played. It used
+            /// to be parked in the version, so the leaders saw it only while
+            /// that alt was played (Wuuthrad's Anevar -> SØVNGÅRD).
+            #[tokio::test]
+            async fn a_join_request_stays_queued_while_its_alt_is_not_played() {
+                let mut c = db!();
+                let (alt_a, alt_b) = (Uuid::new_v4(), Uuid::new_v4());
+                let (cid, uid) = seed_character_on_alt(&mut c, "Anevar", 55, 0, Some(alt_a)).await;
+                legacy_version(&mut c, cid, uid, alt_b, alt_a).await;
+                guilds(&mut c).await;
+                sql(&mut c, &format!(
+                    "INSERT INTO guild_applications (guild_id, user_id, character_id, state, \
+                         creation_time, alt_key) VALUES ('ga', '{uid}', '{cid}', 'APPLIED', 10, '{alt_a}')"
+                ))
+                .await;
+                let queued = format!(
+                    "SELECT count(*) AS n FROM guild_applications \
+                      WHERE guild_id = 'ga' AND user_id = '{uid}' AND alt_key = '{alt_a}'"
+                );
+                assert_eq!(n(&mut c, &queued).await, 1, "control: A asked");
+
+                apply_switch_alt(&mut c, &switch(uid, alt_b, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(&mut c, &queued).await,
+                    1,
+                    "B is played: A's request must stay where the leaders can decide it"
+                );
+
+                // B may ask a guild of its own meanwhile; both requests coexist.
+                sql(&mut c, &format!(
+                    "INSERT INTO guild_applications (guild_id, user_id, character_id, state, \
+                         creation_time, alt_key) VALUES ('gb', '{uid}', '{cid}', 'APPLIED', 20, '{alt_b}')"
+                ))
+                .await;
+
+                apply_switch_alt(&mut c, &switch(uid, alt_a, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(&mut c, &queued).await,
+                    1,
+                    "back on A: one request, not two"
+                );
+                assert_eq!(
+                    n(&mut c, "SELECT count(*) AS n FROM guild_applications").await,
+                    2,
+                    "and B's is still B's"
+                );
+            }
+
+            /// A version that parked a request the old way brings it back when its
+            /// alt is next played, filed under that alt.
+            #[tokio::test]
+            async fn a_request_parked_the_old_way_comes_back_under_its_alt() {
+                let mut c = db!();
+                let (alt_a, alt_b) = (Uuid::new_v4(), Uuid::new_v4());
+                let (cid, uid) = seed_character_on_alt(&mut c, "Odin", 89, 0, Some(alt_a)).await;
+                legacy_version(&mut c, cid, uid, alt_b, alt_a).await;
+                guilds(&mut c).await;
+                sql(&mut c, &format!(
+                    "UPDATE character_versions SET server_state = server_state || \
+                         '{{\"parkedGuildApplications\":[{{\"guild_id\":\"gb\",\"state\":\"APPLIED\",\"creation_time\":1796427224}}]}}'::jsonb \
+                      WHERE source_alt_uuid = '{alt_b}'"
+                ))
+                .await;
+
+                apply_switch_alt(&mut c, &switch(uid, alt_b, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(
+                        &mut c,
+                        &format!(
+                            "SELECT count(*) AS n FROM guild_applications WHERE guild_id = 'gb' \
+                           AND user_id = '{uid}' AND alt_key = '{alt_b}' \
+                           AND creation_time = 1796427224"
+                        )
+                    )
+                    .await,
+                    1
+                );
+                apply_switch_alt(&mut c, &switch(uid, alt_a, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(&mut c, "SELECT count(*) AS n FROM guild_applications").await,
+                    1,
+                    "leaving B no longer parks it"
+                );
             }
 
             /// The full round trip A -> B -> A -> B, B's only version from before

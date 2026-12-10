@@ -292,6 +292,7 @@ diesel::table! {
         character_id -> Uuid,
         state -> Text,
         creation_time -> Int8,
+        alt_key -> Nullable<Uuid>,
     }
 }
 
