@@ -193,7 +193,7 @@ fn window_to_wire(shop_id: Uuid, window: &MerchantWindow) -> OpenShopResponse {
 /// retail merchant gold.
 ///
 /// `force_reroll` is set by `/auth/refreshloot`, the client's explicit restock.
-fn window_for(
+pub(crate) fn window_for(
     app_state: &ServerGlobal,
     shop_id: Uuid,
     building: Option<(Uuid, u64)>,
@@ -336,7 +336,7 @@ fn stock_building_for(entry: &CharacterDbEntryShop, shop_id: Uuid) -> Option<(Uu
 
 /// Walk `town.districts[].segments{}.buildings{}` for the building whose `id` equals
 /// `shop_id`, returning its `(typeId, level)`. Pure — unit-tested below.
-fn find_building_type_level(town: &Value, shop_id: Uuid) -> Option<(Uuid, u64)> {
+pub(crate) fn find_building_type_level(town: &Value, shop_id: Uuid) -> Option<(Uuid, u64)> {
     let target = shop_id.to_string();
     fn walk(node: &Value, target: &str) -> Option<(Uuid, u64)> {
         match node {
@@ -416,7 +416,10 @@ async fn open_or_refresh(
 
 /// Forget windows that expired long enough ago that no buyback can still be live,
 /// so `server_state.shops` cannot grow without bound as a player wanders a town.
-fn prune_stale_shops<K: Eq + std::hash::Hash>(shops: &mut HashMap<K, MerchantWindow>, now: i64) {
+pub(crate) fn prune_stale_shops<K: Eq + std::hash::Hash>(
+    shops: &mut HashMap<K, MerchantWindow>,
+    now: i64,
+) {
     for w in shops.values_mut() {
         // Drop dead buyback slots FIRST, or a window whose only remaining slots
         // have expired would be kept forever by the check below.
@@ -536,10 +539,10 @@ pub async fn refresh_loot(
 }
 
 #[derive(Deserialize)]
-struct BuyBundle {
-    id: Uuid,
+pub(crate) struct BuyBundle {
+    pub(crate) id: Uuid,
     #[serde(default)]
-    quantity: u64,
+    pub(crate) quantity: u64,
 }
 
 #[derive(Deserialize)]
@@ -668,7 +671,7 @@ fn book_sale(
 /// Returns the town prestige the bought bundles pay (#353): a merchant's
 /// decoration bundle carries its `townXp` per unit, as the store's offers do. The
 /// caller pays it into the buyer's own town.
-fn buy_bundles(
+pub(crate) fn buy_bundles(
     globals: &ServerGlobal,
     window: &mut MerchantWindow,
     bundles: &[BuyBundle],
@@ -865,7 +868,7 @@ struct SocialBuyResponse {
 }
 
 /// Whose merchant a visitor walked into.
-enum VisitedOwner {
+pub(crate) enum VisitedOwner {
     /// A character being played: its row, locked (owner before visitor).
     Live(CharacterDbEntryShop),
     /// A guildmate's alt that is not being played (report #661). Every alt keeps
@@ -886,7 +889,7 @@ enum VisitedOwner {
 /// the filter, which is also what stops a visitor naming a character that is not
 /// the user they claim to be visiting. A pair that is no live character but a
 /// parked alt's member id (`user == character`) is that alt.
-async fn load_visited_owner(
+pub(crate) async fn load_visited_owner(
     conn: &mut diesel_async::AsyncPgConnection,
     character_id: Uuid,
     user_id: Uuid,
@@ -1014,7 +1017,7 @@ fn parked_catalog_id(member_id: Uuid, shop_id: Uuid, start_ms: i64) -> Uuid {
 /// The catalog a visitor sees at `owner`'s merchant, and whether it was rolled
 /// onto a live owner's row (which the caller must then persist). A parked owner
 /// is only ever read.
-fn visited_catalog(
+pub(crate) fn visited_catalog(
     globals: &ServerGlobal,
     owner: &mut VisitedOwner,
     shop_id: Uuid,
@@ -1052,7 +1055,7 @@ fn visited_catalog(
 /// what another visitor or the owner can buy (report #316). The result is stored
 /// on the visitor, and the visitor's expired windows are pruned in the same step,
 /// so wandering many towns cannot grow the map without bound.
-fn visited_window_mut<'a>(
+pub(crate) fn visited_window_mut<'a>(
     owner_character_id: Uuid,
     shared: &MerchantWindow,
     visitor: &'a mut CharacterDbEntryShop,
@@ -1087,7 +1090,7 @@ fn visited_window_mut<'a>(
 /// Persist only `server_state` of a character row. Used for the owner of a visited
 /// merchant, whose row is locked but whose wallet, inventory and town a visit must
 /// never write.
-async fn write_server_state(
+pub(crate) async fn write_server_state(
     conn: &mut diesel_async::AsyncPgConnection,
     character_id: Uuid,
     server_state: JsonDbWrapper<ServerState>,
@@ -1430,7 +1433,7 @@ pub async fn sell_to_shop(
     .await
 }
 
-async fn load_owned(
+pub(crate) async fn load_owned(
     conn: &mut diesel_async::AsyncPgConnection,
     character_id: Uuid,
     user_id: Uuid,
@@ -1448,7 +1451,7 @@ async fn load_owned(
         .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))
 }
 
-async fn write_back(
+pub(crate) async fn write_back(
     conn: &mut diesel_async::AsyncPgConnection,
     entry: CharacterDbEntryShop,
 ) -> Result<(), BladeApiError> {

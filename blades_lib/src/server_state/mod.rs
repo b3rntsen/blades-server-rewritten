@@ -314,6 +314,14 @@ pub struct ServerState {
     /// with nothing owed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_gift_gear: Vec<crate::features::gift_capacity::DeferredGiftGear>,
+    /// The supporter agents' memory for this character (web: Supporter → AI
+    /// Agents): the last write in full so it can be undone, a short history, and
+    /// the slow-sell queue. Server-only; rows written before the field load empty.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::features::supporter_agents::SupporterAgentsState::is_empty"
+    )]
+    pub supporter_agents: crate::features::supporter_agents::SupporterAgentsState,
 }
 
 #[cfg(test)]
