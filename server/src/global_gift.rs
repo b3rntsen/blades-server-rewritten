@@ -202,6 +202,31 @@ fn cap_event_gear(
     )
 }
 
+/// An artifact is unique (#705): drop from `reward` every artifact the character
+/// already holds (backpack, loadout, or in a craft job) and every second copy the
+/// reward itself names, before it is applied and echoed. Each drop is logged, so an
+/// "I claimed it and got nothing" report can be traced. A reward left with nothing
+/// at all is refused rather than claimed as an empty `{}`.
+fn strip_artifacts_logged(
+    reward: &mut RewardGrant,
+    inventory: &blades_lib::user_data::CompleteInventory,
+    state: &blades_lib::server_state::ServerState,
+    character_id: Uuid,
+    source: &str,
+) -> Result<(), BladeApiError> {
+    let held = blades_lib::economy::held_item_templates(inventory, state);
+    let removed = blades_lib::economy::strip_duplicate_artifacts(reward, &held);
+    for template in &removed {
+        log::info!(
+            "[artifacts] character {character_id}: dropped a second copy of artifact {template} from the {source} (#705)"
+        );
+    }
+    if !removed.is_empty() && reward.is_empty() {
+        return Err(map_gift_err(GiftError::NotFound));
+    }
+    Ok(())
+}
+
 /// The backpack rule an arena gift carries: an event gift's (tracker #526), and
 /// none for the every-25th-fight weapon. One lookup for the claim and the view.
 fn event_gear_rule(gift: &arena_fight_gift::FightGiftRow) -> Option<gift_capacity::GearCapRule> {
@@ -594,14 +619,49 @@ struct GiftViewResponse {
 }
 
 /// View a single gift definition + this character's claim count.
+///
+/// An unclaimed gift never lists an artifact the character already holds (#705):
+/// the client celebrates the GET view (`GetGiftItems` reads `_giftOverrides`), so
+/// listing a copy the claim will not hand over shows a reward that never lands. A
+/// gift left listing nothing is not offered at all, as a claim of it is refused.
 #[get("/blades.bgs.services/api/game/v1/public/characters/{character_id}/globalgifts/{gift_id}")]
 pub async fn get_global_gift(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
 ) -> Result<Json<GiftViewResponse>, BladeApiError> {
-    let session = session.get_session_or_error()?;
     let (character_id, gift_id) = path.into_inner();
+    let mut view = global_gift_view(session, app_state.clone(), character_id, gift_id)
+        .await?
+        .into_inner();
+    let def = &mut view.global_gift.global_gift_override;
+    if view.global_gift.claim_count < def.claim_count_limit.max(1) {
+        let mut conn = app_state.db_pool.get().await.unwrap();
+        if let Some(entry) = economy_entry(&mut conn, character_id).await {
+            if !strip_gift_view_artifacts(def, &entry) {
+                return Err(map_gift_err(GiftError::NotFound));
+            }
+        }
+    }
+    Ok(Json(view))
+}
+
+/// Drop held artifacts (and a second copy) from an unclaimed gift's view (#705).
+/// `false` when the gift then lists nothing it listed something before.
+fn strip_gift_view_artifacts(def: &mut GiftDef, entry: &CharacterDbEntryEconomy) -> bool {
+    let held =
+        blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0);
+    let removed = blades_lib::economy::strip_duplicate_artifacts_from_gift(def, &held);
+    removed.is_empty() || gift_capacity::lists_anything(def)
+}
+
+async fn global_gift_view(
+    session: SessionLookedUpMaybe,
+    app_state: web::Data<Arc<ServerGlobal>>,
+    character_id: Uuid,
+    gift_id: Uuid,
+) -> Result<Json<GiftViewResponse>, BladeApiError> {
+    let session = session.get_session_or_error()?;
 
     let mut conn = app_state.db_pool.get().await.unwrap();
     let rows = {
@@ -951,7 +1011,7 @@ pub async fn claim_global_gift(
                         &mut reward,
                         &globals.static_data.chest_loots,
                         entry.character.0.level as u64,
-                        &entry.inventory.0.item_templates(),
+                        &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
                         // Per alt: two alts claiming one season must not roll the same chest.
                         &match alt {
                             Some(alt) => format!("arena-season:{gift_id}:{character_id}:{alt}"),
@@ -959,6 +1019,9 @@ pub async fn claim_global_gift(
                         },
                     );
 
+                    // An artifact is unique (#705): drop a copy the character already holds
+                    // before the reward is applied and echoed.
+                    strip_artifacts_logged(&mut reward, &entry.inventory.0, &entry.server_state.0, character_id, "arena season gift")?;
                     let mut tracker = InventoryChangeTracker::default();
                     apply_reward(
                         &reward,
@@ -1053,11 +1116,14 @@ pub async fn claim_global_gift(
                     }
                     let def = crate::arena::trophy_track::gift_def(gift_id, &globals.static_data.global_shop_grants)
                         .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
-                    let reward = gifts::build_gift_reward(
+                    let mut reward = gifts::build_gift_reward(
                         &def,
                         &globals.game_data.items_template,
                         &globals.repair_data,
                     );
+                    // An artifact is unique (#705): drop a copy the character already holds
+                    // before the reward is applied and echoed.
+                    strip_artifacts_logged(&mut reward, &entry.inventory.0, &entry.server_state.0, character_id, "arena trophy gift")?;
                     let mut tracker = InventoryChangeTracker::default();
                     apply_reward(
                         &reward,
@@ -1144,6 +1210,9 @@ pub async fn claim_global_gift(
                     for item in &mut reward.items {
                         item.id = Uuid::new_v4();
                     }
+                    // An artifact is unique (#705): drop a copy the character already holds
+                    // before the reward is applied and echoed.
+                    strip_artifacts_logged(&mut reward, &entry.inventory.0, &entry.server_state.0, character_id, "arena gift")?;
                     // An arena event's gift (tracker #526) carries the event's
                     // backpack rule: gear fills at most 95 % of the backpack and
                     // the rest is paid from the end of the event, as room allows.
@@ -1250,12 +1319,15 @@ pub async fn claim_global_gift(
                             .await
                             .map_err(|_| BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))?
                     };
-                    let (reward, still_owed) =
+                    let (mut reward, still_owed) =
                         pay_deferred_gear(&mut entry, now, &globals.repair_data, Uuid::new_v4);
                     if reward.items.is_empty() {
                         // Nothing due yet, or no room: nothing changes.
                         return Err(map_gift_err(GiftError::NotActive));
                     }
+                    // An artifact is unique (#705): drop a copy the character already holds
+                    // before the reward is applied and echoed.
+                    strip_artifacts_logged(&mut reward, &entry.inventory.0, &entry.server_state.0, character_id, "deferred gear payout")?;
                     let mut tracker = InventoryChangeTracker::default();
                     apply_reward(
                         &reward,
@@ -1358,6 +1430,9 @@ pub async fn claim_global_gift(
             for item in &mut reward.items {
                 item.id = Uuid::new_v4();
             }
+            // An artifact is unique (#705): drop a copy the character already holds
+            // before the reward is applied and echoed.
+            strip_artifacts_logged(&mut reward, &entry.inventory.0, &entry.server_state.0, character_id, "global gift")?;
             // A gift with a backpack rule grants only the gear that fits and
             // files the rest on the character (tracker #499).
             let held = cap_claimed_gear(&mut reward, gift_id, &mut entry);
@@ -1617,10 +1692,13 @@ mod deferred_gear_tests {
     /// The claim path on the real 24 December gift (tracker #499): built as the
     /// handler builds it, a backpack at 110 of 120 is handed seven of the twelve
     /// pieces — to exactly 3 free slots — with the Gems and every stackable in full,
-    /// and the other five are on the character's file, payable from the 25th.
+    /// and the other five are on the character's file, paid as soon as they fit
+    /// — the same day, not on 25 December (tracker #743).
     #[test]
     fn claiming_the_24th_into_a_nearly_full_backpack_defers_the_rest() {
-        use blades_lib::features::december_2026::{DEFERRED_ARMOR_FROM_SECS, door_gift_id, gift};
+        use blades_lib::features::december_2026::{DECEMBER_1_SECS, door_gift_id, gift};
+        // 24 December, 12:00 UTC: the door is open and the 25th is hours away.
+        let claimed_at = DECEMBER_1_SECS + 23 * 86_400 + 12 * 3_600;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
         let parsed: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("parsed.json")).unwrap()).unwrap();
@@ -1662,18 +1740,16 @@ mod deferred_gear_tests {
         assert!(
             filed
                 .iter()
-                .all(|d| d.gift_id == gift_id && d.payable_from_secs == DEFERRED_ARMOR_FROM_SECS)
+                .all(|d| d.gift_id == gift_id && d.payable_from_secs <= claimed_at)
         );
 
-        // Not on the 24th, however much room there is…
-        e.inventory.0.backpack.items.0.clear();
-        let (early, owed) =
-            pay_deferred_gear(&mut e, DEFERRED_ARMOR_FROM_SECS - 1, &repair(), counter());
-        assert!(early.is_empty());
+        // While the backpack stays at 3 free slots, nothing is paid…
+        let (none, owed) = pay_deferred_gear(&mut e, claimed_at + 60, &repair(), counter());
+        assert!(none.is_empty());
         assert_eq!(owed, 5);
-        // …and all five from the first second of the 25th.
-        let (paid, owed) =
-            pay_deferred_gear(&mut e, DEFERRED_ARMOR_FROM_SECS, &repair(), counter());
+        // …and once room is made, all five on the 24th itself.
+        e.inventory.0.backpack.items.0.clear();
+        let (paid, owed) = pay_deferred_gear(&mut e, claimed_at + 120, &repair(), counter());
         assert_eq!(paid.items.len(), 5);
         assert_eq!(owed, 0);
     }
