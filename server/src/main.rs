@@ -36,6 +36,7 @@ mod analytics;
 mod analytics_events;
 mod announcements;
 mod arena;
+mod authored_announcements;
 mod authentification;
 mod challenge;
 mod character;
@@ -318,6 +319,8 @@ async fn main() -> Result<()> {
             // The developer lock table, in case the binary lands before the
             // hand-applied migration: every ranking query names it.
             dev_alt_lock::ensure_table(&db_pool).await;
+            // Website-authored announcement schedule; same reason.
+            authored_announcements::ensure_table(&db_pool).await;
             // Guild exchange requests are keyed by alt (#667); same reason.
             guild::ensure_exchange_alt_column(&db_pool).await;
 
@@ -819,6 +822,8 @@ async fn main() -> Result<()> {
                     .service(guild::apply_to_guild)
                     .service(guild::get_guild)
                     .service(announcements::get_announcements)
+                    .service(authored_announcements::list_authored_announcements)
+                    .service(authored_announcements::replace_authored_announcements)
                     .service(arena::leaderboards::get_leaderboard)
                     .service(arena::presence::arena_presence)
                     .service(arena::avatar::set_avatar)
