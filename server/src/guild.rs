@@ -227,6 +227,9 @@ struct GuildApplicationRow {
     character_id: Uuid,
     state: String,
     creation_time: i64,
+    /// The alt that sent it (#832); `None` = from before alt keys, read as the
+    /// alt being played.
+    alt_key: Option<Uuid>,
 }
 
 #[derive(Queryable, Selectable, Insertable, Clone)]
@@ -682,15 +685,20 @@ async fn record_removal(
     Ok(())
 }
 
+/// The request `account`'s alt `alt` sent to `gid`. A row from before alt keys
+/// (`alt_key` NULL) stands for whichever alt is asked about.
 async fn find_application(
     conn: &mut AsyncPgConnection,
     gid: &str,
-    uid: Uuid,
+    account: Uuid,
+    alt: Uuid,
 ) -> Result<Option<GuildApplicationRow>, BladeApiError> {
     use crate::schema::guild_applications::dsl::*;
     Ok(guild_applications
         .filter(guild_id.eq(gid))
-        .filter(user_id.eq(uid))
+        .filter(user_id.eq(account))
+        .filter(alt_key.eq(alt).or(alt_key.is_null()))
+        .order(alt_key.is_null().asc())
         .select(GuildApplicationRow::as_select())
         .load(conn)
         .await?
@@ -698,13 +706,63 @@ async fn find_application(
         .next())
 }
 
+/// The alt `account` is playing: the live row's label, or its character id for
+/// a row that never had one — the key guild seats and the board use.
+async fn played_alt(
+    conn: &mut AsyncPgConnection,
+    account: Uuid,
+) -> Result<Option<Uuid>, diesel::result::Error> {
+    #[derive(QueryableByName)]
+    struct A {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        alt: Uuid,
+    }
+    Ok(diesel::sql_query(
+        "SELECT COALESCE(source_alt_uuid, id) AS alt FROM characters WHERE user_id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(account)
+    .get_result::<A>(conn)
+    .await
+    .optional()?
+    .map(|a| a.alt))
+}
+
+/// Who an applicant id from the game names, as (account, alt): an account id
+/// is the alt it is playing, a member id the alt it was minted for.
+async fn resolve_applicant(
+    conn: &mut AsyncPgConnection,
+    wire_id: Uuid,
+) -> Result<Option<(Uuid, Uuid)>, BladeApiError> {
+    Ok(resolve_party(conn, wire_id).await?)
+}
+
+/// The ids the game lists an applicant under, as for a guild member: the
+/// account's own (and its character) while the alt that asked is being
+/// played; otherwise the alt's member id for both, as the board names it.
+async fn application_wire_ids(
+    conn: &mut AsyncPgConnection,
+    row: &GuildApplicationRow,
+) -> Result<(Uuid, Uuid), BladeApiError> {
+    match row.alt_key {
+        Some(alt) if played_alt(conn, row.user_id).await? != Some(alt) => {
+            let member = alt_member_id(conn, row.user_id, alt, Some(row.character_id)).await?;
+            Ok((member, member))
+        }
+        _ => Ok((row.user_id, row.character_id)),
+    }
+}
+
+/// Has the alt `uid` is playing a request open anywhere? Another alt's request
+/// is that alt's business (#832).
 async fn has_any_application(
     conn: &mut AsyncPgConnection,
     uid: Uuid,
 ) -> Result<bool, BladeApiError> {
+    let alt = played_alt(conn, uid).await?;
     use crate::schema::guild_applications::dsl::*;
     let n: i64 = guild_applications
         .filter(user_id.eq(uid))
+        .filter(alt_key.eq(alt).or(alt_key.is_null()))
         .count()
         .get_result(conn)
         .await?;
@@ -2032,12 +2090,14 @@ pub async fn apply_to_guild(
         }
     }
 
+    let alt = played_alt(&mut conn, user_id).await?;
     let row = GuildApplicationRow {
         guild_id: gid.clone(),
         user_id,
         character_id,
         state: "APPLIED".to_string(),
         creation_time: now_secs(),
+        alt_key: alt,
     };
     {
         use crate::schema::guild_applications;
@@ -2094,8 +2154,18 @@ pub async fn list_applications(
             .load(&mut conn)
             .await?
     };
+    // A request stays here while the alt that sent it is not played (#832);
+    // it is listed under the id the game knows that alt by.
+    let mut wire = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let (uid, cid) = application_wire_ids(&mut conn, row).await?;
+        let mut w = ApplicationWire::from_row(row);
+        w.user_id = uid;
+        w.character_id = cid;
+        wire.push(w);
+    }
     Ok(Json(GuildApplicationsResponse {
-        guild_applications: rows.iter().map(ApplicationWire::from_row).collect(),
+        guild_applications: wire,
     }))
 }
 
@@ -2124,12 +2194,16 @@ pub async fn approve_application(
     let count = member_count(&mut conn, &me.guild_id).await?;
     evaluate_approval(my_rank, count).map_err(approval_refused)?;
 
+    let (account, alt) = resolve_applicant(&mut conn, applicant_user_id)
+        .await?
+        .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, GUILD_SERVICE_ID, 32))?;
     let member = seat_applicant(
         &mut conn,
         &me.guild_id,
         user_id,
         character_id,
-        applicant_user_id,
+        account,
+        Some(alt),
     )
     .await?;
     Ok(Json(MemberResponse {
@@ -2150,44 +2224,96 @@ async fn seat_applicant(
     gid: &str,
     approver_user: Uuid,
     approver_character: Uuid,
-    applicant_user_id: Uuid,
+    account: Uuid,
+    alt: Option<Uuid>,
 ) -> Result<GuildMemberRow, BladeApiError> {
     if member_count(conn, gid).await? >= crate::guild_policy::MAX_MEMBERS {
         return Err(approval_refused(ApprovalRefusal::GuildIsAtMaxMembers));
     }
-    let application = find_application(conn, gid, applicant_user_id)
+    let played = played_alt(conn, account).await?;
+    // `None` (the website on a request from before alt keys): the played alt.
+    let Some(alt) = alt.or(played) else {
+        return Err(BladeApiError::new(
+            StatusCode::NOT_FOUND,
+            GUILD_SERVICE_ID,
+            32,
+        ));
+    };
+    let application = find_application(conn, gid, account, alt)
         .await?
         .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, GUILD_SERVICE_ID, 32))?;
+    // The alt that asked is played: it takes the account's seat, as before.
+    // Otherwise it is seated as an alt seat, under its member id, exactly as a
+    // switch would have left it (#832) — it does not wait to be played.
+    let is_played = played == Some(alt);
+    let member_id = if is_played {
+        None
+    } else {
+        Some(alt_member_id(conn, account, alt, Some(application.character_id)).await?)
+    };
+    // Already seated somewhere since it asked: refuse instead of failing on the
+    // unique seat (a 500 the client cannot handle).
+    let seated = if is_played {
+        find_membership(conn, account).await?.is_some()
+    } else {
+        #[derive(QueryableByName)]
+        struct B {
+            #[diesel(sql_type = diesel::sql_types::Bool)]
+            b: bool,
+        }
+        diesel::sql_query(
+            "SELECT EXISTS (SELECT 1 FROM guild_alt_seats WHERE user_id = $1 AND alt_key = $2) AS b",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(account)
+        .bind::<diesel::sql_types::Uuid, _>(alt)
+        .get_result::<B>(conn)
+        .await?
+        .b
+    };
+    if seated {
+        return Err(join_refused(JoinRefusal::AlreadyHasGuild));
+    }
 
     let gid = gid.to_string();
     let ts = now_secs();
     let member = GuildMemberRow {
         guild_id: gid.clone(),
-        user_id: applicant_user_id,
+        user_id: member_id.unwrap_or(account),
         character_id: application.character_id,
         rank: GuildRank::Member.as_wire().to_string(),
         join_date: ts,
     };
     let inserted = member.clone();
+    let approved_wire = member_id.unwrap_or(account);
+    let stored_alt = application.alt_key;
 
     conn.transaction(move |conn| {
         async move {
-            {
-                use crate::schema::guild_applications::dsl as ga;
-                diesel::delete(
-                    ga::guild_applications
-                        .filter(ga::guild_id.eq(&gid))
-                        .filter(ga::user_id.eq(applicant_user_id)),
-                )
-                .execute(conn)
-                .await?;
-            }
-            {
-                use crate::schema::guild_members;
-                diesel::insert_into(guild_members::table)
-                    .values(&member)
+            delete_application(conn, &gid, account, stored_alt).await?;
+            match member_id {
+                None => {
+                    use crate::schema::guild_members;
+                    diesel::insert_into(guild_members::table)
+                        .values(&member)
+                        .execute(conn)
+                        .await?;
+                }
+                Some(mid) => {
+                    diesel::sql_query(
+                        "INSERT INTO guild_alt_seats (user_id, alt_key, member_id, guild_id,
+                                                      character_id, rank, join_date, parked_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+                    )
+                    .bind::<diesel::sql_types::Uuid, _>(account)
+                    .bind::<diesel::sql_types::Uuid, _>(alt)
+                    .bind::<diesel::sql_types::Uuid, _>(mid)
+                    .bind::<diesel::sql_types::Text, _>(&gid)
+                    .bind::<diesel::sql_types::Uuid, _>(member.character_id)
+                    .bind::<diesel::sql_types::Text, _>(&member.rank)
+                    .bind::<diesel::sql_types::BigInt, _>(ts)
                     .execute(conn)
                     .await?;
+                }
             }
             // An approval clears any earlier removal: being let back in
             // deliberately should not leave the cooldown armed against the
@@ -2197,7 +2323,7 @@ async fn seat_applicant(
                 diesel::delete(
                     gr::guild_removals
                         .filter(gr::guild_id.eq(&gid))
-                        .filter(gr::user_id.eq(applicant_user_id)),
+                        .filter(gr::user_id.eq(account)),
                 )
                 .execute(conn)
                 .await?;
@@ -2210,7 +2336,7 @@ async fn seat_applicant(
                 approver_user,
                 approver_character,
                 "APPROVE",
-                approve_type_specific_data(applicant_user_id),
+                approve_type_specific_data(approved_wire),
             )
             .await?;
             Ok::<_, BladeApiError>(())
@@ -2219,6 +2345,25 @@ async fn seat_applicant(
     })
     .await?;
     Ok(inserted)
+}
+
+/// Remove one request: the row the decision was about, by its stored alt key.
+async fn delete_application(
+    conn: &mut AsyncPgConnection,
+    gid: &str,
+    account: Uuid,
+    stored_alt: Option<Uuid>,
+) -> Result<(), diesel::result::Error> {
+    diesel::sql_query(
+        "DELETE FROM guild_applications
+          WHERE guild_id = $1 AND user_id = $2 AND alt_key IS NOT DISTINCT FROM $3",
+    )
+    .bind::<diesel::sql_types::Text, _>(gid)
+    .bind::<diesel::sql_types::Uuid, _>(account)
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(stored_alt)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The `typeSpecificData` of an `APPROVE` entry (captured, 4 examples).
@@ -2243,35 +2388,37 @@ async fn reject_applicant(
     gid: &str,
     denier_user: Uuid,
     denier_character: Uuid,
-    applicant_user_id: Uuid,
+    account: Uuid,
+    alt: Option<Uuid>,
 ) -> Result<(), BladeApiError> {
-    if find_application(conn, gid, applicant_user_id)
-        .await?
-        .is_none()
-    {
+    let played = played_alt(conn, account).await?;
+    let Some(alt) = alt.or(played) else {
         return Err(BladeApiError::new(
             StatusCode::NOT_FOUND,
             GUILD_SERVICE_ID,
             32,
         ));
-    }
-    {
-        use crate::schema::guild_applications::dsl as ga;
-        diesel::delete(
-            ga::guild_applications
-                .filter(ga::guild_id.eq(gid))
-                .filter(ga::user_id.eq(applicant_user_id)),
-        )
-        .execute(conn)
-        .await?;
-    }
+    };
+    let Some(application) = find_application(conn, gid, account, alt).await? else {
+        return Err(BladeApiError::new(
+            StatusCode::NOT_FOUND,
+            GUILD_SERVICE_ID,
+            32,
+        ));
+    };
+    delete_application(conn, gid, account, application.alt_key).await?;
+    let denied_wire = if played == Some(alt) {
+        account
+    } else {
+        alt_member_id(conn, account, alt, Some(application.character_id)).await?
+    };
     append_message(
         conn,
         gid,
         denier_user,
         denier_character,
         "DENY",
-        deny_type_specific_data(applicant_user_id),
+        deny_type_specific_data(denied_wire),
     )
     .await?;
     Ok(())
@@ -2286,12 +2433,29 @@ pub(crate) async fn decide_application_for_website(
     actor_user: Uuid,
     actor_character: Uuid,
     applicant_user_id: Uuid,
+    applicant_alt: Option<Uuid>,
     approve: bool,
 ) -> Result<(), BladeApiError> {
     if approve {
-        seat_applicant(conn, gid, actor_user, actor_character, applicant_user_id).await?;
+        seat_applicant(
+            conn,
+            gid,
+            actor_user,
+            actor_character,
+            applicant_user_id,
+            applicant_alt,
+        )
+        .await?;
     } else {
-        reject_applicant(conn, gid, actor_user, actor_character, applicant_user_id).await?;
+        reject_applicant(
+            conn,
+            gid,
+            actor_user,
+            actor_character,
+            applicant_user_id,
+            applicant_alt,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -2316,12 +2480,16 @@ pub async fn deny_application(
     if !can_approve_applications(me.parsed_rank()?) {
         return Err(BladeApiError::unauthorized());
     }
+    let (account, alt) = resolve_applicant(&mut conn, applicant_user_id)
+        .await?
+        .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, GUILD_SERVICE_ID, 32))?;
     reject_applicant(
         &mut conn,
         &me.guild_id,
         user_id,
         character_id,
-        applicant_user_id,
+        account,
+        Some(alt),
     )
     .await?;
     Ok(Json(json!({})))
@@ -2668,6 +2836,24 @@ pub(crate) async fn ensure_exchange_alt_column(pool: &crate::DbPool) {
         diesel_async::SimpleAsyncConnection::batch_execute(&mut *conn, EXCHANGE_ALT_DDL).await
     {
         log::warn!("[guild] could not ensure guild_exchanges.requester_alt_key: {e}");
+    }
+}
+
+/// `guild_applications.alt_key` (report #832), the same idempotent file as its
+/// migration. Run at startup for the reason [`EXCHANGE_ALT_DDL`] is.
+pub(crate) const APPLICATIONS_BY_ALT_DDL: &str =
+    include_str!("../../migrations/2026-12-10-000002-0000_guild_applications_by_alt/up.sql");
+
+pub(crate) async fn ensure_applications_by_alt(pool: &crate::DbPool) {
+    let Ok(mut conn) = pool.get().await else {
+        log::warn!("[guild] no connection to ensure guild_applications.alt_key");
+        return;
+    };
+    if let Err(e) =
+        diesel_async::SimpleAsyncConnection::batch_execute(&mut *conn, APPLICATIONS_BY_ALT_DDL)
+            .await
+    {
+        log::warn!("[guild] could not ensure guild_applications.alt_key: {e}");
     }
 }
 
@@ -3020,6 +3206,8 @@ pub(crate) async fn park_alt_seat(
               WHERE user_id = $1 AND alt_key = $2
                 AND NOT EXISTS (SELECT 1 FROM alt_member_ids o
                                  WHERE o.user_id = $1 AND o.alt_key = $3)",
+            // Its join requests stay queued under the same lasting key (#832).
+            "UPDATE guild_applications SET alt_key = $3 WHERE user_id = $1 AND alt_key = $2",
         ] {
             diesel::sql_query(sql)
                 .bind::<diesel::sql_types::Uuid, _>(user_id)
@@ -7116,5 +7304,167 @@ mod donate_to_a_filled_request {
             .await
             .unwrap_or_else(|_| panic!("15/20 is open"));
         assert_eq!(row.donation_sum, 15);
+    }
+}
+
+/// Report #832: a request from an alt that is not being played is listed and
+/// decided like any other, under the id the game knows that alt by.
+#[cfg(test)]
+mod a_request_from_an_alt_not_played {
+    use super::*;
+    use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+
+    const G: &str = "b89b94cb03ec4e3383028bda";
+    const GM: Uuid = Uuid::from_u128(0x155f);
+    const GM_CHAR: Uuid = Uuid::from_u128(0x85f4);
+    /// Wuuthrad's account: Óðinn is played (and in G), Anevar asked to join G.
+    const ACCOUNT: Uuid = Uuid::from_u128(0x2a6a);
+    const CHARACTER: Uuid = Uuid::from_u128(0x11a1);
+    const ODINN: Uuid = Uuid::from_u128(0xa0f1);
+    const ANEVAR: Uuid = Uuid::from_u128(0xcce0);
+
+    async fn fixture() -> Option<AsyncPgConnection> {
+        let Some(url) = std::env::var("TEST_DATABASE_URL").ok() else {
+            eprintln!("SKIP: TEST_DATABASE_URL unset — alt join requests NOT verified");
+            return None;
+        };
+        let mut conn = AsyncPgConnection::establish(&url)
+            .await
+            .expect("TEST_DATABASE_URL is set but unreachable");
+        conn.begin_test_transaction().await.unwrap();
+        let schema = format!("t{}", Uuid::new_v4().simple());
+        conn.batch_execute(&format!(
+            "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema};"
+        ))
+        .await
+        .unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../migrations");
+        let mut dirs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("up.sql").exists())
+            .collect();
+        dirs.sort();
+        for d in dirs {
+            let sql = std::fs::read_to_string(d.join("up.sql")).unwrap();
+            conn.batch_execute(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+        }
+        conn.batch_execute(&format!(
+            "INSERT INTO users (id, secret_id, data) VALUES
+                 ('{GM}', gen_random_uuid(), '{{}}'), ('{ACCOUNT}', gen_random_uuid(), '{{}}');
+             INSERT INTO characters (id, user_id, character, data, source_alt_uuid) VALUES
+                 ('{GM_CHAR}', '{GM}', '{{\"name\":\"Sheogorath\",\"level\":90}}', '{{}}', NULL),
+                 ('{CHARACTER}', '{ACCOUNT}', '{{\"name\":\"Óðinn\",\"level\":89}}', '{{}}', '{ODINN}');
+             INSERT INTO character_versions (id, character_id, user_id, source_alt_uuid, name,
+                                             level, \"character\", data, inventory, wallet,
+                                             server_state, reason, saved_at)
+                 VALUES (gen_random_uuid(), '{CHARACTER}', '{ACCOUNT}', '{ANEVAR}', 'Anevar', 55,
+                         '{{\"name\":\"Anevar\",\"level\":55}}', '{{}}', '{{}}', '[]', '{{}}',
+                         'switch', 1);
+             INSERT INTO guilds (id, name, tag_id, guild_type) VALUES ('{G}', 'SØVNGÅRD', '0001', 'APPLY_ONLY');
+             INSERT INTO guild_members (guild_id, user_id, character_id, rank, join_date) VALUES
+                 ('{G}', '{GM}', '{GM_CHAR}', 'GRANDMASTER', 1),
+                 ('{G}', '{ACCOUNT}', '{CHARACTER}', 'MEMBER', 2);
+             INSERT INTO guild_applications (guild_id, user_id, character_id, state,
+                                             creation_time, alt_key)
+                 VALUES ('{G}', '{ACCOUNT}', '{CHARACTER}', 'APPLIED', 10, '{ANEVAR}');"
+        ))
+        .await
+        .unwrap();
+        Some(conn)
+    }
+
+    async fn application(c: &mut AsyncPgConnection) -> Option<GuildApplicationRow> {
+        find_application(c, G, ACCOUNT, ANEVAR).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn it_is_listed_under_the_alts_member_id_not_the_played_alts() {
+        let Some(mut c) = fixture().await else {
+            return;
+        };
+        let row = application(&mut c).await.expect("Anevar's request");
+        let (uid, cid) = application_wire_ids(&mut c, &row).await.unwrap();
+        let member = alt_member_id(&mut c, ACCOUNT, ANEVAR, None).await.unwrap();
+        assert_eq!((uid, cid), (member, member));
+        assert_ne!(
+            uid, ACCOUNT,
+            "the account id is Óðinn, who is already a member"
+        );
+        assert_eq!(
+            resolve_applicant(&mut c, uid).await.unwrap(),
+            Some((ACCOUNT, ANEVAR)),
+            "the id the leader approves comes back to Anevar"
+        );
+    }
+
+    #[tokio::test]
+    async fn approving_it_seats_the_alt_beside_the_played_alt() {
+        let Some(mut c) = fixture().await else {
+            return;
+        };
+        seat_applicant(&mut c, G, GM, GM_CHAR, ACCOUNT, Some(ANEVAR))
+            .await
+            .expect("approval");
+        assert!(
+            application(&mut c).await.is_none(),
+            "the request is decided"
+        );
+        let members = load_members(&mut c, G).await.unwrap();
+        assert_eq!(members.len(), 3, "GM, Óðinn and now Anevar");
+        assert!(
+            members
+                .iter()
+                .any(|m| m.alt_seat && m.alt_key == Some(ANEVAR)),
+            "Anevar holds an alt seat"
+        );
+        assert!(
+            find_membership(&mut c, ACCOUNT).await.unwrap().is_some(),
+            "Óðinn keeps his seat"
+        );
+        // Approving again finds nothing to approve.
+        let again = seat_applicant(&mut c, G, GM, GM_CHAR, ACCOUNT, Some(ANEVAR)).await;
+        assert!(again.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_played_alt_may_ask_elsewhere_while_another_alts_request_waits() {
+        let Some(mut c) = fixture().await else {
+            return;
+        };
+        assert!(
+            !has_any_application(&mut c, ACCOUNT).await.unwrap(),
+            "Anevar's request is not Óðinn's"
+        );
+        c.batch_execute(&format!(
+            "INSERT INTO guild_applications (guild_id, user_id, character_id, state,
+                                             creation_time, alt_key)
+                 VALUES ('other', '{ACCOUNT}', '{CHARACTER}', 'APPLIED', 11, '{ODINN}')"
+        ))
+        .await
+        .unwrap();
+        assert!(has_any_application(&mut c, ACCOUNT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn denying_it_names_the_alt_on_the_board() {
+        let Some(mut c) = fixture().await else {
+            return;
+        };
+        reject_applicant(&mut c, G, GM, GM_CHAR, ACCOUNT, Some(ANEVAR))
+            .await
+            .expect("denial");
+        assert!(application(&mut c).await.is_none());
+        let member = alt_member_id(&mut c, ACCOUNT, ANEVAR, None).await.unwrap();
+        let all = MessageQuery {
+            oldest_creation_time: None,
+            newest_creation_time: None,
+        };
+        let board = message_board(&mut c, G, &all).await.unwrap();
+        let deny = board.iter().find(|m| m.message_type == "DENY").unwrap();
+        assert_eq!(deny.type_specific_data["deniedUserId"], json!(member));
     }
 }

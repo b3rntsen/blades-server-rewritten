@@ -324,6 +324,8 @@ async fn main() -> Result<()> {
             authored_announcements::ensure_table(&db_pool).await;
             // Guild exchange requests are keyed by alt (#667); same reason.
             guild::ensure_exchange_alt_column(&db_pool).await;
+            // Join requests are keyed by alt (#832); same reason.
+            guild::ensure_applications_by_alt(&db_pool).await;
             // The durable per-day activity record (player-analysis dashboard).
             player_activity::ensure_table(&db_pool).await;
 
