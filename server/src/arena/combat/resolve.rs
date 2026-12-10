@@ -3689,15 +3689,12 @@ fn apply_caster_begin_effects(
                 super::perks::fighter_health_is_critical(&combat.fighters[caster]),
             );
             let bonus = bonus * eff * eff;
-            let window = super::interrupts::maneuver_timing(
+            // An interrupt cuts this entry short (`interrupts::end_executions`).
+            let window = super::interrupts::bonus_resistance_window_secs(
                 ability_uuid,
                 level,
                 super::interrupts::timing_weapon(&combat.fighters[caster]),
-            )
-            .map(|t| t.end)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0)
-            .max(super::perks::ABILITY_USE_MIN_WINDOW_SECS);
+            );
             let expires = now + Duration::from_secs_f32(window);
             combat.fighters[caster]
                 .transient_all_resistance
@@ -16597,6 +16594,123 @@ mod shipped_effects_tests {
         );
     }
 
+    /// Report #761, the four wielding configurations with real templates: the hit is
+    /// `base_in_hand + bonusDamage × grip (+ class perk)`, where `base_in_hand` is the
+    /// template's `baseTwoHandedDamage` without a shield, and the grip is 0.5 for
+    /// Light, 0.5 for Versatile with a shield, 1.0 for Versatile without one and 1.0
+    /// for Heavy (`ResolveManeuverDamage@0x1bd2d88`). The weapon keeps its class, so
+    /// Armsman pays a two-handed longsword too. Unarmoured target, no chain.
+    #[test]
+    fn power_family_damage_per_wielding_configuration() {
+        let dagger =
+            super::super::gamedata::weapon("6dcd49db-7b92-4f34-9d29-e2c535bede2b").unwrap();
+        let longsword =
+            super::super::gamedata::weapon("68577fab-83f5-4bd1-983c-f396963ac14b").unwrap();
+        let greatsword =
+            super::super::gamedata::weapon("652a5ecf-56f5-4782-b1be-f70622fa1a52").unwrap();
+        assert_eq!(
+            (
+                dagger.base_damage,
+                longsword.base_damage,
+                longsword.base_two_handed_damage
+            ),
+            (99.0, 132.0, 151.8)
+        );
+        assert_eq!(greatsword.base_two_handed_damage, 165.0);
+
+        let loss =
+            |editor: &str, rank: u8, weight: Weight, shield: bool, base: f32, armsman: f32| {
+                let now = Instant::now();
+                let mut c = combat2(now);
+                physical_weapon(&mut c, weight, shield, base);
+                c.fighters[0].loadout.perks.weapon_damage[Weight::Versatile as usize] = armsman;
+                c.fighters[1].max_health = 10_000;
+                c.fighters[1].health = 10_000;
+                let uuid = equip(&mut c, editor);
+                c.fighters[0].loadout.abilities.last_mut().unwrap().level = rank;
+                let mut out = cast_equipped(&mut c, uuid, now);
+                out.extend(land_due_impacts(&mut c, now + Duration::from_secs(2)));
+                assert!(op50_count(&out) > 0, "{editor} must land");
+                (10_000 - c.fighters[1].health) as f32
+            };
+        let close = |got: f32, want: f32, what: &str| {
+            assert!(
+                (got - want).abs() <= 1.0,
+                "{what}: got {got}, want {want:.2}"
+            );
+        };
+
+        // Power Attack rank 6: bonusDamage 255.34.
+        close(
+            loss("PowerAttack", 6, Weight::Light, false, 99.0, 0.0),
+            99.0 + 127.67,
+            "dagger",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Versatile, true, 132.0, 0.0),
+            132.0 + 127.67,
+            "sword+shield",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Versatile, false, 151.8, 0.0),
+            151.8 + 255.34,
+            "sword 2H",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Heavy, false, 165.0, 0.0),
+            165.0 + 255.34,
+            "greatsword",
+        );
+        // Skullcrusher rank 5 (224.59), Guardbreaker rank 3 (188.13): same grip rule.
+        close(
+            loss("Skullcrusher", 5, Weight::Versatile, true, 132.0, 0.0),
+            132.0 + 112.295,
+            "SC 1H",
+        );
+        close(
+            loss("Skullcrusher", 5, Weight::Versatile, false, 151.8, 0.0),
+            151.8 + 224.59,
+            "SC 2H",
+        );
+        close(
+            loss("Guardbreaker", 3, Weight::Versatile, true, 132.0, 0.0),
+            132.0 + 94.065,
+            "GB 1H",
+        );
+        close(
+            loss("Guardbreaker", 3, Weight::Versatile, false, 151.8, 0.0),
+            151.8 + 188.13,
+            "GB 2H",
+        );
+        // Indomitable Smash ships bonusDamage 0: the weapon hit alone, either grip.
+        close(
+            loss("IndomitableSmash", 2, Weight::Versatile, true, 132.0, 0.0),
+            132.0,
+            "IS 1H",
+        );
+        close(
+            loss("IndomitableSmash", 2, Weight::Heavy, false, 165.0, 0.0),
+            165.0,
+            "IS heavy",
+        );
+        // Armsman (Versatile) on both grips, and never on a dagger.
+        close(
+            loss("PowerAttack", 6, Weight::Versatile, false, 151.8, 20.0),
+            151.8 + 255.34 + 20.0,
+            "Armsman 2H",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Versatile, true, 132.0, 20.0),
+            132.0 + 127.67 + 20.0,
+            "Armsman 1H",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Light, false, 99.0, 20.0),
+            99.0 + 127.67,
+            "Armsman dagger",
+        );
+    }
+
     #[test]
     fn quick_family_strikes_use_their_two_authored_impacts() {
         for editor in [
@@ -25849,6 +25963,42 @@ mod sprint1_integration_tests {
         let frame = messages::request_execute_ability(c.fighters[0].net_object_id, uuid);
         let ea = input::parse_execute_ability(&frame).expect("synthesised op37 must parse");
         resolve_ability_cast(c, 0, 1, &frame, &ea, at)
+    }
+
+    /// Report #761. Guardbreaker through the real cast path:
+    /// `AbilityDoGuardbreaker$$ApplyAdditionalEffects@0x1e956bc` staggers for
+    /// `_stunDuration` when the target `HasStatus(Blocking)` — an optimal ("high") and a
+    /// late ("low") guard alike — is not Absorbing, and took more than 1.0. An open
+    /// target is not stunned, and Reckless Fury refuses the stagger (`CanBeStaggered`).
+    #[test]
+    fn guardbreaker_stuns_optimal_and_low_guards_only() {
+        let uuid = uuid_of("Guardbreaker");
+        let run = |guard: Option<bool>, fury: bool| -> bool {
+            let now = Instant::now();
+            let mut c = fight(now);
+            c.fighters[0].loadout.abilities.push(EquippedAbility {
+                instance_uuid: uuid.to_string(),
+                level: 1,
+                tag: super::super::loadout::ability_tag_for_template(uuid),
+            });
+            if let Some(low) = guard {
+                raise_guard(&mut c, 1, now, low);
+            }
+            if fury {
+                c.fighters[1].reckless_fury_until = Some(now + secs(10.0));
+            }
+            let frame = messages::request_execute_ability(c.fighters[0].net_object_id, uuid);
+            let ea = input::parse_execute_ability(&frame).expect("op37 parses");
+            resolve_ability_cast(&mut c, 0, 1, &frame, &ea, now);
+            // Guardbreaker's hit: POWER_1H impact 0.779 s.
+            land_due_impacts(&mut c, now + secs(0.8));
+            drain_state_changes(&mut c, now + secs(0.8));
+            c.fighters[1].actor_state() == ActorStateType::Staggered
+        };
+        assert!(run(Some(false), false), "optimal guard: stunned");
+        assert!(run(Some(true), false), "low guard: stunned");
+        assert!(!run(None, false), "no guard: no stun");
+        assert!(!run(Some(false), true), "Reckless Fury: stagger refused");
     }
 
     /// `(source, flags)` of every op50 addressed to slot 1's avatar (viewer 0's copy).
