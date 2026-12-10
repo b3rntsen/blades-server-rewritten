@@ -28,7 +28,7 @@ hex = "0.4"
 replay = ["dep:rusqlite", "dep:base64"]
 
 [dependencies.rusqlite]
-version = "0.32"
+version = "0.43"
 features = ["bundled"]
 optional = true
 
