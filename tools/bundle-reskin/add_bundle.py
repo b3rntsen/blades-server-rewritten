@@ -106,7 +106,8 @@ class _Add(argparse.Action):
             parser.error("--add wants NAME=FILE, got %r" % value)
         ns.adds = (ns.adds or []) + [{"name": name, "file": path, "depends_on": [],
                                       "needed_by": [], "asset_paths": [],
-                                      "export_group": [], "export_group_like": []}]
+                                      "export_group": [], "export_group_like": [],
+                                      "no_asset_paths": []}]
 
 
 class _ForLastAdd(argparse.Action):
@@ -114,6 +115,13 @@ class _ForLastAdd(argparse.Action):
         if not ns.adds:
             parser.error("%s must follow the --add it belongs to" % option)
         ns.adds[-1][self.dest].append(value)
+
+
+class _ForLastAddFlag(argparse.Action):
+    def __call__(self, parser, ns, value, option=None):
+        if not ns.adds:
+            parser.error("%s must follow the --add it belongs to" % option)
+        ns.adds[-1][self.dest].append(True)
 
 
 def parse_args(argv):
@@ -139,6 +147,10 @@ def parse_args(argv):
     ap.add_argument("--asset-path", action=_ForLastAdd, dest="asset_paths", metavar="PATH",
                     help="asset path for the last --add's _ExtraData record (repeatable; "
                          "default: the bundle's own container paths)")
+    ap.add_argument("--no-asset-paths", action=_ForLastAddFlag, dest="no_asset_paths",
+                    nargs=0, help="the last --add's record lists NO asset paths (stock art "
+                    "bundles, *_sab, carry none: their assets are reached through the "
+                    "prefabs, and two clones of one art bundle would share every path)")
     ap.add_argument("--export-group", action=_ForLastAdd, dest="export_group", metavar="UID",
                     help="the last --add joins the _ExtraData export group with this 32-hex "
                          "Uid (repeatable)")
@@ -315,8 +327,11 @@ def build(args):
     records = []
     for n in order:
         a = added[n]
-        paths = a["asset_paths"] or container_paths(a["file"])
-        if not paths:
+        if a.get("no_asset_paths") and a["asset_paths"]:
+            raise SystemExit("%s: --no-asset-paths and --asset-path contradict" % n)
+        paths = ([] if a.get("no_asset_paths")
+                 else a["asset_paths"] or container_paths(a["file"]))
+        if not paths and not a.get("no_asset_paths"):
             print("  warning: %s exports no asset paths; its record lists none" % n)
         for p in paths:
             if p.lower() in taken:

@@ -676,6 +676,16 @@ class RealStockPair(unittest.TestCase):
         self.assertEqual(extra[6 + 16 * st.count:22 + 16 * st.count].hex(),
                          li["bundles"]["nb_test_addbundle"])
 
+    def test_no_asset_paths(self):
+        pack = os.path.join(self.tmp, "pack-nopaths")
+        run_tool("--manifest", str(self.manifest), "--extradata", str(self.extra),
+                 "--id", "nopaths", "--name", "x", "--out", pack,
+                 "--add", "nb_test_addbundle=" + self.new, "--no-asset-paths",
+                 "--needed-by", "kit_mainmenu_sab")
+        _, li = load_pack(pack)
+        ly = apc.parse_extradata(li["extra"])
+        self.assertEqual(apc.parse_record(li["extra"], *ly.records[-1])[3], [])
+
     def test_export_group_by_uid(self):
         st = apc.parse_extradata(self.stock_e)
         uid = apc.parse_export_groups(self.stock_e, st)[3][0].hex()
