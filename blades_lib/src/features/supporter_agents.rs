@@ -22,7 +22,7 @@
 //!
 //! Every write records what it removed (the whole item, verbatim) and what it
 //! paid into the character, so the most recent action can be undone for
-//! [`UNDO_WINDOW_MS`]. Undo is all-or-nothing and is refused rather than guessed
+//! [`UNDO_WINDOW_MS`] (a salvage for [`SALVAGE_UNDO_WINDOW_MS`]). Undo is all-or-nothing and is refused rather than guessed
 //! when the character no longer holds what the action gave it (gold or materials
 //! already spent, an item already bought back in the game).
 //!
@@ -42,13 +42,28 @@ use crate::features::merchant::{self, MerchantWindow, SellPrices};
 use crate::features::salvage;
 use crate::user_data::{CompleteInventory, CompleteWallet, InventoryChangeTracker, Item};
 
-/// How long the most recent agent action stays undoable.
+/// How long the most recent agent sale or purchase stays undoable.
 ///
 /// The game's own buyback lasts 5 minutes ([`merchant::BUYBACK_MS`]); an agent
 /// works on many items at once from a web page, so the safety net is longer. Undo
 /// gives back exactly what the action took and takes back exactly what it gave, so
-/// it cannot make anything; see the module docs for the salvage caveat.
+/// it cannot make anything.
 pub const UNDO_WINDOW_MS: i64 = 60 * 60 * 1000;
+
+/// How long an agent SALVAGE stays undoable: the game's own buyback window
+/// (owner decision d205). Salvage yields are random; a long undo would let a
+/// player undo and salvage the same item again in the game for a second roll.
+/// Five minutes, as for the merchant's buyback, keeps that to what the game
+/// itself allows.
+pub const SALVAGE_UNDO_WINDOW_MS: i64 = merchant::BUYBACK_MS;
+
+/// The undo window for an action of this kind.
+pub fn undo_window_ms(kind: AgentActionKind) -> i64 {
+    match kind {
+        AgentActionKind::Salvage => SALVAGE_UNDO_WINDOW_MS,
+        _ => UNDO_WINDOW_MS,
+    }
+}
 
 /// Request ids remembered for idempotency (a retried POST returns the first
 /// answer instead of acting twice).
@@ -194,7 +209,7 @@ impl AgentAction {
     }
 
     pub fn undoable_until(&self) -> i64 {
-        self.at_ms + UNDO_WINDOW_MS
+        self.at_ms + undo_window_ms(self.kind)
     }
 }
 
@@ -1270,6 +1285,24 @@ mod tests {
             1_000 + UNDO_WINDOW_MS + 1,
         );
         assert!(matches!(r, Err(UndoRefusal::TooOld { .. })));
+    }
+
+    #[test]
+    fn a_salvage_is_undoable_only_for_the_games_buyback_window() {
+        let mut i = inv(0, 0);
+        let mut wallet = CompleteWallet::default();
+        let mut shops = HashMap::new();
+        let mut tracker = InventoryChangeTracker::default();
+        let mut a = action();
+        a.kind = AgentActionKind::Salvage;
+        assert_eq!(SALVAGE_UNDO_WINDOW_MS, 5 * 60 * 1000);
+        assert_eq!(a.undoable_until(), 1_000 + SALVAGE_UNDO_WINDOW_MS);
+        let late = undo(&mut a, &mut i, &mut wallet, &mut shops, &mut HashMap::new(), &mut tracker, 1_000 + SALVAGE_UNDO_WINDOW_MS + 1);
+        assert_eq!(late, Err(UndoRefusal::TooOld { until_ms: 1_000 + SALVAGE_UNDO_WINDOW_MS }));
+        assert!(undo(&mut a, &mut i, &mut wallet, &mut shops, &mut HashMap::new(), &mut tracker, 1_000 + SALVAGE_UNDO_WINDOW_MS).is_ok());
+        // A sale keeps the hour.
+        let sale = action();
+        assert_eq!(sale.undoable_until(), 1_000 + UNDO_WINDOW_MS);
     }
 
     #[test]

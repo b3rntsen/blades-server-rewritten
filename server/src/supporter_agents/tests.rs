@@ -541,6 +541,23 @@ async fn supporter_agents_salvage_uses_the_game_table_and_undo_cannot_reroll() {
     // Salvaging the same items again yields exactly the same.
     let req2 = sell_req(vec![exp(saber(0), SABER), exp(saber(1), SABER)], vec![]);
     let second = salvage_core(&mut conn, &g, &req2, NOW + 2).await.unwrap();
+    assert_eq!(
+        second.undoable_until_ms,
+        NOW + 2 + agents::SALVAGE_UNDO_WINDOW_MS,
+        "a salvage is undoable for the game's 5-minute buyback window only"
+    );
+    let late = undo_core(
+        &mut conn,
+        &UndoRequest {
+            user_id: USER,
+            character_id: CHAR,
+            action_id: second.action.id,
+        },
+        NOW + 2 + agents::SALVAGE_UNDO_WINDOW_MS + 1,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal(late)["reason"], "tooOld");
     let got2: Vec<(Uuid, u64)> = second
         .received
         .unwrap()

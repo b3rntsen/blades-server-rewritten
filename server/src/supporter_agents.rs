@@ -460,6 +460,7 @@ struct StateResponse {
     last_action: Option<LastActionWire>,
     history: Vec<agents::AgentActionSummary>,
     undo_window_ms: i64,
+    salvage_undo_window_ms: i64,
     game_open_grace_secs: u64,
 }
 
@@ -645,6 +646,7 @@ fn build_state(
             .cloned()
             .collect(),
         undo_window_ms: agents::UNDO_WINDOW_MS,
+        salvage_undo_window_ms: agents::SALVAGE_UNDO_WINDOW_MS,
         game_open_grace_secs: GAME_OPEN_GRACE_SECS,
     }
 }
@@ -823,7 +825,7 @@ fn replayed(entry: &CharacterDbEntryShop, request_id: Uuid) -> Option<ActionResp
     let st = &entry.server_state.0.supporter_agents;
     st.replay(request_id).map(|s| ActionResponse {
         action: s.clone(),
-        undoable_until_ms: s.at_ms + agents::UNDO_WINDOW_MS,
+        undoable_until_ms: s.at_ms + agents::undo_window_ms(s.kind),
         replayed: true,
         gold: entry.wallet.0.balance(GOLD),
         lines: None,
