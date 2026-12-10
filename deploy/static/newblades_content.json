@@ -24,7 +24,8 @@
         {
           "templateId": "d63185ce-5616-4eec-aa56-e9be159ca82a",
           "baseTemplateId": "b0af182d-d15f-4fed-8be5-b09a3ee02eb2",
-          "name": "Flappety's Dragonbone Cuirass"
+          "name": "Flappety's Dragonbone Cuirass",
+          "showToOthersAsBase": false
         }
       ]
     }
