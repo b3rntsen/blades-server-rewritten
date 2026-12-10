@@ -3029,12 +3029,9 @@ mod tests {
             shipped.tuning.double_ravage_pity.tries["shield:arcane2"],
             49
         );
-        // HauDrauf's rule (#645): Arcane II WEAPONS draw the enchant the pair is due on
-        // from 45..=55 instead (overriding the 49 above); shields keep the fixed 50th.
-        assert_eq!(
-            shipped.tuning.double_ravage_pity.pity_at_range,
-            [("arcane2".to_string(), [45, 55])].into()
-        );
+        // #645 drew the Arcane II weapon enchant from 45..=55; #493 (2026-12-04) put
+        // them back on the fixed 50th, so no class draws.
+        assert!(shipped.tuning.double_ravage_pity.pity_at_range.is_empty());
         // Every table is covered by a rule, so editing the file reaches every type.
         for (i, t) in shipped.secondary_tables.iter().enumerate() {
             assert!(
@@ -6202,11 +6199,13 @@ mod tests {
                 [("normal".to_string(), 7)].into(),
                 "arcane2 cleared, the other class untouched"
             );
-            // #645: the Arcane II weapon class drew its point on this enchant and drew
-            // again on the hit; both persist in server_state, within 45..=55.
-            let d = row.server_state.0.enchant_pity_draws["arcane2"];
-            assert_eq!(d.draws, 2, "{d:?}");
-            assert!((45..=55).contains(&d.at), "{d:?}");
+            // #493 (2026-12-04): Arcane II weapons are on the fixed 50th enchant again,
+            // so nothing is drawn (the #645 range is out of the shipped file).
+            assert!(
+                row.server_state.0.enchant_pity_draws.is_empty(),
+                "{:?}",
+                row.server_state.0.enchant_pity_draws
+            );
         }
 
         /// Starts an enchant on the seeded item, then makes the item in the smithy an
