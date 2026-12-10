@@ -103,6 +103,12 @@ fn recipe_for_template(item_template_id: &Uuid) -> Option<&'static SalvageRecipe
         .and_then(|rid| table().recipes.get(rid))
 }
 
+/// The APK recipe that salvages an item of this template, if there is one. An
+/// item without one salvages to nothing in the game.
+pub fn recipe_for_item(item_template_id: &Uuid) -> Option<&'static SalvageRecipe> {
+    recipe_for_template(item_template_id)
+}
+
 /// The recipe to salvage this item with: the one the client named, unless it is for a
 /// different item (then the item's own recipe wins — the yield follows the item, not the
 /// request).

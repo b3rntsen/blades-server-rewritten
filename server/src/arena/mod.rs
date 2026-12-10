@@ -15,6 +15,7 @@ pub mod cups_rule;
 /// its two routes from `main.rs` / leaving `ARENA_DEBUG_TOKEN`+`ARENA_IMPORT_TOKEN` unset.
 pub mod debug_inject;
 pub mod enet_host;
+pub mod fair_play;
 pub mod fight_ai;
 pub mod gear_calc;
 pub mod hide_guffaw;
@@ -24,6 +25,7 @@ pub mod match_registry;
 pub mod matchmaker;
 pub mod matchmaking;
 pub mod monthly_matches;
+pub mod player_analysis;
 pub mod presence;
 pub mod promotion_gem_backfill;
 pub mod pvp_tuning;

@@ -1644,6 +1644,10 @@ impl MatchInstance {
                                 f.force_actor_state(super::state::ActorStateType::Emote, now);
                             }
                             out.extend(resolve::drain_state_changes(&mut self.combat, now));
+                            // Refill the pools now, as retail did (~4 s after the death),
+                            // so the pre-round card is drawn at full health (#702).
+                            self.combat.refill_pools_for_interround();
+                            self.broadcast_current_stats(&mut out);
                         }
                         self.broadcast_match_state(&mut out, state, timeout);
                         // Every inter-round op55 is PAIRED with an op79
@@ -5106,8 +5110,12 @@ pub(in crate::arena::combat) mod tests {
             let obj = m.combat.fighters[slot].net_object_id as i64;
             let opp = m.combat.fighters[slot].arena_target;
             let expected = m.combat.fighters[opp].packed_stats();
+            // The LAST op65 for this avatar: the pools are now announced twice between
+            // rounds (refilled at ChooseLoadout, #702, and again at the InRound reset,
+            // which bumps the sequence id), and `expected` is read after the reset.
             let (_, other) = seen
                 .iter()
+                .rev()
                 .find(|(o, _)| *o == obj)
                 .unwrap_or_else(|| panic!("no op65 named slot {slot} (obj {obj})"));
             let (h, s, mg, _) = PackedStats::unpack(*other);
@@ -5136,6 +5144,58 @@ pub(in crate::arena::combat) mod tests {
     /// SynchronizingLoadout fallback. Relaying in both places rebuilt each opponent twice
     /// while round 2 was opening. Keep the fallback for a missing op36, but share an
     /// exactly-once ledger between both paths.
+    /// Report #702: the round-2 pre-round card showed the loser's critical-health
+    /// resistances (Physical Mercy) as RESIST, because we refilled the pools only at
+    /// `InRound` — after the card. Retail refilled them ~4 s after the death, at the
+    /// `ChooseLoadout` beat (s615: op29 21:01:44, full-pool op65 21:01:48). The loser's
+    /// full-health op65 must go out before `OpponentShowcase`, and the server must hold
+    /// the loser at full health while the card is up.
+    #[test]
+    fn report_702_pools_refill_before_the_pre_round_card() {
+        let (mut m, t) = profiled_live_inst();
+        let (_death, t) = swing_until_death(&mut m, 0, t);
+        assert_eq!(m.phase(), FlowState::NextState);
+        assert!(
+            m.combat.fighters[1].is_dead(),
+            "precondition: slot 1 lost round 1"
+        );
+        let loser_obj = m.combat.fighters[1].net_object_id as i64;
+
+        // Walk to just past OpponentShowcase and check the server state there.
+        let mut log = Vec::new();
+        let mut showcase_at = None;
+        for i in 1..=600u32 {
+            let elapsed = Duration::from_millis(100) * i;
+            for (viewer, b) in m.on_tick(2, t + elapsed) {
+                if let Some(f) = classify_interround(&b) {
+                    let is_showcase = matches!(
+                        f,
+                        InterRoundFrame::MatchState(s, _) if s == MatchState::OpponentShowcase as u8
+                    );
+                    if is_showcase && showcase_at.is_none() {
+                        showcase_at = Some(elapsed);
+                        let (hp, max) =
+                            (m.combat.fighters[1].health, m.combat.fighters[1].max_health);
+                        assert_eq!(hp, max, "the loser is at full health while the card is up");
+                    }
+                    log.push((viewer, f, elapsed));
+                }
+            }
+            if showcase_at.is_some() {
+                break;
+            }
+        }
+        let showcase_at = showcase_at.expect("OpponentShowcase was announced");
+        let full_hp_announced = log.iter().any(|(_, f, at)| {
+            *at < showcase_at
+                && matches!(f, InterRoundFrame::Stats(obj, hp) if *obj == loser_obj && *hp > 0)
+        });
+        assert!(
+            full_hp_announced,
+            "a full-pool op65 for the loser must precede OpponentShowcase: {log:?}"
+        );
+    }
+
     #[test]
     fn between_rounds_rebroadcasts_each_opponent_profile_exactly_once() {
         let (mut m, t) = profiled_live_inst();

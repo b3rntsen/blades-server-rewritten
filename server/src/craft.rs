@@ -2986,52 +2986,50 @@ mod tests {
             );
             assert_eq!(shipped.roll_count_odds(t, Some(2)), [0.0, 0.0, 1.0]);
         }
-        // The Arcane I timers follow their P(2) the same way: 1 / (P2 x pair).
+        // The pre-#513 fixed thresholds stay as the fallback (`tries`), still following
+        // their P(2): 1 / (P2 x 2 x 0.07^2 / 0.93).
         let weapon_table = shipped.table_for(&uuid(MADNESS_BATTLEAXE)).unwrap();
-        for (class, table, pair) in [
-            ("arcane1", weapon_table, 2.0 * 0.07 * 0.07 / 0.93),
-            ("shield:arcane1", shield, 2.0 * 0.16 * 0.16 / 0.84),
-        ] {
-            let expected = 1.0 / (shipped.roll_count_odds(table, Some(1))[2] * pair);
-            let tries = shipped.tuning.double_ravage_pity.tries[class] as f64;
-            assert!(
-                (tries - expected).abs() < 1.0,
-                "{class} tries {tries} vs expected {expected:.1}"
-            );
-        }
-        assert_eq!(shipped.tuning.double_ravage_pity.tries["arcane1"], 190);
-        assert_eq!(
-            shipped.tuning.double_ravage_pity.tries["shield:arcane1"],
-            33
+        let pair = 2.0 * 0.07 * 0.07 / 0.93;
+        let expected = 1.0 / (shipped.roll_count_odds(weapon_table, Some(1))[2] * pair);
+        let tries = shipped.tuning.double_ravage_pity.tries["arcane1"] as f64;
+        assert!(
+            (tries - expected).abs() < 1.0,
+            "arcane1 tries {tries} vs expected {expected:.1}"
         );
-        // The pity threshold follows the shipped weapon P(2): 1 / (P2 x 2 x 0.07^2 / 0.93).
         let p2 = odds(&shipped, MADNESS_BATTLEAXE)[2];
-        let expected = 1.0 / (p2 * 2.0 * 0.07 * 0.07 / 0.93);
+        let expected = 1.0 / (p2 * pair);
         let normal = shipped.tuning.double_ravage_pity.tries["normal"] as f64;
         assert!(
             (normal - expected).abs() < 1.0,
             "normal tries {normal} vs expected {expected:.1}"
         );
-        // Shields like weapons (#493): a plain shield gets the shield Ravage pair after
-        // its expected tries, 1 / (P2 x 2 x 0.16^2 / 0.84), with the shipped shield P2.
-        let sp2 = shipped.count_odds_for(shield)[2];
-        let expected = 1.0 / (sp2 * 2.0 * 0.16 * 0.16 / 0.84);
-        let shield_normal = shipped.tuning.double_ravage_pity.tries["shield:normal"] as f64;
-        assert!(
-            (shield_normal - expected).abs() < 1.0,
-            "shield:normal tries {shield_normal} vs expected {expected:.1}"
-        );
         assert!(shipped.tuning.double_ravage_pity.enabled);
-        // HauDrauf's rule (#463): weapons and shields with two guaranteed enchants get
-        // the pair on the 50th in a row without it.
         assert_eq!(shipped.tuning.double_ravage_pity.tries["arcane2"], 49);
+        // HauDrauf's rule (#513, 2026-12-10): rotating counters for every weapon class,
+        // and no shield counter at all.
         assert_eq!(
-            shipped.tuning.double_ravage_pity.tries["shield:arcane2"],
-            49
+            shipped.tuning.double_ravage_pity.pity_at_range,
+            [
+                ("arcane1".to_string(), [170, 175]),
+                ("arcane2".to_string(), [50, 55]),
+                ("normal".to_string(), [350, 355]),
+            ]
+            .into()
         );
-        // #645 drew the Arcane II weapon enchant from 45..=55; #493 (2026-12-04) put
-        // them back on the fixed 50th, so no class draws.
-        assert!(shipped.tuning.double_ravage_pity.pity_at_range.is_empty());
+        assert!(
+            !shipped
+                .tuning
+                .double_ravage_pity
+                .tries
+                .keys()
+                .chain(shipped.tuning.double_ravage_pity.pity_at_range.keys())
+                .any(|k| k.starts_with("shield:")),
+            "shields have no counter"
+        );
+        // Arcane I shields roll two secondaries half the time, like Arcane I weapons,
+        // against Arcane II's fixed two (a worse chance of the pair, as on weapons).
+        assert_eq!(shipped.roll_count_odds(shield, Some(1))[2], 0.5);
+        assert_eq!(shipped.roll_count_odds(shield, Some(2))[2], 1.0);
         // Every table is covered by a rule, so editing the file reaches every type.
         for (i, t) in shipped.secondary_tables.iter().enumerate() {
             assert!(
@@ -6199,13 +6197,12 @@ mod tests {
                 [("normal".to_string(), 7)].into(),
                 "arcane2 cleared, the other class untouched"
             );
-            // #493 (2026-12-04): Arcane II weapons are on the fixed 50th enchant again,
-            // so nothing is drawn (the #645 range is out of the shipped file).
-            assert!(
-                row.server_state.0.enchant_pity_draws.is_empty(),
-                "{:?}",
-                row.server_state.0.enchant_pity_draws
-            );
+            // #513 (2026-12-10): Arcane II weapons are on a rotating 50..=55 counter.
+            // The character had no drawn point, drew one (draw 1), was already past it
+            // with 95 kept misses, so the pair was forced and the next point drawn.
+            let d = row.server_state.0.enchant_pity_draws["arcane2"];
+            assert_eq!(d.draws, 2, "{d:?}");
+            assert!((50..=55).contains(&d.at), "{d:?}");
         }
 
         /// Starts an enchant on the seeded item, then makes the item in the smithy an

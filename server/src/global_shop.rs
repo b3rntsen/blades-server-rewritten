@@ -2051,10 +2051,32 @@ pub(crate) fn purchase_reward(
             roll_nonce,
         )
     };
-    match captured_grant_for_product(static_data, product_id) {
+    let mut reward = match captured_grant_for_product(static_data, product_id) {
         Some(r) if !rolls_jewelry_per_purchase(static_data, items, product_id) => Some(r.clone()),
         Some(r) => Some(rolled().unwrap_or_else(|| r.clone())),
         None => rolled(),
+    };
+    if let Some(r) = reward.as_mut() {
+        add_grant_extra_enchanting(r);
+    }
+    reward
+}
+
+/// Give every ready-made weapon in `reward` the extra ENCHANTING a rule grants it
+/// (#494, see [`crate::fixed_templates::grant_extra_enchanting`]), once.
+///
+/// Done here, on whatever `purchase_reward` resolved, because the captured
+/// retail grant wins over the APK contents: Witsplinter's offer has one, so the
+/// rule — applied only while building from the contents — never reached a
+/// single purchase (#824).
+fn add_grant_extra_enchanting(reward: &mut RewardGrant) {
+    for granted in &mut reward.items {
+        let item = &mut granted.item;
+        for extra in crate::fixed_templates::grant_extra_enchanting(item.item_template_id) {
+            if !item.properties.enchanting.iter().any(|p| p.id == extra.id) {
+                item.properties.enchanting.push(extra);
+            }
+        }
     }
 }
 
@@ -7993,5 +8015,106 @@ mod report700_sigil_rotation {
         assert!(found);
         assert!(level_gate_admits(offer_level_gate(FROST_GLADIATOR_AXE), 35));
         assert!(!level_gate_admits(offer_level_gate(BARIDANS_AXE), 25));
+    }
+}
+
+#[cfg(test)]
+mod report824_witsplinter_purchase {
+    use super::*;
+    use crate::enchant_pity::RAVAGE_STAMINA;
+
+    /// `SigilShop_Ultimate_Witsplinter`, the only catalogue product selling it.
+    const WITSPLINTER_OFFER: &str = "00a7ea9f-d096-414e-a904-49db79bb9eb6";
+    const WITSPLINTER: Uuid = Uuid::from_u128(0x3d9627f1_81db_496e_8769_6e545d779fa3);
+    /// The reporter's character.
+    const HAUDRAUF: Uuid = Uuid::from_u128(0x489620db_7f90_4a03_bb7c_f7e92a9c73cb);
+
+    fn sd() -> blades_lib::static_data::StaticData {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
+        crate::static_loader::load(&dir)
+    }
+
+    /// The reported purchase, end to end through what the live shop does now:
+    /// the #746 per-level rotation lists the offer on some day inside a level
+    /// gate, and `purchase_global_shop` pays `purchase_reward` for it. The offer
+    /// has a captured retail grant, which wins over the APK contents, so the
+    /// #494 Ravage Stamina never reached a purchase.
+    #[test]
+    fn a_witsplinter_bought_from_the_rotated_sigil_shop_has_ravage_stamina() {
+        let sd = sd();
+        let offer = Uuid::parse_str(WITSPLINTER_OFFER).unwrap();
+        // The live catalogue sells it: find a rotation day it is on sale.
+        let pool = sigil_pool(&sd);
+        let today = (1_796_832_000 - SIGIL_ROTATION_EPOCH).div_euclid(DAY);
+        let day = (today..today + 60)
+            .find(|d| sigil_rotation_day(&pool, *d).contains(&WITSPLINTER_OFFER))
+            .expect("Witsplinter is in the #746 rotation");
+        let now = SIGIL_ROTATION_EPOCH + day * DAY + 4 * 3_600;
+        let cat = catalog_with_switches(
+            &sd,
+            now,
+            ONE_DAY_WINDOWS_440,
+            STORE_CHESTS_NO_COUNTDOWN_507,
+            true,
+        );
+        let entry = &cat["globalShopOverrides"][WITSPLINTER_OFFER];
+        assert_eq!(entry["isActive"].as_bool(), Some(true));
+        assert!(window_of(entry).is_some_and(|(s, e)| s <= now && now <= e));
+        // Its level variant: the gate the client lists it under.
+        let gate = offer_level_gate(WITSPLINTER_OFFER);
+        assert_ne!(gate, (0, 0), "the Ultimate offer is level-gated");
+
+        // The path this purchase takes is the captured grant, not the contents.
+        assert!(captured_grant_for_product(&sd, offer).is_some());
+        assert!(!rolls_jewelry_per_purchase(&sd, item_table(), offer));
+
+        for n in 0..3 {
+            let r = purchase_reward(
+                &sd,
+                &repair_data(),
+                item_table(),
+                offer,
+                purchase_roll_nonce(n, HAUDRAUF, None),
+            )
+            .expect("the offer is deliverable");
+            assert_eq!(r.items.len(), 1);
+            let item = &r.items[0].item;
+            assert_eq!(item.item_template_id, WITSPLINTER);
+            assert_eq!(
+                item.properties.enchanting,
+                vec![blades_lib::user_data::ItemSingleProperty {
+                    id: RAVAGE_STAMINA,
+                    tier: 10
+                }],
+                "purchase {n}"
+            );
+        }
+    }
+
+    /// Control: the rule is Witsplinter's alone. Every other captured grant is
+    /// paid with exactly the enchantments it was captured with.
+    #[test]
+    fn no_other_captured_grant_gains_an_enchantment() {
+        let sd = sd();
+        let mut checked = 0;
+        for (id, captured) in &sd.global_shop_grants {
+            if id.to_string() == WITSPLINTER_OFFER
+                || rolls_jewelry_per_purchase(&sd, item_table(), *id)
+            {
+                continue;
+            }
+            let Some(paid) = purchase_reward(&sd, &repair_data(), item_table(), *id, 1) else {
+                continue;
+            };
+            let ench = |r: &RewardGrant| -> Vec<_> {
+                r.items
+                    .iter()
+                    .map(|i| i.item.properties.enchanting.clone())
+                    .collect()
+            };
+            assert_eq!(ench(&paid), ench(captured), "{id}");
+            checked += 1;
+        }
+        assert!(checked > 50, "only {checked} captured grants compared");
     }
 }

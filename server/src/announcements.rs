@@ -153,6 +153,15 @@ pub async fn get_announcements(
         }
     }
 
+    // Announcements authored on the website (/admin/announcements): news, event
+    // reminders, live arena status. Only the schedule lives here; copy and art
+    // are served by the website under the `news/` namespace. A failure (the
+    // table not yet created) costs only these banners, never the feed.
+    match crate::authored_announcements::live(&mut conn, now).await {
+        Ok(authored) => announcements.extend(authored),
+        Err(e) => log::warn!("announcements: authored announcements unavailable: {e}"),
+    }
+
     // Last, and for every source at once: put the asset on a host the client can
     // actually resolve. Done here rather than at each `push` so a new kind of
     // announcement cannot be added on an unreachable host by omission.

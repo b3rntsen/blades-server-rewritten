@@ -30,6 +30,11 @@ pub struct Session {
     pub authenticated_at_unix: u64,
     // incremented each (connected) request by the middleware
     pub request_count: AtomicU64,
+    /// Unix seconds of the last request made with this session, stamped by the same
+    /// middleware. Read by the supporter agents' "is the game open?" check
+    /// ([`SessionStore::user_activity`]): they refuse to change a character while
+    /// its game may be holding an older copy of the inventory in memory.
+    pub last_request_unix: AtomicU64,
     pub matchmaking_ws: Mutex<Option<UnboundedSender<MatchmakingMessage>>>,
     /// The latest `gear_rating` the client's analytics reported per character (#360) —
     /// its Effective Player Level, the number it scores Abyss kills against. Kept on the
@@ -121,6 +126,7 @@ impl Session {
             },
             extra_secret: Uuid::new_v4(),
             request_count: AtomicU64::new(1),
+            last_request_unix: AtomicU64::new(now_unix_secs()),
             matchmaking_ws: Mutex::new(None),
             client_gear_ratings: Default::default(),
             rms_feed: Default::default(),
@@ -174,6 +180,12 @@ impl Session {
 
     /// Last REST request index accepted for this session. The middleware increments
     /// before handling a request, matching the `/public/sync` response semantics.
+    /// Stamp a request made with this session (see [`Self::last_request_unix`]).
+    pub fn note_request(&self) {
+        self.last_request_unix
+            .store(now_unix_secs(), Ordering::Relaxed);
+    }
+
     pub fn current_request_index(&self) -> u64 {
         self.request_count.load(Ordering::Relaxed).saturating_sub(1)
     }
@@ -674,6 +686,14 @@ pub async fn lookup_authorization(
     }
 }
 
+/// See [`SessionStore::user_activity`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UserActivity {
+    pub last_request_unix: Option<u64>,
+    pub rms_live: bool,
+    pub rms_lost_secs_ago: Option<u64>,
+}
+
 pub struct SessionStore {
     //TODO: eventually migrate to a parallel ordered map. A mutex per request seems pretty bad for performance.
     map: std::sync::Mutex<BTreeMap<Uuid, Arc<Session>>>,
@@ -751,6 +771,38 @@ impl SessionStore {
     #[cfg(test)]
     pub fn contains(&self, id: Uuid) -> bool {
         self.map.lock().unwrap().contains_key(&id)
+    }
+
+    /// What this server can tell about whether `user_id`'s game is open right now:
+    /// the most recent request any of its sessions made, and whether one of them
+    /// holds the rms socket the client keeps open while it runs (it reconnects it
+    /// about once a minute and after every app pause). Empty right after a restart,
+    /// until the client's next request.
+    pub async fn user_activity(&self, user_id: Uuid) -> UserActivity {
+        let sessions: Vec<Arc<Session>> = self
+            .map
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.user_id == user_id)
+            .cloned()
+            .collect();
+        let now = std::time::Instant::now();
+        let mut out = UserActivity::default();
+        for s in sessions {
+            let last = s.last_request_unix.load(Ordering::Relaxed);
+            out.last_request_unix = Some(out.last_request_unix.map_or(last, |v| v.max(last)));
+            match s.rms_down_for(now).await {
+                None => out.rms_live = true,
+                Some(d) if d != Duration::MAX => {
+                    let secs = d.as_secs();
+                    out.rms_lost_secs_ago =
+                        Some(out.rms_lost_secs_ago.map_or(secs, |v| v.min(secs)));
+                }
+                Some(_) => {}
+            }
+        }
+        out
     }
 
     pub fn evict_other_sessions_for_user(&self, user_id: Uuid, keep: Uuid) -> Vec<Uuid> {
@@ -926,6 +978,7 @@ async fn load_persisted_session(db: &DbPool, session_id: Uuid) -> Option<Session
         expire_unix_timestamp: row.expires_at_secs.max(0) as u64,
         authenticated_at_unix: row.authenticated_at_secs.max(0) as u64,
         request_count: AtomicU64::new(1),
+        last_request_unix: AtomicU64::new(now_unix_secs()),
         matchmaking_ws: Mutex::new(None),
         client_gear_ratings: Default::default(),
         rms_feed: Default::default(),

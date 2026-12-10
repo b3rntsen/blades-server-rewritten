@@ -1180,9 +1180,17 @@ pub struct Loadout {
     /// `None` for every other loadout. See `resolve::sync_spellbreaker_ward`.
     pub spellbreaker_ward: Option<(f32, f32)>,
 
-    /// Reserved for weapon-alchemy poison status effectiveness. Venom Strikes ships
-    /// `_poisonEffectIncrease`, but retail applies that to poison effects/duration,
-    /// not to direct Poison damage components.
+    /// **Venom Strikes' poison boost** while one of its hits is landing: the summed
+    /// `EnhancePoisonEffect` sources, so a weapon poison delivered by that hit gets
+    /// `_effectivenessMultiplier = 1 + this` (report #818). 0.0 at every other time.
+    ///
+    /// Retail: `AbilityDoVenomStrikes$$Register@0x1e9aa00` (called from
+    /// `BeginExecution`) adds `GetPoisonEffect@0x1e9abd0` =
+    /// `_poisonEffectIncrease x ManeuverParameters._effectivenessMultiplier` to the
+    /// caster's `_enhancePoisonEffectSources` (+0x150), and `Cleanup` unregisters it.
+    /// `PoisonAlchemy$$ApplyAlchemyEffect@0x1dd9070` starts at 1.0, adds every source
+    /// (`<ApplyAlchemyEffect>b__0`) and writes the sum into the new status'
+    /// `_effectivenessMultiplier` (+0x1C). It never touches direct Poison damage.
     pub poison_effect_multiplier: f32,
 
     /// Resolved perk bonuses, computed once at parse time. `Default` (every
@@ -5235,6 +5243,32 @@ impl MatchCombat {
             // An actor already logically Emote keeps its queue. At a round end that
             // queue holds the state `on_round_ended` forced to end an op53 cast pose;
             // clearing it here would discard that frame before it is sent.
+        }
+    }
+
+    /// Refill both fighters' pools at the START of the between-rounds walk (report
+    /// #702). Retail restored them about 4 s after the round-ending death — the
+    /// `ChooseLoadout` beat — not at `InRound`: s615 round 2 ends with op29 at
+    /// 21:01:44 and both actors' op65 read full pools at 21:01:48, 29 s before the
+    /// next round's first exchange. We refilled only at `InRound`, after the
+    /// pre-round card, so the loser's client drew its card at 0 health and its
+    /// critical-health resistances (Physical Mercy) showed as RESIST on the card.
+    ///
+    /// Only the pools and what feeds them; everything else stays with
+    /// [`Self::reset_fighters_for_next_round`] at `InRound`.
+    pub fn refill_pools_for_interround(&mut self) {
+        for f in &mut self.fighters {
+            f.ravaged_stamina = 0;
+            f.ravaged_magicka = 0;
+            f.ravaged_health = 0;
+            f.health_damage_carry = 0.0;
+            f.regen_carry_health = 0.0;
+            f.regen_carry_stamina = 0.0;
+            f.regen_carry_magicka = 0.0;
+            f.health = f.max_health;
+            f.stamina = f.max_stamina;
+            f.magicka = f.max_magicka;
+            f.stats_seq = f.stats_seq.wrapping_add(1);
         }
     }
 
