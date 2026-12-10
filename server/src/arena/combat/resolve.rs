@@ -692,13 +692,85 @@ fn parse_op46_held(user_data: &[u8]) -> Option<bool> {
     Some(held_bit == 1)
 }
 
+/// Report #738: how far past `DecayStartTime` a client's charge clock must read at
+/// the release for the client to have entered Draining before it. The client goes
+/// Draining on the first held frame whose clock is past `DecayStartTime`, and the
+/// release reports the clock of the frame that let go, one frame later (17 ms at
+/// 60 fps, 33 ms at 30 fps). Retail's own edge was wider: its server entered Draining
+/// on its own clock, which trailed the client's by a median 33 ms.
+const CLIENT_DRAIN_FRAME_SECS: f32 = 0.025;
+
+/// Report #738 (Ravena, Pogagoga: "attacks feel delayed", "combos fail"). A charge
+/// held past `DecayStartTime` (`MinDamageTime + backswing * s`: 0.35 / 0.50 / 0.65 s
+/// for Light / Versatile / Heavy at speed 1) leaves Charging for Draining on the
+/// CLIENT: `PlayerChargingState$$OnLateUpdate@0x1d73fe4` calls
+/// `ChangeToDrainingState` (vtable slot 58) once `AttackChargeState$$IsDraining
+/// @0x1a4ef10` holds, i.e. `DetermineState@0x1a4ea78` is past
+/// `get_DecayStartTime` (slot 160). `PvpAvatar$$OnPlayerStateChanged@0x1791320`
+/// appends EVERY local state to the owner's `ActorStateHistory` (`AddState
+/// @0x206eda8`), Draining included, and `CheckShouldForceServerState@0x1792864`
+/// forces the server's state whenever an index both histories hold names different
+/// states. Retail's server mirrored the drain (460 of the owner's captured charges
+/// went 2 -> 14 -> 19, 798 went 2 -> 19; 787 gmid 42s to the owner, none about the
+/// opponent, as `PlayerDrainingState$$IsReplicated` is false). Ours never entered
+/// Draining, so every drained hold left its history one entry behind the client's,
+/// and the next of its frames to land after the client had moved on forced it back
+/// a state: a 44 after the client's combo gate restarted its Recovery and its charge
+/// one RTT late — the prod failures, server clock past `MinDamageTime` and client
+/// clock short by the player's RTT.
+///
+/// Called as a hold ends out of Charging (a swing or a cancel): when the client's own
+/// clock (or, without one, the server's) is past `DecayStartTime`, the Draining it
+/// went through is recorded in the history, with no frame of its own. The swing's 52
+/// then carries `… 2, 14, 19` like retail's; the owner's client is already past
+/// Draining by then, and the opponent never got a 42 from retail either. The server's
+/// own state stays Charging until the transition that follows: nothing else here
+/// keys on Draining, and only the history has to agree.
+fn record_client_drain(
+    f: &mut super::state::Fighter,
+    client_clock: Option<f32>,
+    server_secs: f32,
+    now: Instant,
+) -> bool {
+    if f.actor_state() != ActorStateType::Charging {
+        return false;
+    }
+    let clock = client_clock
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or(server_secs);
+    let decay = f
+        .loadout
+        .charge_params()
+        .decay_start_time(charge_speed_multiplier(f, now));
+    if clock <= decay + CLIENT_DRAIN_FRAME_SECS {
+        return false;
+    }
+    let _ = f.record_presentational_state(ActorStateType::PlayerDraining);
+    debug!(
+        "combat: {} drained (clock {:.3}s > DecayStartTime {decay:.3}s): Draining recorded in the history",
+        f.loadout.display_name, clock
+    );
+    true
+}
+
 /// Abort `sender`'s wind-up without a swing: the attack cancel (trackers #449,
 /// #551). Clears the charge clock so the finger's later release is "a release with
 /// no recorded press" and starts nothing; a fighter that was winding up goes Idle,
 /// whose client `OnEnter` resets the combo, and the drain mirrors that Idle to both
 /// viewers. `via` names the wire signal for the log: `gmid31` (gamepad) or
 /// `swipe_down` (touch, gmid-47 END_TRIGGER).
-fn cancel_charge(combat: &mut MatchCombat, sender: usize, now: Instant, via: &str) {
+///
+/// `client_clock` is the cancelling sample's own charge clock, when the signal
+/// carries one: a charge cancelled past `DecayStartTime` was cancelled out of the
+/// client's Draining, which its history records (report #738,
+/// [`record_client_drain`]).
+fn cancel_charge(
+    combat: &mut MatchCombat,
+    sender: usize,
+    now: Instant,
+    via: &str,
+    client_clock: Option<f32>,
+) {
     let Some(f) = combat.fighters.get_mut(sender) else {
         return;
     };
@@ -706,6 +778,12 @@ fn cancel_charge(combat: &mut MatchCombat, sender: usize, now: Instant, via: &st
         f.actor_state(),
         ActorStateType::Charging | ActorStateType::PlayerDraining
     );
+    if was_charging {
+        let server_secs = f
+            .charge_began_at
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+        record_client_drain(f, client_clock, server_secs, now);
+    }
     f.charge_press_at = None;
     f.charge_began_at = None;
     f.charge_side = None;
@@ -983,7 +1061,7 @@ pub fn on_c2s_input(
     // client leaves Charging for Idle, whose `OnEnter` resets the combo, so the
     // server does the same; the drain then mirrors the Idle to both viewers.
     if messages::user_message_gmid(user_data) == Some(messages::GMID_PLAYER_INPUT_CANCEL_CHARGE) {
-        cancel_charge(combat, sender, now, "gmid31");
+        cancel_charge(combat, sender, now, "gmid31", None);
         return Vec::new();
     }
 
@@ -1033,7 +1111,7 @@ pub fn on_c2s_input(
                     || f.attack_resume_pending
                     || f.charge_gate_pending)
             {
-                cancel_charge(combat, sender, now, "swipe_down");
+                cancel_charge(combat, sender, now, "swipe_down", sample.client_charge);
                 owner_frame = None;
             }
             if let Some(frame) = owner_frame.take() {
@@ -1532,6 +1610,13 @@ pub fn on_c2s_input(
             "combat: slot {sender} op46 UP (carrier 0x36) — hold {hold_secs:.3}s ×{swing_factor:.3}, \
              side {side:?} from x={:?}",
             combat.fighters[sender].last_input_x
+        );
+        // Report #738: a hold past `DecayStartTime` swung out of the client's Draining.
+        record_client_drain(
+            &mut combat.fighters[sender],
+            act.client_charge,
+            server_hold,
+            now,
         );
         return resolve_swing_with_side(combat, sender, target_slot, swing_factor, side, now);
     }
@@ -3604,15 +3689,12 @@ fn apply_caster_begin_effects(
                 super::perks::fighter_health_is_critical(&combat.fighters[caster]),
             );
             let bonus = bonus * eff * eff;
-            let window = super::interrupts::maneuver_timing(
+            // An interrupt cuts this entry short (`interrupts::end_executions`).
+            let window = super::interrupts::bonus_resistance_window_secs(
                 ability_uuid,
                 level,
                 super::interrupts::timing_weapon(&combat.fighters[caster]),
-            )
-            .map(|t| t.end)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0)
-            .max(super::perks::ABILITY_USE_MIN_WINDOW_SECS);
+            );
             let expires = now + Duration::from_secs_f32(window);
             combat.fighters[caster]
                 .transient_all_resistance
@@ -4134,6 +4216,7 @@ fn apply_shipped_effects_phased(
     if let Some(secs) = r.freeze_duration().or_else(|| r.paralyze_duration()) {
         if secs > 0.0 && target_slot < viewers && !combat.fighters[target_slot].is_dead() {
             let f = &mut combat.fighters[target_slot];
+            let stagger_removes = f.end_stagger_for_paralysis(now);
             f.paralyze_secs = secs;
             f.set_actor_state(ActorStateType::Paralyzed, now);
             f.clear_scheduled_states();
@@ -4158,6 +4241,7 @@ fn apply_shipped_effects_phased(
                     out.push((v, frame.clone()));
                 }
             }
+            push_stagger_removes(combat, target_slot, stagger_removes, &mut out);
         }
     }
     out
@@ -4199,6 +4283,9 @@ fn try_paralyze(
     }
     let secs = super::state::paralyze_duration_secs(rank);
     let f = &mut combat.fighters[target_slot];
+    // A paralysis ends a stagger it lands on, and the stagger's weakness with it
+    // (report #814, [`super::state::Fighter::end_stagger_for_paralysis`]).
+    let stagger_removes = f.end_stagger_for_paralysis(now);
     f.set_actor_state(ActorStateType::Paralyzed, now);
     f.clear_scheduled_states();
     f.blocking_until = None;
@@ -4220,7 +4307,28 @@ fn try_paralyze(
     for slot in 0..combat.fighters.len() {
         out.push((slot, frame.clone()));
     }
+    push_stagger_removes(combat, target_slot, stagger_removes, &mut out);
     out
+}
+
+/// Send the op51 removes for a stagger that a paralysis just ended (report #814).
+fn push_stagger_removes(
+    combat: &MatchCombat,
+    slot: usize,
+    removes: Vec<(super::state::StatusEffectType, f32)>,
+    out: &mut Vec<(usize, Vec<u8>)>,
+) {
+    if removes.is_empty() {
+        return;
+    }
+    info!("combat: slot {slot} paralysis ends its stagger ({removes:?})");
+    let obj = combat.fighters[slot].net_object_id;
+    for (status, secs) in removes {
+        let frame = messages::change_combat_status_effect(obj, false, status, secs);
+        for viewer in 0..combat.fighters.len() {
+            out.push((viewer, frame.clone()));
+        }
+    }
 }
 
 fn echo_damage_type(loadout: &super::state::Loadout) -> super::state::DamageType {
@@ -10262,11 +10370,12 @@ mod tests {
     fn report_549_releasing_block_keeps_the_bash_guard_for_its_window() {
         let now = Instant::now();
         let mut combat = make_live_combat(now);
-        let press = super::phase4_tests::make_act_frame(true, 0.0, true);
-        let _ = on_c2s_input(&mut combat, 0, &press, now);
-        assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
         let bash_at = now + Duration::from_millis(300);
         let _ = cast(&mut combat, STAGGERING_BASH, AbilityTag::Maneuver, bash_at);
+        // Block pressed during the bash (since #819 a bash can't start from a held
+        // guard), then let go.
+        let press = super::phase4_tests::make_act_frame(true, 0.0, true);
+        let _ = on_c2s_input(&mut combat, 0, &press, bash_at + Duration::from_millis(50));
         let release_at = bash_at + Duration::from_millis(100);
         let release = super::phase4_tests::make_act_frame(false, 0.0, true);
         let _ = on_c2s_input(&mut combat, 0, &release, release_at);
@@ -10525,8 +10634,9 @@ mod tests {
                 .find(|a| a.editor_name == name && !a.enemy_only)
                 .map(|a| a.uuid)
                 .unwrap_or_else(|| panic!("{name} missing"));
-            // held_through: block held up to the cast. Otherwise released 0.3 s before.
-            for held_through in [true, false] {
+            // Block released 0.3 s before the cast. (Held up to the cast is refused
+            // since #819: `report_819_no_non_quick_maneuver_from_a_held_guard`.)
+            for held_through in [false] {
                 let now = Instant::now();
                 let mut combat = make_live_combat(now);
                 on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), now);
@@ -10753,7 +10863,10 @@ mod tests {
     #[test]
     fn report_530_a_guard_held_through_a_shield_bash_goes_up_when_it_ends() {
         use super::phase4_tests::make_act_frame;
-        for held_from_before in [true, false] {
+        // A bash cast FROM a held guard is refused since #819 (see
+        // `report_819_no_non_quick_maneuver_from_a_held_guard`); the guard pressed
+        // during the bash and still held is the case #530 is about.
+        for held_from_before in [false] {
             let now = Instant::now();
             let mut combat = make_live_combat(now);
             if held_from_before {
@@ -10834,10 +10947,45 @@ mod tests {
         end + Duration::from_millis(20)
     }
 
+    /// Cast `editor` from Idle, press block during its lock and keep holding with no
+    /// further input; tick until the lock is over and return the end instant.
+    fn press_block_during_cast(
+        combat: &mut MatchCombat,
+        editor: &str,
+        cast_at: Instant,
+    ) -> Instant {
+        use super::phase4_tests::make_act_frame;
+        let uuid = ability_uuid_530(editor);
+        let tag = super::super::loadout::ability_tag_for_template(uuid);
+        assert!(
+            !cast(combat, uuid, tag, cast_at).is_empty(),
+            "{editor}: cast from Idle"
+        );
+        let press = cast_at + Duration::from_millis(150);
+        on_c2s_input(combat, 0, &make_act_frame(true, 0.0, true), press);
+        assert!(combat.fighters[0].guard_held, "{editor}: block held");
+        let mut t = cast_at;
+        let deadline = cast_at + Duration::from_secs(6);
+        while t < deadline
+            && (t < press
+                || combat.fighters[0].maneuver_active(t)
+                || combat.fighters[0].in_channel_pose(t))
+        {
+            t += Duration::from_millis(20);
+            let _ = on_tick(combat, t, false);
+        }
+        let end = t + Duration::from_millis(40);
+        let _ = on_tick(combat, end, false);
+        let _ = on_tick(combat, end + Duration::from_millis(20), false);
+        end + Duration::from_millis(20)
+    }
+
     /// Report #530 follow-up: "high block should also be placed after other
     /// abilities". One case per family that locks the guard out: weapon maneuvers,
     /// every shield bash, and a dodge. Each held guard comes back up as a fresh HIGH
-    /// block when the lock ends.
+    /// block when the lock ends. Since #819 a non-Quick maneuver can't START from a
+    /// held guard, so those families press block during the lock; the Quick dodge is
+    /// still cast from a held guard.
     #[test]
     fn report_530_a_held_guard_returns_high_after_every_maneuver_family() {
         for editor in [
@@ -10851,8 +10999,12 @@ mod tests {
         ] {
             let now = Instant::now();
             let mut combat = make_live_combat(now);
-            let end =
-                hold_block_through_cast(&mut combat, editor, now, now + Duration::from_millis(100));
+            let cast_at = now + Duration::from_millis(100);
+            let end = if editor == "DodgingStrike" {
+                hold_block_through_cast(&mut combat, editor, now, cast_at)
+            } else {
+                press_block_during_cast(&mut combat, editor, cast_at)
+            };
             assert_eq!(
                 combat.fighters[0].actor_state(),
                 ActorStateType::Blocking,
@@ -10864,6 +11016,85 @@ mod tests {
                 "{editor}: as a HIGH block"
             );
         }
+    }
+
+    /// Report #819: "When the Block button is held down, all Shield Bash abilities
+    /// appear disabled … however they can still be activated … and deal damage", and
+    /// the same for Power Attack, Skullcrusher, Guardbreaker and Indomitable Smash.
+    /// Retail's `Actor$$CanCast@0x1c58f54` refuses a non-Quick ability in Blocking;
+    /// the PvP client sends the tap anyway, so the server must refuse it: no frame,
+    /// no cost, no cooldown, no damage, and the guard stays up. Controls: the same
+    /// cast after letting go goes through, and a Quick maneuver (Dodging Strike) is
+    /// still accepted from the guard.
+    #[test]
+    fn report_819_no_non_quick_maneuver_from_a_held_guard() {
+        use super::phase4_tests::make_act_frame;
+        for editor in [
+            "PowerAttack",
+            "Skullcrusher",
+            "Guardbreaker",
+            "IndomitableSmash",
+            "ShieldBash",
+            "HarryingBash",
+            "ReflectingBash",
+            "StaggeringBash",
+        ] {
+            let uuid = ability_uuid_530(editor);
+            let tag = super::super::loadout::ability_tag_for_template(uuid);
+            let now = Instant::now();
+            let mut combat = make_live_combat(now);
+            on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), now);
+            assert_eq!(combat.fighters[0].actor_state(), ActorStateType::Blocking);
+            let (stamina, hp) = (combat.fighters[0].stamina, combat.fighters[1].health);
+            let cast_at = now + Duration::from_millis(300);
+            let out = cast(&mut combat, uuid, tag, cast_at);
+            assert!(out.is_empty(), "{editor}: refused from a held guard");
+            assert_eq!(combat.fighters[0].stamina, stamina, "{editor}: no cost");
+            assert!(
+                !combat.fighters[0].cooldowns.contains_key(uuid),
+                "{editor}: no cooldown"
+            );
+            assert!(
+                !combat.fighters[0].maneuver_active(cast_at),
+                "{editor}: no maneuver"
+            );
+            let mut t = cast_at;
+            while t < cast_at + Duration::from_secs(2) {
+                t += Duration::from_millis(20);
+                let _ = on_tick(&mut combat, t, false);
+            }
+            assert_eq!(combat.fighters[1].health, hp, "{editor}: no damage");
+            assert_eq!(
+                combat.fighters[0].actor_state(),
+                ActorStateType::Blocking,
+                "{editor}: the guard stays up"
+            );
+
+            // Control: let go, then cast.
+            let release = t + Duration::from_millis(20);
+            on_c2s_input(&mut combat, 0, &make_act_frame(false, 0.0, true), release);
+            let _ = on_tick(&mut combat, release + Duration::from_millis(20), false);
+            assert!(
+                !cast(&mut combat, uuid, tag, release + Duration::from_millis(40)).is_empty(),
+                "{editor}: accepted once the guard is down"
+            );
+        }
+
+        // Control: a Quick maneuver is still accepted from a held guard.
+        let now = Instant::now();
+        let mut combat = make_live_combat(now);
+        on_c2s_input(&mut combat, 0, &make_act_frame(true, 0.0, true), now);
+        let dodge = ability_uuid_530("DodgingStrike");
+        assert!(
+            !cast(
+                &mut combat,
+                dodge,
+                AbilityTag::Maneuver,
+                now + Duration::from_millis(300)
+            )
+            .is_empty(),
+            "a Quick maneuver goes through from the guard"
+        );
     }
 
     /// Spells are NOT a family that needs the guard restored: a spell cannot be cast
@@ -12341,6 +12572,11 @@ fn on_consume_consumable(
     if !use_consumable(combat, sender, now) {
         return Vec::new();
     }
+    // Report #818: the drink is accepted, so it leaves the inventory at match end.
+    *combat.fighters[sender]
+        .consumed_this_match
+        .entry(uuid.clone())
+        .or_insert(0) += 1;
     let obj = combat.fighters[sender].net_object_id;
 
     // Apply what the potion actually restores (tracker #29). Until this, the
@@ -14332,6 +14568,251 @@ mod phase4_tests {
         assert!(c.fighters[0].owner_charge_frame.is_none());
     }
 
+    // -- Report #738: a hold past DecayStartTime is in the owner's state history ----
+
+    /// Every state-family frame about slot 0's avatar delivered to `viewer`, as
+    /// `(gmid, history)` with the history unpacked to `(index, stateId)` pairs.
+    fn own_histories_to(
+        c: &MatchCombat,
+        out: &[(usize, Vec<u8>)],
+        viewer: usize,
+    ) -> Vec<(i64, Vec<(u32, u8)>)> {
+        let avatar = c.fighters[0].net_object_id;
+        out.iter()
+            .filter(|(v, _)| *v == viewer)
+            .filter_map(|(_, f)| {
+                let gmid = messages::user_message_gmid(f)?;
+                let nd = arena_proto::parse_netdata(&f[2..]);
+                if nd.int(0) != Some(i64::from(avatar)) {
+                    return None;
+                }
+                let Some(arena_proto::NetDataValue::ByteArray(h)) = nd.get(7) else {
+                    return None;
+                };
+                let n = *h.first()? as usize;
+                let first = u32::from(u16::from_le_bytes([*h.get(1)?, *h.get(2)?]));
+                let states = h.get(3..3 + n)?;
+                Some((
+                    i64::from(gmid),
+                    states
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (first + i as u32, *s))
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
+    /// A port of `PvpAvatar$$CheckShouldForceServerState@0x1792864`: does the owner's
+    /// client abandon its own state for the server's `target`? Not when it is already
+    /// in it; otherwise yes when its local history is empty, when the server's history
+    /// runs past the local one, or when any index the two share names a different
+    /// state. (`ApplyStateChange@0x17922cc` then copies the server's history over the
+    /// local one and force-enters `target`, restarting that state's timers.)
+    fn client_forces(current: u8, target: u8, local: &[(u32, u8)], server: &[(u32, u8)]) -> bool {
+        if current == target {
+            return false;
+        }
+        let (Some(l_last), Some(s_last)) = (local.last(), server.last()) else {
+            return true;
+        };
+        if l_last.0 < s_last.0 {
+            return true;
+        }
+        let (mut i, mut j) = (0, 0);
+        while local[i].0 != server[j].0 {
+            if local[i].0 < server[j].0 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+            if i == local.len() || j == server.len() {
+                return true;
+            }
+        }
+        while j < server.len() {
+            if i < local.len() {
+                if local[i].1 != server[j].1 {
+                    return true;
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// A right swing held `hold` seconds on the client's clock (the fixture's Light
+    /// weapon reaches `DecayStartTime` at 0.35 s), committed at the returned instant.
+    fn right_swing_held(
+        c: &mut MatchCombat,
+        now: Instant,
+        hold: f32,
+    ) -> (Instant, Vec<(usize, Vec<u8>)>) {
+        let mut out = Vec::new();
+        out.extend(on_c2s_input(c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), now));
+        out.extend(on_c2s_input(c, 0, &make_act_frame(true, 0.0, false), now));
+        let release = now + Duration::from_secs_f32(hold);
+        out.extend(tick_through(c, now, release));
+        out.extend(on_c2s_input(c, 0, &make_pos_frame(RIGHT_X, 0.5, hold), release));
+        out.extend(on_c2s_input(c, 0, &make_act_frame(false, hold, false), release));
+        // The swing's state frames go out on the next tick's drain.
+        out.extend(tick_through(c, release, release + Duration::from_millis(4)));
+        (release, out)
+    }
+
+    /// Report #738 (Ravena, Pogagoga: attacks feel delayed, combos fail). A charge held
+    /// past `DecayStartTime` puts the CLIENT in Draining on its own
+    /// (`PlayerChargingState$$OnLateUpdate@0x1d73fe4` -> `ChangeToDrainingState` when
+    /// `AttackChargeState$$IsDraining@0x1a4ef10`), and
+    /// `PvpAvatar$$OnPlayerStateChanged@0x1791320` records every local state in its
+    /// history. Retail's server mirrored it: 460 of the owner's captured charges went
+    /// 2 -> 14 -> 19, against 798 that swung straight out of Charging. Ours never
+    /// entered Draining, so after every drained swing its history was one entry short
+    /// of the client's.
+    #[test]
+    fn report_738_a_drained_hold_is_in_the_swing_history() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (_, out) = right_swing_held(&mut c, now, 0.50);
+        let swing = own_histories_to(&c, &out, 0)
+            .into_iter()
+            .find(|(g, _)| *g == 52)
+            .expect("the owner gets its 52");
+        let tail: Vec<u8> = swing.1.iter().rev().take(3).rev().map(|(_, s)| *s).collect();
+        assert_eq!(
+            tail,
+            vec![2, 14, 19],
+            "Charging -> Draining -> AutoAttack: {:?}",
+            swing.1
+        );
+        // No gmid 42 goes to the opponent (`PlayerDrainingState$$IsReplicated` is
+        // false; retail's 787 captured 42s were all about the receiving client's own
+        // avatar), but its 52 carries the same history.
+        assert!(
+            out.iter()
+                .all(|(v, f)| *v == 0 || messages::user_message_gmid(f) != Some(42))
+        );
+        let theirs = own_histories_to(&c, &out, 1)
+            .into_iter()
+            .find(|(g, _)| *g == 52)
+            .expect("the opponent sees the swing");
+        assert_eq!(theirs.1, swing.1);
+    }
+
+    /// Report #738 control: a release short of `DecayStartTime` never drained, on the
+    /// plateau (0.33 s) or off it (0.25 s).
+    #[test]
+    fn report_738_an_undrained_hold_swings_straight_out_of_charging() {
+        for hold in [0.25_f32, 0.33] {
+            let now = Instant::now();
+            let mut c = live_combat(now);
+            let (_, out) = right_swing_held(&mut c, now, hold);
+            let swing = own_histories_to(&c, &out, 0)
+                .into_iter()
+                .find(|(g, _)| *g == 52)
+                .expect("the owner gets its 52");
+            let tail: Vec<u8> = swing.1.iter().rev().take(2).rev().map(|(_, s)| *s).collect();
+            assert_eq!(tail, vec![2, 19], "hold {hold}: {:?}", swing.1);
+        }
+    }
+
+    /// Report #738, the failure itself. After a drained right swing the player holds a
+    /// left combo through Recovery; the client enters Charging at its own combo gate.
+    /// The server's 52/43/44 for the drained swing reach it one RTT after it made those
+    /// moves itself. With the server's history one entry short, each of them disagreed
+    /// with the client's at the Draining index, so whichever arrived after the client
+    /// had moved on forced it back: a 44 after the gate restarted its Recovery and so
+    /// its charge one RTT late. That is the prod shape: server clock past
+    /// `MinDamageTime`, client clock short by the player's RTT (Meryl ~220 ms, Chuck
+    /// ~185, Pogagoga ~92, Swanne ~47), and almost only on opposite-side presses,
+    /// whose combo gate opens before a late 44 lands (251 of 3,418 vs 1 of 89).
+    #[test]
+    fn report_738_a_drained_swing_does_not_force_the_owner_out_of_its_next_charge() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let (release, mut out) = right_swing_held(&mut c, now, 0.50);
+        let press = release + Duration::from_millis(100);
+        out.extend(tick_through(&mut c, release, press));
+        out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(LEFT_X, 0.5, 0.0), press));
+        out.extend(on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press));
+        let client_gate = release + Duration::from_millis(167);
+        out.extend(stream_left_samples(
+            &mut c,
+            press,
+            release + Duration::from_millis(400),
+            |t| t.saturating_duration_since(client_gate).as_secs_f32(),
+        ));
+        let frames = own_histories_to(&c, &out, 0);
+        // The client's own history: the server's at the drained swing's wind-up, then
+        // Draining, AutoAttack, FollowThrough, Recovery and the gated Charging.
+        let mut local = frames
+            .iter()
+            .find(|(g, _)| *g == 45)
+            .expect("the drained swing's wind-up")
+            .1
+            .clone();
+        let mut next = local.last().unwrap().0 + 1;
+        for s in [14_u8, 19, 17, 16, 2] {
+            local.push((next, s));
+            next += 1;
+        }
+        let tail_frames: Vec<_> = frames
+            .iter()
+            .filter(|(g, _)| matches!(*g, 52 | 43 | 44))
+            .collect();
+        assert_eq!(tail_frames.len(), 3, "52, 43, 44 of the drained swing: {tail_frames:?}");
+        for (gmid, server) in tail_frames {
+            let target = server.last().unwrap().1;
+            assert!(
+                !client_forces(2, target, &local, server),
+                "gmid {gmid} would force the charging owner into state {target}: \
+                 local {local:?} vs server {server:?}"
+            );
+        }
+        // Control: the port does force a client whose history disagrees, e.g. one that
+        // swung straight out of Charging, against the same 44.
+        let base = local.len() - 5;
+        let mut undrained = local[..base].to_vec();
+        for (i, s) in [19_u8, 17, 16, 2].into_iter().enumerate() {
+            undrained.push((local[base].0 + i as u32, s));
+        }
+        let (_, server) = frames.iter().find(|(g, _)| *g == 44).unwrap();
+        assert!(client_forces(2, 16, &undrained, server));
+    }
+
+    /// Report #738: a swipe-down cancel late in a hold leaves the client's Draining,
+    /// not its Charging (`PlayerDrainingState$$OnLateUpdate@0x1d747a4` -> Idle), and
+    /// the Idle that mirrors it carries `… 2, 14, 0`; an early one carries `… 2, 0`.
+    #[test]
+    fn report_738_a_late_cancel_leaves_draining() {
+        for (clock, want) in [(0.9_f32, vec![2_u8, 14, 0]), (0.2, vec![2, 0])] {
+            let now = Instant::now();
+            let mut c = live_combat(now);
+            let mut out = Vec::new();
+            out.extend(on_c2s_input(&mut c, 0, &make_pos_frame(RIGHT_X, 0.5, 0.0), now));
+            out.extend(on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), now));
+            let t = now + Duration::from_secs_f32(clock);
+            out.extend(tick_through(&mut c, now, t));
+            out.extend(on_c2s_input(
+                &mut c,
+                0,
+                &make_pos_frame_with_flags(RIGHT_X, 0.30, clock, 1223),
+                t,
+            ));
+            out.extend(tick_through(&mut c, t, t + Duration::from_millis(4)));
+            assert_eq!(c.fighters[0].actor_state(), ActorStateType::Idle);
+            let idle = own_histories_to(&c, &out, 0)
+                .into_iter()
+                .rfind(|(g, _)| *g == 39)
+                .expect("the cancel's Idle");
+            let tail: Vec<u8> =
+                idle.1[idle.1.len() - want.len()..].iter().map(|(_, s)| *s).collect();
+            assert_eq!(tail, want, "cancel at {clock}: {:?}", idle.1);
+        }
+    }
+
     /// The decoders read the real prod NetData layout.
     #[test]
     fn combat_input_frames_decode_prod_layout() {
@@ -15062,6 +15543,55 @@ mod phase4_tests {
             .filter(|(_, f)| messages::user_message_gmid(f) == Some(64))
             .count();
         assert_eq!(op64_again, 2, "the budget resets between rounds");
+    }
+
+    /// Report #818: an arena potion never left the inventory. The match now keeps a
+    /// tally of ACCEPTED drinks for the match-end debit: a refused request (no item
+    /// declared yet, or the round's one drink already spent) adds nothing, and the
+    /// tally survives the round reset that refills the per-round budget.
+    #[test]
+    fn only_accepted_drinks_are_tallied_for_the_inventory_debit() {
+        let now = Instant::now();
+        let mut combat = live_combat(now);
+        let obj = combat.fighters[0].net_object_id;
+        const POTION: &str = "d826ea12-e583-47c1-a50f-4de608281735";
+        let tally = |c: &MatchCombat| {
+            c.fighters[0]
+                .consumed_this_match
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect::<Vec<_>>()
+        };
+
+        assert!(on_c2s_input(&mut combat, 0, &make_request_consume_frame(obj), now).is_empty());
+        assert!(tally(&combat).is_empty(), "nothing declared: nothing drunk");
+
+        on_c2s_input(
+            &mut combat,
+            0,
+            &make_equip_consumable_frame(obj, POTION, 6),
+            now,
+        );
+        assert!(!on_c2s_input(&mut combat, 0, &make_request_consume_frame(obj), now).is_empty());
+        assert!(on_c2s_input(&mut combat, 0, &make_request_consume_frame(obj), now).is_empty());
+        assert_eq!(
+            tally(&combat),
+            vec![(POTION.to_string(), 1)],
+            "the refused second drink is not counted"
+        );
+        assert!(
+            combat.fighters[1].consumed_this_match.is_empty(),
+            "per fighter"
+        );
+
+        combat.reset_fighters_for_next_round(now);
+        combat.phase = FlowState::StateTimeout;
+        assert!(!on_c2s_input(&mut combat, 0, &make_request_consume_frame(obj), now).is_empty());
+        assert_eq!(
+            tally(&combat),
+            vec![(POTION.to_string(), 2)],
+            "the tally spans rounds"
+        );
     }
 
     /// Report #280: the highest stamina tier must travel through the retail wire path
@@ -16281,6 +16811,123 @@ mod shipped_effects_tests {
         assert!(
             heavy_with_shield > light_no_shield,
             "2H PowerAttack bonus must exceed the 1H bonus",
+        );
+    }
+
+    /// Report #761, the four wielding configurations with real templates: the hit is
+    /// `base_in_hand + bonusDamage × grip (+ class perk)`, where `base_in_hand` is the
+    /// template's `baseTwoHandedDamage` without a shield, and the grip is 0.5 for
+    /// Light, 0.5 for Versatile with a shield, 1.0 for Versatile without one and 1.0
+    /// for Heavy (`ResolveManeuverDamage@0x1bd2d88`). The weapon keeps its class, so
+    /// Armsman pays a two-handed longsword too. Unarmoured target, no chain.
+    #[test]
+    fn power_family_damage_per_wielding_configuration() {
+        let dagger =
+            super::super::gamedata::weapon("6dcd49db-7b92-4f34-9d29-e2c535bede2b").unwrap();
+        let longsword =
+            super::super::gamedata::weapon("68577fab-83f5-4bd1-983c-f396963ac14b").unwrap();
+        let greatsword =
+            super::super::gamedata::weapon("652a5ecf-56f5-4782-b1be-f70622fa1a52").unwrap();
+        assert_eq!(
+            (
+                dagger.base_damage,
+                longsword.base_damage,
+                longsword.base_two_handed_damage
+            ),
+            (99.0, 132.0, 151.8)
+        );
+        assert_eq!(greatsword.base_two_handed_damage, 165.0);
+
+        let loss =
+            |editor: &str, rank: u8, weight: Weight, shield: bool, base: f32, armsman: f32| {
+                let now = Instant::now();
+                let mut c = combat2(now);
+                physical_weapon(&mut c, weight, shield, base);
+                c.fighters[0].loadout.perks.weapon_damage[Weight::Versatile as usize] = armsman;
+                c.fighters[1].max_health = 10_000;
+                c.fighters[1].health = 10_000;
+                let uuid = equip(&mut c, editor);
+                c.fighters[0].loadout.abilities.last_mut().unwrap().level = rank;
+                let mut out = cast_equipped(&mut c, uuid, now);
+                out.extend(land_due_impacts(&mut c, now + Duration::from_secs(2)));
+                assert!(op50_count(&out) > 0, "{editor} must land");
+                (10_000 - c.fighters[1].health) as f32
+            };
+        let close = |got: f32, want: f32, what: &str| {
+            assert!(
+                (got - want).abs() <= 1.0,
+                "{what}: got {got}, want {want:.2}"
+            );
+        };
+
+        // Power Attack rank 6: bonusDamage 255.34.
+        close(
+            loss("PowerAttack", 6, Weight::Light, false, 99.0, 0.0),
+            99.0 + 127.67,
+            "dagger",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Versatile, true, 132.0, 0.0),
+            132.0 + 127.67,
+            "sword+shield",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Versatile, false, 151.8, 0.0),
+            151.8 + 255.34,
+            "sword 2H",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Heavy, false, 165.0, 0.0),
+            165.0 + 255.34,
+            "greatsword",
+        );
+        // Skullcrusher rank 5 (224.59), Guardbreaker rank 3 (188.13): same grip rule.
+        close(
+            loss("Skullcrusher", 5, Weight::Versatile, true, 132.0, 0.0),
+            132.0 + 112.295,
+            "SC 1H",
+        );
+        close(
+            loss("Skullcrusher", 5, Weight::Versatile, false, 151.8, 0.0),
+            151.8 + 224.59,
+            "SC 2H",
+        );
+        close(
+            loss("Guardbreaker", 3, Weight::Versatile, true, 132.0, 0.0),
+            132.0 + 94.065,
+            "GB 1H",
+        );
+        close(
+            loss("Guardbreaker", 3, Weight::Versatile, false, 151.8, 0.0),
+            151.8 + 188.13,
+            "GB 2H",
+        );
+        // Indomitable Smash ships bonusDamage 0: the weapon hit alone, either grip.
+        close(
+            loss("IndomitableSmash", 2, Weight::Versatile, true, 132.0, 0.0),
+            132.0,
+            "IS 1H",
+        );
+        close(
+            loss("IndomitableSmash", 2, Weight::Heavy, false, 165.0, 0.0),
+            165.0,
+            "IS heavy",
+        );
+        // Armsman (Versatile) on both grips, and never on a dagger.
+        close(
+            loss("PowerAttack", 6, Weight::Versatile, false, 151.8, 20.0),
+            151.8 + 255.34 + 20.0,
+            "Armsman 2H",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Versatile, true, 132.0, 20.0),
+            132.0 + 127.67 + 20.0,
+            "Armsman 1H",
+        );
+        close(
+            loss("PowerAttack", 6, Weight::Light, false, 99.0, 20.0),
+            99.0 + 127.67,
+            "Armsman dagger",
         );
     }
 
@@ -17677,6 +18324,89 @@ mod shipped_effects_tests {
             !c.fighters[1].is_paralyzed(),
             "it must release after its own duration"
         );
+    }
+
+    /// Report #814: a paralysis that lands on a STAGGERED fighter ends the stagger.
+    ///
+    /// `Actor$$ReactToStatusAdded(Paralyzed 9)` removes Staggered, and that removes
+    /// `StaggeredWeakness` (`Actor$$ReactToStatusRemoved@0x1c57850`). We kept both:
+    /// Powerful Block's weakness kept amplifying hits on the paralysed fighter, and a
+    /// 2.5 s stun outlived a 2.0 s paralysis, so the server went on refusing inputs
+    /// as "staggered" after the client had let the fighter act.
+    #[test]
+    fn report_814_a_paralysis_ends_the_stagger_it_lands_on() {
+        let t0 = Instant::now();
+        let mut c = combat2(t0);
+        // A high-block stun (2.5 s) carrying a Powerful Block weakness.
+        assert!(c.fighters[1].apply_stagger_for(t0, 2.5));
+        c.fighters[1].weakness_rating = 50.4;
+        assert!(c.fighters[1].has_staggered_weakness(t0));
+
+        // Rank 1 Paralyze (2.0 s) lands 0.1 s into the stun.
+        let at = t0 + Duration::from_millis(100);
+        let out = try_paralyze(&mut c, 0, 1, 1, 1_000.0, false, at);
+        assert!(c.fighters[1].is_paralyzed(), "the paralysis must land");
+        assert!(
+            !c.fighters[1].is_staggered(at),
+            "the stagger must end when the paralysis lands"
+        );
+        assert!(
+            !c.fighters[1].has_staggered_weakness(at) && c.fighters[1].weakness_rating == 0.0,
+            "Powerful Block's weakness ends with the stagger"
+        );
+
+        // Wire: the Paralyzed apply, then the weakness and Staggered removes.
+        let frames = op51s_669(&out);
+        let viewer0: Vec<_> = frames
+            .iter()
+            .filter(|(i, ..)| out[*i].0 == 0)
+            .map(|(_, st, apply, _)| (*st, *apply))
+            .collect();
+        assert_eq!(
+            viewer0,
+            vec![
+                (StatusEffectType::Paralyzed as i64, true),
+                (StatusEffectType::StaggeredWeakness as i64, false),
+                (StatusEffectType::Staggered as i64, false),
+            ],
+            "op51 order to viewer 0"
+        );
+
+        // After the 2.0 s paralysis the fighter is free, although the stun alone
+        // would have run to 2.5 s.
+        let after = at + Duration::from_millis(2050);
+        reconcile_paralysis(&mut c.fighters[1], after);
+        assert!(!c.fighters[1].is_paralyzed());
+        assert!(
+            !c.fighters[1].is_staggered(after),
+            "no ghost stagger after the paralysis"
+        );
+    }
+
+    /// Control: a paralysis on a fighter that is NOT staggered sends no removes.
+    #[test]
+    fn report_814_a_paralysis_without_a_stagger_sends_no_removes() {
+        let t0 = Instant::now();
+        let mut c = combat2(t0);
+        let out = try_paralyze(&mut c, 0, 1, 1, 1_000.0, false, t0);
+        let frames = op51s_669(&out);
+        assert!(c.fighters[1].is_paralyzed());
+        assert!(
+            frames.iter().all(|(_, _, apply, _)| *apply),
+            "only the Paralyzed apply: {frames:?}"
+        );
+    }
+
+    /// The stun gate is unchanged: a paralysed fighter still cannot be staggered
+    /// (`Actor$$get_CanBeStaggered@0x1c5b9f4`), so an Ice Spike on a paralysed target
+    /// does not stun it.
+    #[test]
+    fn report_814_a_paralysed_fighter_still_cannot_be_staggered() {
+        let t0 = Instant::now();
+        let mut c = combat2(t0);
+        try_paralyze(&mut c, 0, 1, 1, 1_000.0, false, t0);
+        assert!(!c.fighters[1].apply_stagger_for(t0 + Duration::from_millis(100), 2.5));
+        assert!(c.fighters[1].is_paralyzed());
     }
 
     /// The actual cast path must consume the effective jewellery-raised rank, not
@@ -20631,6 +21361,82 @@ mod report_31_high_block_stun {
             );
             assert_eq!(c.fighters[1].damaged_max_stamina(), ceiling - 32);
         }
+    }
+
+    /// Report #747: an Absorb (or Ward) shield only negates damage retail calls
+    /// BLOCKABLE. `AbilityDoAbsorb$$NegateDamage@0x1e911f4` returns before touching
+    /// `_remainingAbsorption` unless `Damage$$IsBlockable@0x1bd4cc8` (Attack, Spell,
+    /// WeaponManeuver, ContinuousSpell, EchoWeapon, ContinuousAttack, ShieldManeuver)
+    /// holds; `AbilityDoWard$$AbsorbDamage@0x1e9afdc` opens with the same call. So a
+    /// Revenge retaliation passes straight through and leaves the pool for the spell
+    /// the shield was cast against. Retail s503: a 123.5 Frost Revenge landed in full
+    /// on an Absorbing avatar, and the ShieldManeuver hit after it is what broke the
+    /// shield. Ours used to spend the pool on the Revenge.
+    #[test]
+    fn report_747_absorb_lets_revenge_through_and_keeps_its_pool() {
+        use super::super::state::{DamageSource, DamageType};
+        let now = Instant::now();
+        let hit = |source: DamageSource, components: Vec<(DamageType, f32)>| ResolvedDamage {
+            source,
+            active_side: ActiveSide::None,
+            flags: flags::SHOW_DAMAGE | flags::HAS_ATTACKER,
+            total: components.iter().map(|(_, v)| *v).sum(),
+            pre_mitigation_components: components.clone(),
+            raw_components: components.clone(),
+            components,
+            most_resisted: DamageType::None,
+            negated: false,
+            heal: 0.0,
+            block_physical: 1.0,
+            blocked: false,
+            resistance_scale: 1.0,
+            replay: None,
+        };
+        let pool_of = |c: &MatchCombat| -> f32 {
+            c.fighters[1]
+                .negation_pools
+                .iter()
+                .map(|p| p.remaining.max(0.0))
+                .sum()
+        };
+        let frost = || vec![(DamageType::Frost, 20.0), (DamageType::Stamina, 20.0)];
+
+        let mut c = combat(now, 2);
+        super::apply_absorb(&mut c, 1, 1, now);
+        let full = pool_of(&c);
+        assert!(
+            (full - 30.83).abs() < 1e-2,
+            "Absorb r1 ships 30.83, got {full}"
+        );
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Revenge, frost()), now);
+        assert_eq!(hp - c.fighters[1].health, 20, "Revenge lands in full");
+        assert!(
+            (pool_of(&c) - full).abs() < 1e-3,
+            "and the pool is untouched, got {}",
+            pool_of(&c)
+        );
+        assert!(c.fighters[1].has_absorb(now), "the shield is still up");
+
+        // Control: the same Frost as a Spell is eaten, so the shield is live.
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Spell, frost()), now);
+        assert_eq!(
+            c.fighters[1].health,
+            hp + 20,
+            "a 20 Frost spell is negated whole and healed back (restorationFactor 1)"
+        );
+        assert!((pool_of(&c) - (full - 20.0)).abs() < 1e-3);
+
+        // Ward ships the same gate.
+        let mut c = combat(now, 2);
+        super::apply_ward(&mut c, 1, 1, now);
+        let full = pool_of(&c);
+        assert!(full > 20.0, "Ward r1 pool, got {full}");
+        let hp = c.fighters[1].health;
+        super::emit_damage(&mut c, 0, 1, &hit(DamageSource::Revenge, frost()), now);
+        assert_eq!(hp - c.fighters[1].health, 20, "Revenge passes a Ward too");
+        assert!((pool_of(&c) - full).abs() < 1e-3);
     }
 
     /// Two fighters both wearing Revenge must not ping-pong retaliation forever.
@@ -25517,6 +26323,42 @@ mod sprint1_integration_tests {
         resolve_ability_cast(c, 0, 1, &frame, &ea, at)
     }
 
+    /// Report #761. Guardbreaker through the real cast path:
+    /// `AbilityDoGuardbreaker$$ApplyAdditionalEffects@0x1e956bc` staggers for
+    /// `_stunDuration` when the target `HasStatus(Blocking)` — an optimal ("high") and a
+    /// late ("low") guard alike — is not Absorbing, and took more than 1.0. An open
+    /// target is not stunned, and Reckless Fury refuses the stagger (`CanBeStaggered`).
+    #[test]
+    fn guardbreaker_stuns_optimal_and_low_guards_only() {
+        let uuid = uuid_of("Guardbreaker");
+        let run = |guard: Option<bool>, fury: bool| -> bool {
+            let now = Instant::now();
+            let mut c = fight(now);
+            c.fighters[0].loadout.abilities.push(EquippedAbility {
+                instance_uuid: uuid.to_string(),
+                level: 1,
+                tag: super::super::loadout::ability_tag_for_template(uuid),
+            });
+            if let Some(low) = guard {
+                raise_guard(&mut c, 1, now, low);
+            }
+            if fury {
+                c.fighters[1].reckless_fury_until = Some(now + secs(10.0));
+            }
+            let frame = messages::request_execute_ability(c.fighters[0].net_object_id, uuid);
+            let ea = input::parse_execute_ability(&frame).expect("op37 parses");
+            resolve_ability_cast(&mut c, 0, 1, &frame, &ea, now);
+            // Guardbreaker's hit: POWER_1H impact 0.779 s.
+            land_due_impacts(&mut c, now + secs(0.8));
+            drain_state_changes(&mut c, now + secs(0.8));
+            c.fighters[1].actor_state() == ActorStateType::Staggered
+        };
+        assert!(run(Some(false), false), "optimal guard: stunned");
+        assert!(run(Some(true), false), "low guard: stunned");
+        assert!(!run(None, false), "no guard: no stun");
+        assert!(!run(Some(false), true), "Reckless Fury: stagger refused");
+    }
+
     /// `(source, flags)` of every op50 addressed to slot 1's avatar (viewer 0's copy).
     fn op50s_on_1(c: &MatchCombat, out: &[(usize, Vec<u8>)]) -> Vec<(i64, u8)> {
         let obj = i64::from(c.fighters[1].net_object_id);
@@ -27274,8 +28116,6 @@ mod report_659_tests {
     fn a_slid_off_release_keeps_a_shield_bash_guard() {
         let t0 = Instant::now();
         let mut c = make_live_combat(t0);
-        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), t0);
-        assert_eq!(c.fighters[0].actor_state(), ActorStateType::Blocking);
         let bash_at = ms(t0, 300);
         c.fighters[0].loadout.abilities.push(EquippedAbility {
             instance_uuid: STAGGERING_BASH.to_string(),
@@ -27286,6 +28126,8 @@ mod report_659_tests {
         let ea = input::parse_execute_ability(&frame).expect("op37 parses");
         let _ = resolve_ability_cast(&mut c, 0, 1, &frame, &ea, bash_at);
         assert!(c.fighters[0].is_ability_guard(), "precondition: bash guard");
+        // Block pressed during the bash (a bash can't start from a held guard, #819).
+        let _ = c2s(&mut c, &make_act_frame(true, 0.0, true), ms(t0, 350));
         let _ = on_c2s_input(&mut c, 0, &make_act_frame(false, 0.0, false), ms(t0, 400));
         assert_eq!(
             c.fighters[0].block_phase(ms(t0, 750)),

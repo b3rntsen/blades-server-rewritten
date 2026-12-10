@@ -232,7 +232,7 @@ pub fn from_character(character: &CompleteCharacter, inventory: &CompleteInvento
         if let Some(a) = gamedata::armor(&template) {
             armor_pieces.push((a.equipment_slot, a.armor_set));
         }
-        collect_grade_bonus(&eq.item.properties.grading, &mut grade_bonus);
+        collect_grade_bonus_for_item(&template, &eq.item.properties.grading, &mut grade_bonus);
         for (property_uuid, _) in gamedata::mandatory_properties(&template)
             .iter()
             .chain(super::artifact_properties::mandatory_properties(&template))
@@ -1466,6 +1466,8 @@ fn material_magnitude(magnitude: f32, item_rating: Option<f32>) -> f32 {
 /// server: no hits). Generalising means extracting both, and until then this
 /// function is a constant standing in for a formula whose inputs we do not carry.
 /// That is a narrower and better-understood gap than "the divisor is unknown".
+/// The FALLBACK grant, for a template or ability the APK tables do not name: the
+/// tier-10 / offset-1 case of [`grade_bonus_ranks_for`] (report #705).
 fn grade_bonus_ranks(tier: u8) -> u8 {
     // The game's formula is `(itemTier - ability.bonusRanksOffset) / DIVISOR +
     // xValueByTier[tier]`. We carry neither input, so the first term is pinned at
@@ -1491,6 +1493,64 @@ fn grade_bonus_ranks(tier: u8) -> u8 {
 #[cfg(test)]
 mod bonus_ranks_divisor {
     use super::grade_bonus_ranks;
+    use super::{ability_bonus_ranks_offset, grade_bonus_ranks_for, jewellery_template_tier};
+
+    /// Report #705: the full formula over the shipped inputs. The tier-10 rows
+    /// reproduce the old constant; lower tiers and offset-4 abilities do not.
+    #[test]
+    fn the_grant_uses_the_template_tier_and_the_ability_offset() {
+        // Every tier-10 ring with an offset-1 ability: the owner's +5 per ring.
+        assert_eq!(grade_bonus_ranks_for(2, 10, 1), 5);
+        assert_eq!(grade_bonus_ranks_for(1, 10, 1), 4);
+        assert_eq!(
+            grade_bonus_ranks_for(2, 10, 0),
+            5,
+            "10/3 = 3, as for offset 1"
+        );
+        // Lower template tiers.
+        assert_eq!(grade_bonus_ranks_for(2, 6, 1), 3, "Gold Sapphire Necklace");
+        assert_eq!(grade_bonus_ranks_for(2, 7, 1), 4, "Gold Emerald Necklace");
+        assert_eq!(grade_bonus_ranks_for(2, 8, 1), 4, "Ebony Diamond Necklace");
+        assert_eq!(grade_bonus_ranks_for(2, 9, 1), 4, "Ebony Atronite");
+        // Offset 4 (Reckless Fury, Magicka Surge, Echo Weapon) on tier 10: 6/3 = 2.
+        assert_eq!(grade_bonus_ranks_for(2, 10, 4), 4);
+        assert_eq!(grade_bonus_ranks_for(0, 10, 1), 0, "tier 0 is no property");
+    }
+
+    /// The generated table carries the APK values the formula reads.
+    #[test]
+    fn the_generated_inputs_carry_the_apk_values() {
+        assert_eq!(
+            jewellery_template_tier("36c43eae-867b-44e6-a45e-5065c4f86002"),
+            Some(6)
+        );
+        assert_eq!(
+            jewellery_template_tier("54a7fc91-93e7-4908-a29a-0667d0b07179"),
+            Some(10)
+        );
+        assert_eq!(
+            jewellery_template_tier("240eb001-fe3e-4899-b0cc-dd87cb8a72b6"),
+            Some(10)
+        );
+        // Enchantment Synergy (1), Echo Weapon (4); control: an unknown template.
+        assert_eq!(
+            ability_bonus_ranks_offset("780b82d1-a371-4454-baea-e18389f315e5"),
+            Some(1)
+        );
+        assert_eq!(
+            jewellery_template_tier("00000000-0000-0000-0000-000000000000"),
+            None
+        );
+        // Every grade property's ability has an offset, so none falls back.
+        for g in super::gamedata::GRADE_PROPERTIES.iter() {
+            assert!(
+                ability_bonus_ranks_offset(g.ability_uuid).is_some(),
+                "{} boosts {} which has no bonus_ranks_offset",
+                g.editor_name,
+                g.ability_uuid
+            );
+        }
+    }
 
     /// The whole point of the change: the numbers are unchanged, but they now come
     /// out of the game's arithmetic rather than a `match`.
@@ -1524,18 +1584,102 @@ mod bonus_ranks_divisor {
 /// Split out from `from_character` so it is testable without constructing a whole
 /// character: the collection half and the application half are where the bugs live,
 /// and neither is reachable from a test of the tier rule alone.
+#[cfg(test)]
 fn collect_grade_bonus(
     grading: &[blades_lib::user_data::ItemSingleProperty],
     out: &mut std::collections::HashMap<String, u16>,
 ) {
+    collect_grade_bonus_for_item("", grading, out);
+}
+
+/// [`collect_grade_bonus`] for a real item: the grant depends on the item
+/// TEMPLATE's `_tier` as well as the affix tier (report #705), so a tier-6 Gold
+/// Sapphire Necklace grants fewer ranks than a tier-10 Ebony Faerite one.
+fn collect_grade_bonus_for_item(
+    template: &str,
+    grading: &[blades_lib::user_data::ItemSingleProperty],
+    out: &mut std::collections::HashMap<String, u16>,
+) {
+    let item_tier = jewellery_template_tier(template);
     for prop in grading {
         let guid = prop.id.as_hyphenated().to_string();
         let Some(g) = gamedata::grade_property(&guid) else {
             continue;
         };
         let tier = prop.tier.min(u8::MAX as u64) as u8;
-        *out.entry(g.ability_uuid.to_string()).or_insert(0) += u16::from(grade_bonus_ranks(tier));
+        let ranks = match (item_tier, ability_bonus_ranks_offset(g.ability_uuid)) {
+            (Some(item_tier), Some(offset)) => grade_bonus_ranks_for(tier, item_tier, offset),
+            // A template or ability the APK tables do not name keeps the measured
+            // tier-10 grant rather than silently granting nothing.
+            _ => grade_bonus_ranks(tier),
+        };
+        *out.entry(g.ability_uuid.to_string()).or_insert(0) += u16::from(ranks);
     }
+}
+
+/// The two shipped inputs of the bonus-rank formula, generated by
+/// `script/extract_grade_bonus_inputs.py` from the APK tables.
+struct GradeBonusInputs {
+    jewellery_template_tier: HashMap<String, i32>,
+    ability_bonus_ranks_offset: HashMap<String, i32>,
+}
+
+fn grade_bonus_inputs() -> &'static GradeBonusInputs {
+    static INPUTS: std::sync::OnceLock<GradeBonusInputs> = std::sync::OnceLock::new();
+    INPUTS.get_or_init(|| {
+        let raw: Value = serde_json::from_str(include_str!("grade_bonus_inputs.json"))
+            .unwrap_or_else(|e| panic!("grade_bonus_inputs.json failed to parse: {e}"));
+        let table = |key: &str| -> HashMap<String, i32> {
+            raw[key]
+                .as_object()
+                .unwrap_or_else(|| panic!("grade_bonus_inputs.json has no {key}"))
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), i32::try_from(v.as_i64()?).ok()?)))
+                .collect()
+        };
+        GradeBonusInputs {
+            jewellery_template_tier: table("jewelleryTemplateTier"),
+            ability_bonus_ranks_offset: table("abilityBonusRanksOffset"),
+        }
+    })
+}
+
+/// `ItemTemplate._tier` of a ring or necklace template; `None` for anything else.
+fn jewellery_template_tier(template: &str) -> Option<i32> {
+    grade_bonus_inputs()
+        .jewellery_template_tier
+        .get(template)
+        .copied()
+}
+
+/// `LearnableAbility._bonusRanksOffset` of an ability.
+fn ability_bonus_ranks_offset(ability_uuid: &str) -> Option<i32> {
+    grade_bonus_inputs()
+        .ability_bonus_ranks_offset
+        .get(ability_uuid)
+        .copied()
+}
+
+/// The client's grant, `AbilityBonusRanksBonusInstance$$InitializeData@0x1E827CC`:
+///
+/// ```text
+///   FloorToInt((item._template._tier - ability._bonusRanksOffset) / 3)
+///     + (int) xValueByTier[tier]
+/// ```
+///
+/// The division is integer (`sdiv`, truncating toward zero) before `FloorToInt`.
+/// [`grade_bonus_ranks`] pinned the first term at 10 / 3 = 3, which is right only
+/// for a tier-10 item and an offset of 1 (or 0): every tier-10 ring, and the
+/// Ebony Faerite Necklace. A tier-6 Gold Sapphire Necklace grants 1 + x, a tier-7/8
+/// necklace 2 + x, and the three offset-4 abilities (Reckless Fury, Magicka Surge,
+/// Echo Weapon) get 2 + x even on tier-10 jewellery.
+fn grade_bonus_ranks_for(tier: u8, item_tier: i32, offset: i32) -> u8 {
+    if tier == 0 {
+        return 0;
+    }
+    const BONUS_RANKS_DIVISOR: i32 = 3;
+    let x_value = i32::from(tier.min(2));
+    ((item_tier - offset) / BONUS_RANKS_DIVISOR + x_value).clamp(0, i32::from(u8::MAX)) as u8
 }
 
 /// Raise each equipped ability by its accumulated jewellery bonus, clamped to the
@@ -3546,6 +3690,52 @@ mod learned_perk_tests {
         assert!(close(lo.opportunist_physical, 50.4));
     }
 
+    /// Report #705: a necklace's Enchantment Synergy bonus ranks depend on the
+    /// necklace TEMPLATE's tier. `FloorToInt((_tier - _bonusRanksOffset) / 3) +
+    /// xValueByTier[tier]` (`AbilityBonusRanksBonusInstance$$InitializeData
+    /// @0x1E827CC`): a tier-6 Gold Sapphire Necklace with the tier-2 affix grants
+    /// (6 - 1) / 3 + 2 = 3, so learned rank 2 becomes rank 5 (19%), not the 7 (25%)
+    /// the tier-10 constant gave. The tier-10 Ebony Faerite Necklace still grants 5.
+    #[test]
+    fn synergy_necklace_ranks_follow_the_necklace_template_tier() {
+        const SYNERGY_BONUS_RANKS: &str = "7ed4d49b-5053-4a5d-bbac-b32a96871a85";
+        const GOLD_SAPPHIRE_NECKLACE: &str = "36c43eae-867b-44e6-a45e-5065c4f86002"; // tier 6
+        const GOLD_EMERALD_NECKLACE: &str = "9e0714d7-2a10-406d-a3eb-9b8ca95e14ad"; // tier 7
+        const EBONY_FAERITE_NECKLACE: &str = "54a7fc91-93e7-4908-a29a-0667d0b07179"; // tier 10
+        let synergy_with = |necklace: &str, affix_tier: u64| {
+            let mut item = item_with_enchants(Uuid::parse_str(necklace).unwrap(), &[]);
+            item.properties.grading = vec![ItemSingleProperty {
+                id: Uuid::parse_str(SYNERGY_BONUS_RANKS).unwrap(),
+                tier: affix_tier,
+            }];
+            from_character(
+                &character(Value::Null, json!({ ENCHANTMENT_SYNERGY: 2 })),
+                &inventory(vec![item]),
+            )
+            .perks
+            .enchantment_synergy
+        };
+        // Literals from the shipped rank table: r4 0.16, r5 0.19, r6 0.22, r7 0.25.
+        let gold_sapphire = synergy_with(GOLD_SAPPHIRE_NECKLACE, 2);
+        assert!(
+            close(gold_sapphire, 0.19),
+            "tier-6 necklace: rank 2+3 = 5, got {gold_sapphire}"
+        );
+        let gold_sapphire_t1 = synergy_with(GOLD_SAPPHIRE_NECKLACE, 1);
+        assert!(
+            close(gold_sapphire_t1, 0.16),
+            "tier-6, affix 1: 2+2 = 4, got {gold_sapphire_t1}"
+        );
+        let gold_emerald = synergy_with(GOLD_EMERALD_NECKLACE, 2);
+        assert!(
+            close(gold_emerald, 0.22),
+            "tier-7: rank 2+(6/3+2) = 6, got {gold_emerald}"
+        );
+        // control: the tier-10 necklace keeps the +5 the owner's menu showed on rings.
+        let ebony = synergy_with(EBONY_FAERITE_NECKLACE, 2);
+        assert!(close(ebony, 0.25), "tier-10 necklace: 2+5 = 7, got {ebony}");
+    }
+
     #[test]
     fn enchantment_synergy_matches_oracle_v4_stacked_fortify_scope() {
         let weapon = item_with_enchants(
@@ -4581,6 +4771,118 @@ mod report_562_material_block_bonus {
         );
         assert!((got - 27.0).abs() < 0.5, "frost {got}, retail 27.0");
     }
+
+    /// Report #815: "a high block with a Stalhrim shield may not protect against the
+    /// stun from Ice Spike". Runs the real spell path (`resolve_ability`) against a
+    /// fighter built from the Stalhrim Shield template at temper 10, guarding.
+    ///
+    /// Retail rule for the stun (`AbilityApplyIceSpikeDamage$$OnDamage@0x1e8ea14`):
+    /// the hit's post-mitigation **Frost** component strictly greater than
+    /// `_damageToCauseStagger`, target without Absorb. There is no block exemption.
+    /// The shield's "+Block Rating vs Frost" (2.667 x 360 = 960) is a flat additive
+    /// after the optimal boost (`Actor$$ResolveBlocking@0x1c54284`).
+    mod report_815_ice_spike_vs_matching_shield {
+        use super::*;
+        use crate::arena::combat::damage::{DamageModel, RetailDamageModel};
+        use crate::arena::combat::perks::CasterPerks;
+        use crate::arena::combat::state::{ActiveSide, Fighter};
+        use std::time::{Duration, Instant};
+
+        const ICE_SPIKE: &str = "cfee0b02-6d91-4d34-869c-a7e54329060d";
+
+        /// Post-block, post-resistance Frost of one Ice Spike on a guarding fighter.
+        /// `guard_age` decides the phase: < 2.0 s is a high (optimal) block.
+        fn ice_spike_frost(
+            defender: &Loadout,
+            rank: u8,
+            guard_age: f32,
+            caster: &CasterPerks<'_>,
+        ) -> (f32, f32) {
+            let t0 = Instant::now();
+            let mut f = Fighter::new(1, 565, defender.clone(), t0);
+            f.raise_guard(t0);
+            let now = t0 + Duration::from_secs_f32(guard_age);
+            let r = RetailDamageModel.resolve_ability(
+                ICE_SPIKE,
+                rank,
+                caster,
+                &f,
+                ActiveSide::Middle,
+                now,
+            );
+            assert!(r.blocked, "rank {rank}: the guard must take the spell");
+            let frost = r
+                .components
+                .iter()
+                .filter(|(t, _)| *t == DamageType::Frost)
+                .map(|(_, v)| *v)
+                .sum();
+            let threshold =
+                crate::arena::combat::gamedata::ability_rank_clamped(ICE_SPIKE, rank as u16)
+                    .and_then(|r| r.damage_to_cause_stagger())
+                    .expect("Ice Spike ships _damageToCauseStagger");
+            (frost, threshold)
+        }
+
+        /// An unbuffed Ice Spike of ANY rank is held below its stun threshold by a
+        /// high block with a T10 Stalhrim shield, even without Elemental Protection.
+        #[test]
+        fn a_high_stalhrim_block_stops_every_unbuffed_ice_spike_stun() {
+            let lo = loadout(STALHRIM_SHIELD, 10);
+            for rank in 1..=14u8 {
+                let (frost, threshold) = ice_spike_frost(&lo, rank, 0.5, &CasterPerks::none());
+                assert!(
+                    frost <= threshold,
+                    "rank {rank}: {frost:.1} frost after a high block > stun threshold {threshold:.1}"
+                );
+            }
+        }
+
+        /// The same high block does NOT guarantee safety: the stun compares the
+        /// frost that gets THROUGH, so a caster's flat frost bonuses (Fortify Frost
+        /// Damage, Augmented Frost, Maximum Power) can carry a rank-14 spike over the
+        /// threshold. This is the retail rule, not a block failure.
+        #[test]
+        fn a_buffed_ice_spike_can_still_stun_through_a_high_stalhrim_block() {
+            let lo = loadout(STALHRIM_SHIELD, 10);
+            // Three T10 Fortify Frost Damage pieces (9.66 each, shipped) at Enchantment
+            // Synergy rank 7 (+25 %): 36.2 flat frost.
+            let fortify = [(DamageType::Frost, 3.0 * 9.66_f32 * 1.25)];
+            let caster = CasterPerks {
+                element_fortify: &fortify,
+                ..CasterPerks::none()
+            };
+            let (frost, threshold) = ice_spike_frost(&lo, 14, 0.5, &caster);
+            assert!(
+                frost > threshold,
+                "three Fortify Frost pieces should carry rank 14 through: {frost:.1} vs {threshold:.1}"
+            );
+        }
+
+        /// A LOW block (guard up past 2.0 s) uses R x 1, so a high-rank spike stuns
+        /// through it even with Stalhrim's frost bonus.
+        #[test]
+        fn a_low_stalhrim_block_lets_a_high_rank_spike_stun() {
+            let lo = loadout(STALHRIM_SHIELD, 10);
+            let (frost, threshold) = ice_spike_frost(&lo, 14, 2.5, &CasterPerks::none());
+            assert!(
+                frost > threshold,
+                "rank 14 after a low block: {frost:.1} vs {threshold:.1}"
+            );
+        }
+
+        /// Control: with no matching bonus (Dragonscale T10, same 360 rating), the
+        /// same high block lets an unbuffed rank-12 spike stun.
+        #[test]
+        fn without_the_frost_bonus_a_high_block_does_not_stop_the_stun() {
+            let lo = loadout(DRAGONSCALE_SHIELD, 10);
+            let (frost, threshold) = ice_spike_frost(&lo, 12, 0.5, &CasterPerks::none());
+            assert!(
+                frost > threshold,
+                "rank 12 vs Dragonscale high block: {frost:.1} vs {threshold:.1}"
+            );
+        }
+    }
 }
 
 /// Report #608 follow-up: "check the additional 15% enchantment for all armor".
@@ -4778,5 +5080,262 @@ pub(crate) mod fortify_primary_on_every_item {
                 .abs()
                 < 1e-6
         );
+    }
+}
+
+/// Report #708 (Enchantment Synergy audit, part 04): the ARMOUR pool — helmet,
+/// cuirass and boots carry Fortify Health/Stamina/Magicka and Resist
+/// Fire/Frost/Shock/Poison as primaries, and Fortify Healing, Physical/Elemental
+/// Mercy, Resist Slashing/Cleaving/Bashing, Resist Spells and Shorten Elemental
+/// Statuses as secondaries (`deploy/static/enchanting.json` recipes for slots
+/// 1/3/7; `SecondaryEnchantmentEffectDataList` in the APK). Every one of their
+/// bonus instances reads `ItemPropertyBonusInstance.GetXValue@0x24d0a84`, i.e.
+/// `raw × (1 + Σ Fortify Primary on the item [primaries only] + Synergy if the
+/// same property id is on 2+ equipped items)`; a material property
+/// (`_propertyType` 2) returns 1.0 from `GetXValueMultiplier@0x24d0d2c` before
+/// either is added. Expected values are literals from the shipped tier tables.
+#[cfg(test)]
+mod armor_synergy_708 {
+    use super::*;
+    use blades_lib::user_data::{
+        Backpack, Item, ItemPropertiesAll, ItemSingleProperty, SingleEquippedItem, Treasury,
+    };
+    use serde_json::json;
+
+    const ENCHANTMENT_SYNERGY: &str = "780b82d1-a371-4454-baea-e18389f315e5";
+    const FORTIFY_HEALTH: &str = "b4de8d1b-d8a1-4575-8517-c1e5800a7525";
+    const FORTIFY_STAMINA: &str = "3335b921-b380-4144-8414-06832e29b011";
+    const RESIST_FIRE: &str = "464bedb7-a631-43b6-a2df-f65f089d39da";
+    const RESIST_SPELLS: &str = "33f866a5-f2f5-46af-ac13-fa5f02bedfbf";
+    const RESIST_SLASHING: &str = "d12b80eb-1c2e-42a3-b939-b92e308f1b22";
+    const PHYSICAL_MERCY: &str = "10f57d40-98e9-4181-972b-d654f81afc27";
+    const ELEMENTAL_MERCY: &str = "d8638848-d706-4ddd-b096-2a56e7696436";
+    const FORTIFY_HEALING: &str = "c02cf339-2c63-4456-bdd1-f4ad1e25bf3f";
+    const SHORTEN_ELEMENTAL: &str = "5d3eb782-7789-4f28-81b8-3b547f6633ea";
+    const FORTIFY_PRIMARY: &str = "64a15ab5-f7be-42be-ad25-4a136a4ec62a";
+
+    const ELVEN_HELMET: &str = "9dd7847c-47c5-41ec-9348-cadbbfe9eb3d";
+    const ELVEN_ARMOR: &str = "c27073f5-a144-4c3a-a950-ad207e6ba94b";
+    const ELVEN_BOOTS: &str = "c3ef8fda-5698-468e-9553-7a84f8cd9418";
+    const NECKLACE: &str = "54a7fc91-93e7-4908-a29a-0667d0b07179";
+    const PALADINS_HELMET: &str = "0c39d0f3-79c8-4e58-b435-3622a42e4d3d";
+    const PALADINS_MAIL: &str = "2fee3aa3-7ce8-4f28-85fc-bc03bf467bea";
+    const BOOTS_OF_DISPERSION: &str = "21a977f0-1382-4956-a7ce-afe9bb8f0fe7";
+    const GOLDEN_CHAMPIONS_HELM: &str = "e8ed4e66-2957-431e-a0a5-810ad443a88c";
+
+    fn item(template: &str, enchants: &[(&str, u64)]) -> Item {
+        Item {
+            item_template_id: Uuid::parse_str(template).unwrap(),
+            tempering_level: 0,
+            durability: 75.0,
+            grade: None,
+            arcane_tier: None,
+            properties: ItemPropertiesAll {
+                enchanting: enchants
+                    .iter()
+                    .map(|(id, tier)| ItemSingleProperty {
+                        id: Uuid::parse_str(id).unwrap(),
+                        tier: *tier,
+                    })
+                    .collect(),
+                grading: vec![],
+            },
+        }
+    }
+
+    fn wear(items: Vec<Item>, synergy_rank: u8) -> Loadout {
+        let mut lo = blades_lib::user_data::Loadout::default();
+        for (i, item) in items.into_iter().enumerate() {
+            let slot = Uuid::from_u128(1000 + i as u128);
+            lo.equipped_items.0.insert(
+                slot,
+                SingleEquippedItem {
+                    id: Uuid::from_u128(2000 + i as u128),
+                    slot,
+                    item,
+                },
+            );
+        }
+        let inventory = CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: lo,
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        let learned = if synergy_rank > 0 {
+            json!({ ENCHANTMENT_SYNERGY: synergy_rank })
+        } else {
+            json!({})
+        };
+        let character = CompleteCharacter {
+            level: 50,
+            equipped_abilities: Value::Null,
+            abilities: learned,
+            ..Default::default()
+        };
+        from_character(&character, &inventory)
+    }
+
+    fn resist(lo: &Loadout, ty: DamageType) -> f32 {
+        lo.resistances
+            .iter()
+            .filter(|(t, _)| *t == ty)
+            .map(|(_, v)| *v)
+            .sum()
+    }
+
+    fn assert_close(got: f32, want: f32, what: &str) {
+        assert!((got - want).abs() < 0.01, "{what}: got {got}, want {want}");
+    }
+
+    #[test]
+    fn fortify_health_mixed_tiers_stack_with_synergy() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_HEALTH, 10)]),
+                item(ELVEN_ARMOR, &[(FORTIFY_HEALTH, 6)]),
+            ],
+            7,
+        );
+        assert_close(lo.perks.enchantment_synergy, 0.25, "Synergy rank 7");
+        assert_close(lo.max_health_bonus, (110.64 + 85.31) * 1.25, "Fortify Health");
+    }
+
+    #[test]
+    fn fortify_health_without_the_perk_is_the_raw_sum() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_HEALTH, 10)]),
+                item(ELVEN_ARMOR, &[(FORTIFY_HEALTH, 10)]),
+            ],
+            0,
+        );
+        assert_close(lo.max_health_bonus, 2.0 * 110.64, "no perk");
+    }
+
+    #[test]
+    fn fortify_primary_raises_only_its_own_piece() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_HEALTH, 10), (FORTIFY_PRIMARY, 10)]),
+                item(ELVEN_ARMOR, &[(FORTIFY_HEALTH, 10)]),
+            ],
+            7,
+        );
+        assert_close(
+            lo.max_health_bonus,
+            110.64 * 1.40 + 110.64 * 1.25,
+            "FP + Synergy on the helmet, Synergy on the cuirass",
+        );
+    }
+
+    #[test]
+    fn fortify_stamina_two_pieces() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_STAMINA, 10)]),
+                item(ELVEN_BOOTS, &[(FORTIFY_STAMINA, 10)]),
+            ],
+            7,
+        );
+        assert_close(lo.max_stamina_bonus, 2.0 * 138.33 * 1.25, "Fortify Stamina");
+    }
+
+    #[test]
+    fn three_resist_fire_pieces_rank_2() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(RESIST_FIRE, 10)]),
+                item(ELVEN_ARMOR, &[(RESIST_FIRE, 10)]),
+                item(ELVEN_BOOTS, &[(RESIST_FIRE, 10)]),
+            ],
+            2,
+        );
+        assert_close(lo.perks.enchantment_synergy, 0.10, "Synergy rank 2");
+        // Elven armour carries no material fire resistance.
+        assert_close(resist(&lo, DamageType::Fire), 3.0 * 67.2 * 1.10, "Resist Fire");
+    }
+
+    #[test]
+    fn different_physical_resists_do_not_match() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(RESIST_SPELLS, 10)]),
+                item(ELVEN_BOOTS, &[(RESIST_SLASHING, 10)]),
+            ],
+            7,
+        );
+        assert_close(resist(&lo, DamageType::None), 16.8, "lone Resist Spells");
+        let slashing_material = resist(
+            &wear(vec![item(ELVEN_HELMET, &[]), item(ELVEN_BOOTS, &[])], 7),
+            DamageType::Slashing,
+        );
+        assert_close(
+            resist(&lo, DamageType::Slashing) - slashing_material,
+            16.8,
+            "lone Resist Slashing",
+        );
+    }
+
+    #[test]
+    fn mercy_on_armour_matches_mercy_on_the_necklace() {
+        let lo = wear(
+            vec![
+                item(ELVEN_ARMOR, &[(PHYSICAL_MERCY, 10)]),
+                item(NECKLACE, &[(PHYSICAL_MERCY, 10)]),
+                item(ELVEN_BOOTS, &[(ELEMENTAL_MERCY, 10)]),
+            ],
+            7,
+        );
+        assert_close(lo.mercy_physical, 2.0 * 25.2 * 1.25, "Physical Mercy x2");
+        assert_close(lo.mercy_elemental, 10.08, "lone Elemental Mercy");
+    }
+
+    #[test]
+    fn fortify_healing_and_shorten_elemental_statuses() {
+        let lo = wear(
+            vec![
+                item(ELVEN_HELMET, &[(FORTIFY_HEALING, 10), (SHORTEN_ELEMENTAL, 10)]),
+                item(ELVEN_ARMOR, &[(FORTIFY_HEALING, 10), (SHORTEN_ELEMENTAL, 10)]),
+                item(ELVEN_BOOTS, &[(SHORTEN_ELEMENTAL, 10), (FORTIFY_PRIMARY, 10)]),
+            ],
+            7,
+        );
+        assert_close(lo.fortify_healing, 2.0 * 16.6 * 1.25, "Fortify Healing");
+        // A secondary: the boots' Fortify Primary does not raise it.
+        assert_close(lo.status_shorten, 3.0 * 0.15 * 1.25, "Shorten Elemental");
+    }
+
+    #[test]
+    fn paladin_artifacts_synergise_all_three_properties() {
+        let lo = wear(
+            vec![item(PALADINS_HELMET, &[]), item(PALADINS_MAIL, &[])],
+            7,
+        );
+        assert_close(lo.max_health_bonus, 2.0 * 110.64 * 1.25, "Fortify Health");
+        assert_close(resist(&lo, DamageType::None), 2.0 * 16.8 * 1.25, "Resist Spells");
+        assert_close(lo.mercy_physical, 2.0 * 25.2 * 1.25, "Physical Mercy");
+    }
+
+    #[test]
+    fn material_resistance_never_takes_synergy() {
+        // Both carry `Material Resist Shock` (01842871-…): same property id, two
+        // items, but `_propertyType` 2.
+        let set = || {
+            vec![
+                item(BOOTS_OF_DISPERSION, &[]),
+                item(GOLDEN_CHAMPIONS_HELM, &[]),
+            ]
+        };
+        let with = wear(set(), 7);
+        let without = wear(set(), 0);
+        assert_close(
+            resist(&with, DamageType::Shock),
+            resist(&without, DamageType::Shock),
+            "material Shock resistance with vs without Synergy",
+        );
+        assert!(resist(&with, DamageType::Shock) > 67.2, "material part present");
     }
 }
