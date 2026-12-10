@@ -232,7 +232,7 @@ pub fn from_character(character: &CompleteCharacter, inventory: &CompleteInvento
         if let Some(a) = gamedata::armor(&template) {
             armor_pieces.push((a.equipment_slot, a.armor_set));
         }
-        collect_grade_bonus(&eq.item.properties.grading, &mut grade_bonus);
+        collect_grade_bonus_for_item(&template, &eq.item.properties.grading, &mut grade_bonus);
         for (property_uuid, _) in gamedata::mandatory_properties(&template)
             .iter()
             .chain(super::artifact_properties::mandatory_properties(&template))
@@ -1466,6 +1466,8 @@ fn material_magnitude(magnitude: f32, item_rating: Option<f32>) -> f32 {
 /// server: no hits). Generalising means extracting both, and until then this
 /// function is a constant standing in for a formula whose inputs we do not carry.
 /// That is a narrower and better-understood gap than "the divisor is unknown".
+/// The FALLBACK grant, for a template or ability the APK tables do not name: the
+/// tier-10 / offset-1 case of [`grade_bonus_ranks_for`] (report #705).
 fn grade_bonus_ranks(tier: u8) -> u8 {
     // The game's formula is `(itemTier - ability.bonusRanksOffset) / DIVISOR +
     // xValueByTier[tier]`. We carry neither input, so the first term is pinned at
@@ -1491,6 +1493,64 @@ fn grade_bonus_ranks(tier: u8) -> u8 {
 #[cfg(test)]
 mod bonus_ranks_divisor {
     use super::grade_bonus_ranks;
+    use super::{ability_bonus_ranks_offset, grade_bonus_ranks_for, jewellery_template_tier};
+
+    /// Report #705: the full formula over the shipped inputs. The tier-10 rows
+    /// reproduce the old constant; lower tiers and offset-4 abilities do not.
+    #[test]
+    fn the_grant_uses_the_template_tier_and_the_ability_offset() {
+        // Every tier-10 ring with an offset-1 ability: the owner's +5 per ring.
+        assert_eq!(grade_bonus_ranks_for(2, 10, 1), 5);
+        assert_eq!(grade_bonus_ranks_for(1, 10, 1), 4);
+        assert_eq!(
+            grade_bonus_ranks_for(2, 10, 0),
+            5,
+            "10/3 = 3, as for offset 1"
+        );
+        // Lower template tiers.
+        assert_eq!(grade_bonus_ranks_for(2, 6, 1), 3, "Gold Sapphire Necklace");
+        assert_eq!(grade_bonus_ranks_for(2, 7, 1), 4, "Gold Emerald Necklace");
+        assert_eq!(grade_bonus_ranks_for(2, 8, 1), 4, "Ebony Diamond Necklace");
+        assert_eq!(grade_bonus_ranks_for(2, 9, 1), 4, "Ebony Atronite");
+        // Offset 4 (Reckless Fury, Magicka Surge, Echo Weapon) on tier 10: 6/3 = 2.
+        assert_eq!(grade_bonus_ranks_for(2, 10, 4), 4);
+        assert_eq!(grade_bonus_ranks_for(0, 10, 1), 0, "tier 0 is no property");
+    }
+
+    /// The generated table carries the APK values the formula reads.
+    #[test]
+    fn the_generated_inputs_carry_the_apk_values() {
+        assert_eq!(
+            jewellery_template_tier("36c43eae-867b-44e6-a45e-5065c4f86002"),
+            Some(6)
+        );
+        assert_eq!(
+            jewellery_template_tier("54a7fc91-93e7-4908-a29a-0667d0b07179"),
+            Some(10)
+        );
+        assert_eq!(
+            jewellery_template_tier("240eb001-fe3e-4899-b0cc-dd87cb8a72b6"),
+            Some(10)
+        );
+        // Enchantment Synergy (1), Echo Weapon (4); control: an unknown template.
+        assert_eq!(
+            ability_bonus_ranks_offset("780b82d1-a371-4454-baea-e18389f315e5"),
+            Some(1)
+        );
+        assert_eq!(
+            jewellery_template_tier("00000000-0000-0000-0000-000000000000"),
+            None
+        );
+        // Every grade property's ability has an offset, so none falls back.
+        for g in super::gamedata::GRADE_PROPERTIES.iter() {
+            assert!(
+                ability_bonus_ranks_offset(g.ability_uuid).is_some(),
+                "{} boosts {} which has no bonus_ranks_offset",
+                g.editor_name,
+                g.ability_uuid
+            );
+        }
+    }
 
     /// The whole point of the change: the numbers are unchanged, but they now come
     /// out of the game's arithmetic rather than a `match`.
@@ -1524,18 +1584,102 @@ mod bonus_ranks_divisor {
 /// Split out from `from_character` so it is testable without constructing a whole
 /// character: the collection half and the application half are where the bugs live,
 /// and neither is reachable from a test of the tier rule alone.
+#[cfg(test)]
 fn collect_grade_bonus(
     grading: &[blades_lib::user_data::ItemSingleProperty],
     out: &mut std::collections::HashMap<String, u16>,
 ) {
+    collect_grade_bonus_for_item("", grading, out);
+}
+
+/// [`collect_grade_bonus`] for a real item: the grant depends on the item
+/// TEMPLATE's `_tier` as well as the affix tier (report #705), so a tier-6 Gold
+/// Sapphire Necklace grants fewer ranks than a tier-10 Ebony Faerite one.
+fn collect_grade_bonus_for_item(
+    template: &str,
+    grading: &[blades_lib::user_data::ItemSingleProperty],
+    out: &mut std::collections::HashMap<String, u16>,
+) {
+    let item_tier = jewellery_template_tier(template);
     for prop in grading {
         let guid = prop.id.as_hyphenated().to_string();
         let Some(g) = gamedata::grade_property(&guid) else {
             continue;
         };
         let tier = prop.tier.min(u8::MAX as u64) as u8;
-        *out.entry(g.ability_uuid.to_string()).or_insert(0) += u16::from(grade_bonus_ranks(tier));
+        let ranks = match (item_tier, ability_bonus_ranks_offset(g.ability_uuid)) {
+            (Some(item_tier), Some(offset)) => grade_bonus_ranks_for(tier, item_tier, offset),
+            // A template or ability the APK tables do not name keeps the measured
+            // tier-10 grant rather than silently granting nothing.
+            _ => grade_bonus_ranks(tier),
+        };
+        *out.entry(g.ability_uuid.to_string()).or_insert(0) += u16::from(ranks);
     }
+}
+
+/// The two shipped inputs of the bonus-rank formula, generated by
+/// `script/extract_grade_bonus_inputs.py` from the APK tables.
+struct GradeBonusInputs {
+    jewellery_template_tier: HashMap<String, i32>,
+    ability_bonus_ranks_offset: HashMap<String, i32>,
+}
+
+fn grade_bonus_inputs() -> &'static GradeBonusInputs {
+    static INPUTS: std::sync::OnceLock<GradeBonusInputs> = std::sync::OnceLock::new();
+    INPUTS.get_or_init(|| {
+        let raw: Value = serde_json::from_str(include_str!("grade_bonus_inputs.json"))
+            .unwrap_or_else(|e| panic!("grade_bonus_inputs.json failed to parse: {e}"));
+        let table = |key: &str| -> HashMap<String, i32> {
+            raw[key]
+                .as_object()
+                .unwrap_or_else(|| panic!("grade_bonus_inputs.json has no {key}"))
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), i32::try_from(v.as_i64()?).ok()?)))
+                .collect()
+        };
+        GradeBonusInputs {
+            jewellery_template_tier: table("jewelleryTemplateTier"),
+            ability_bonus_ranks_offset: table("abilityBonusRanksOffset"),
+        }
+    })
+}
+
+/// `ItemTemplate._tier` of a ring or necklace template; `None` for anything else.
+fn jewellery_template_tier(template: &str) -> Option<i32> {
+    grade_bonus_inputs()
+        .jewellery_template_tier
+        .get(template)
+        .copied()
+}
+
+/// `LearnableAbility._bonusRanksOffset` of an ability.
+fn ability_bonus_ranks_offset(ability_uuid: &str) -> Option<i32> {
+    grade_bonus_inputs()
+        .ability_bonus_ranks_offset
+        .get(ability_uuid)
+        .copied()
+}
+
+/// The client's grant, `AbilityBonusRanksBonusInstance$$InitializeData@0x1E827CC`:
+///
+/// ```text
+///   FloorToInt((item._template._tier - ability._bonusRanksOffset) / 3)
+///     + (int) xValueByTier[tier]
+/// ```
+///
+/// The division is integer (`sdiv`, truncating toward zero) before `FloorToInt`.
+/// [`grade_bonus_ranks`] pinned the first term at 10 / 3 = 3, which is right only
+/// for a tier-10 item and an offset of 1 (or 0): every tier-10 ring, and the
+/// Ebony Faerite Necklace. A tier-6 Gold Sapphire Necklace grants 1 + x, a tier-7/8
+/// necklace 2 + x, and the three offset-4 abilities (Reckless Fury, Magicka Surge,
+/// Echo Weapon) get 2 + x even on tier-10 jewellery.
+fn grade_bonus_ranks_for(tier: u8, item_tier: i32, offset: i32) -> u8 {
+    if tier == 0 {
+        return 0;
+    }
+    const BONUS_RANKS_DIVISOR: i32 = 3;
+    let x_value = i32::from(tier.min(2));
+    ((item_tier - offset) / BONUS_RANKS_DIVISOR + x_value).clamp(0, i32::from(u8::MAX)) as u8
 }
 
 /// Raise each equipped ability by its accumulated jewellery bonus, clamped to the
@@ -3407,6 +3551,52 @@ mod learned_perk_tests {
             p.conservationist, 0.0,
             "Conservationist is not in the learned map"
         );
+    }
+
+    /// Report #705: a necklace's Enchantment Synergy bonus ranks depend on the
+    /// necklace TEMPLATE's tier. `FloorToInt((_tier - _bonusRanksOffset) / 3) +
+    /// xValueByTier[tier]` (`AbilityBonusRanksBonusInstance$$InitializeData
+    /// @0x1E827CC`): a tier-6 Gold Sapphire Necklace with the tier-2 affix grants
+    /// (6 - 1) / 3 + 2 = 3, so learned rank 2 becomes rank 5 (19%), not the 7 (25%)
+    /// the tier-10 constant gave. The tier-10 Ebony Faerite Necklace still grants 5.
+    #[test]
+    fn synergy_necklace_ranks_follow_the_necklace_template_tier() {
+        const SYNERGY_BONUS_RANKS: &str = "7ed4d49b-5053-4a5d-bbac-b32a96871a85";
+        const GOLD_SAPPHIRE_NECKLACE: &str = "36c43eae-867b-44e6-a45e-5065c4f86002"; // tier 6
+        const GOLD_EMERALD_NECKLACE: &str = "9e0714d7-2a10-406d-a3eb-9b8ca95e14ad"; // tier 7
+        const EBONY_FAERITE_NECKLACE: &str = "54a7fc91-93e7-4908-a29a-0667d0b07179"; // tier 10
+        let synergy_with = |necklace: &str, affix_tier: u64| {
+            let mut item = item_with_enchants(Uuid::parse_str(necklace).unwrap(), &[]);
+            item.properties.grading = vec![ItemSingleProperty {
+                id: Uuid::parse_str(SYNERGY_BONUS_RANKS).unwrap(),
+                tier: affix_tier,
+            }];
+            from_character(
+                &character(Value::Null, json!({ ENCHANTMENT_SYNERGY: 2 })),
+                &inventory(vec![item]),
+            )
+            .perks
+            .enchantment_synergy
+        };
+        // Literals from the shipped rank table: r4 0.16, r5 0.19, r6 0.22, r7 0.25.
+        let gold_sapphire = synergy_with(GOLD_SAPPHIRE_NECKLACE, 2);
+        assert!(
+            close(gold_sapphire, 0.19),
+            "tier-6 necklace: rank 2+3 = 5, got {gold_sapphire}"
+        );
+        let gold_sapphire_t1 = synergy_with(GOLD_SAPPHIRE_NECKLACE, 1);
+        assert!(
+            close(gold_sapphire_t1, 0.16),
+            "tier-6, affix 1: 2+2 = 4, got {gold_sapphire_t1}"
+        );
+        let gold_emerald = synergy_with(GOLD_EMERALD_NECKLACE, 2);
+        assert!(
+            close(gold_emerald, 0.22),
+            "tier-7: rank 2+(6/3+2) = 6, got {gold_emerald}"
+        );
+        // control: the tier-10 necklace keeps the +5 the owner's menu showed on rings.
+        let ebony = synergy_with(EBONY_FAERITE_NECKLACE, 2);
+        assert!(close(ebony, 0.25), "tier-10 necklace: 2+5 = 7, got {ebony}");
     }
 
     #[test]
