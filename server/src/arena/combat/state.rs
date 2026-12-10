@@ -1937,6 +1937,11 @@ pub struct Fighter {
     /// ones that have aged out of [`Self::state_history`]. The wire `firstIndex` is
     /// `transitions_total - state_history.len()`.
     transitions_total: u32,
+    /// Set by [`Self::restart_state_history`] when the inter-round walk has already
+    /// opened the next round's history (at the round-end Emote), so
+    /// [`MatchCombat::reset_fighters_for_next_round`] appends to it instead of
+    /// clearing it a second time. Cleared by that reset.
+    history_restarted_for_round: bool,
     /// A cast pose announced by op53 that the client will hold until a state message
     /// ends it: `(when the channel ends, transitions_total right after op53 recorded
     /// Channeling)`. See [`Self::begin_channel_pose`].
@@ -2315,6 +2320,13 @@ pub struct Fighter {
     /// request (63) itself carries no payload. `None` until the client uploads its
     /// loadout. [Phase 4.3 wire trigger]
     pub equipped_consumable: Option<String>,
+    /// Every consumable this fighter drank in THIS MATCH, by item uuid (report
+    /// #818). Retail's game server reported the same tally to the backend at match
+    /// end (`MatchDetails.Round.Participant.ConsumablesUsed`, a
+    /// `Dictionary<string, int>`, dump.cs:591245), which took the potions out of the
+    /// character's inventory. Counted only for an accepted drink (an op64 went out),
+    /// never reset between rounds, and debited by `arena_economy::persist`.
+    pub consumed_this_match: std::collections::BTreeMap<String, u32>,
     /// An in-flight potion. Retail spreads a restoration over
     /// `_restorationDuration` (2.5 s for every shipped tier) rather than
     /// applying it in one lump, so this is drained by `apply_regen_tick`
@@ -2648,6 +2660,7 @@ impl Fighter {
             scheduled_states: Vec::new(),
             state_history: VecDeque::new(),
             transitions_total: 0,
+            history_restarted_for_round: false,
             channel_pose: None,
             maneuver_pose: None,
             state_entered: now,
@@ -2705,6 +2718,7 @@ impl Fighter {
             continuous_carry: 0.0,
             stats_reduction_carry: 0.0,
             equipped_consumable: None,
+            consumed_this_match: std::collections::BTreeMap::new(),
             pending_restore: None,
             absorb_carry: [0.0; 3],
             active_poison: None,
@@ -2788,6 +2802,31 @@ impl Fighter {
             history: self.packed_state_history(),
             time_in_previous,
         });
+    }
+
+    /// Open the next round's `PvpPlayerStateHistory`: an empty ring whose
+    /// `firstIndex` restarts at 0.
+    ///
+    /// The client clears its own three histories when it enters PostRound
+    /// (`PvpEncounter$$OnEnterPostRound@0x17845c0` -> `PvpAvatar$$ResetStateHistory
+    /// @0x1784770` -> `PvpPlayerStateHistory$$Reset@0x206f284`: list cleared,
+    /// firstIndex = 0), so the round-end Emote is index 0 of the client's new round
+    /// and the InRound Idle is index 1. Retail's server mirrored that: in the capture
+    /// corpus every one of the owner's 186 round-start Idles carries the history
+    /// `[Emote, Idle]` from index 0, never `[Idle]`, and the first restarted frame
+    /// after a RoundEnd is the Emote alone (192 of 249). Clearing only at
+    /// InRound left our ring one entry short of the client's for the whole of round
+    /// 2 and 3, so `PvpAvatar$$CheckShouldForceServerState@0x1792864` compared every
+    /// state at the wrong index and force-reverted the owner whenever a frame lagged
+    /// its local state (report #738: combos fine in round 1, the second strike
+    /// failing or needing a longer hold from round 2 on).
+    pub fn restart_state_history(&mut self) {
+        self.state_history.clear();
+        self.transitions_total = 0;
+        // The pose keys are transition counts, and the count restarts here.
+        self.channel_pose = None;
+        self.maneuver_pose = None;
+        self.history_restarted_for_round = true;
     }
 
     /// `PvpPlayerStateHistory` packed for propId 7, exactly as retail lays it out:
@@ -3340,6 +3379,45 @@ impl Fighter {
         self.weakness_rating = 0.0;
         self.set_logical_state_silently(ActorStateType::Maneuver, now);
         self.schedule_state(ends_at, ActorStateType::Idle);
+        for (status, _) in &removes {
+            self.acknowledge_status_removed(*status);
+        }
+        removes
+    }
+
+    /// End a running stagger because a paralysis landed on top of it (report #814).
+    ///
+    /// `Actor$$ReactToStatusAdded` for Paralyzed (9) enters `ActorParalyzedState` and
+    /// **removes Staggered** (combat-spec 08 §4.2, 12 §4.4), and removing Staggered
+    /// removes `StaggeredWeakness` with it (`Actor$$ReactToStatusRemoved@0x1c57850`).
+    /// We used to keep both running under the paralysis: Powerful Block's weakness
+    /// kept amplifying hits on the paralysed fighter, and a stun longer than the
+    /// paralysis outlived it, so the server refused the fighter's inputs as
+    /// "staggered" after the client (which had already dropped Staggered) let them
+    /// act again.
+    ///
+    /// Returns the op51 removes the clients are owed, weakness first as captured
+    /// (s417: remove 10, then 3), and marks them sent so the end-of-tick diff does not
+    /// repeat them. Does not touch the logical state: the caller enters Paralyzed.
+    /// Empty when the fighter is not staggered.
+    pub fn end_stagger_for_paralysis(&mut self, now: Instant) -> Vec<(StatusEffectType, f32)> {
+        if !self.is_staggered(now) {
+            return Vec::new();
+        }
+        let mut removes = Vec::new();
+        if self.has_staggered_weakness(now)
+            || self
+                .announced_statuses
+                .contains(&StatusEffectType::StaggeredWeakness)
+        {
+            removes.push((StatusEffectType::StaggeredWeakness, 0.0));
+        }
+        let remaining = self.staggered_until.map_or(0.0, |until| {
+            until.saturating_duration_since(now).as_secs_f32()
+        });
+        removes.push((StatusEffectType::Staggered, remaining));
+        self.staggered_until = None;
+        self.weakness_rating = 0.0;
         for (status, _) in &removes {
             self.acknowledge_status_removed(*status);
         }
@@ -5192,10 +5270,14 @@ impl MatchCombat {
             f.pending_state_changes.clear();
             f.scheduled_states.clear();
             // The history ring and its index are per-ROUND (retail's firstIndex
-            // restarts at 0 each round), so they reset with everything else.
-            f.state_history.clear();
-            f.transitions_total = 0;
-            // The pose key is a transition count, and the count restarts here.
+            // restarts at 0 each round). The inter-round walk normally restarted it
+            // already, at the round-end Emote (see `Fighter::restart_state_history`):
+            // the client's round then reads `[Emote, Idle]`, and clearing again here
+            // would put our Idle at index 0 where the client holds its Emote.
+            if !f.history_restarted_for_round {
+                f.restart_state_history();
+            }
+            f.history_restarted_for_round = false;
             f.channel_pose = None;
             f.maneuver_pose = None;
             f.force_actor_state(ActorStateType::Idle, now);

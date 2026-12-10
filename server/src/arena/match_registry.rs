@@ -119,6 +119,93 @@ const SLOT_BIND_GRACE: Duration = Duration::from_secs(3);
 /// moves between two or three networks in a match; the cap only bounds memory.
 const MAX_SEEN_IPS_PER_SLOT: usize = 8;
 
+/// How long a CONNECT `data` word learned from an authoritative binding (#694)
+/// may still bind a later connection to the same account.
+///
+/// Where the word comes from (libil2cpp RE, 2026-12-03): `NetworkClient.Initialize`
+/// (RVA 0x1F7F17C) stores `UnityEngine.Random.Range(int.MinValue, int.MaxValue)`
+/// into `_clientUniqueId` (+0x54), and `NetworkClient.Connect` (0x1F7B328) passes
+/// that field as the `data` argument of `NetController.ClientStart`. Initialize
+/// runs from `PvpClient.Initialize` ← `PvpClientManager.Initialize` — once per
+/// arena session — so one phone keeps one random word for every match until it
+/// leaves the arena, and the word never travels over HTTP. The server therefore
+/// cannot know a word before it has seen it once; it CAN remember whose it was.
+/// Prod 2026-11-29..12-03: 357 words bound by a unique ticket IP, none ever seen
+/// on two characters. Arena sessions last minutes to an hour; a few hours is
+/// comfortably more, and a stale entry can only name an account that is not in
+/// the new match (then it is ignored).
+const LEARNED_CONNECT_DATA_TTL: Duration = Duration::from_secs(6 * 3600);
+
+/// Bound on remembered CONNECT words (#694). Prod sees well under 100 a day.
+const MAX_LEARNED_CONNECT_DATA: usize = 4096;
+
+/// What one ENet CONNECT `data` word is known to belong to (#694).
+#[derive(Clone, Copy, Debug)]
+struct LearnedConnectData {
+    /// The account an authoritative binding put behind this word, or `None` once
+    /// two different accounts were seen with it (a collision — never trusted).
+    account: Option<Uuid>,
+    learned_at: Instant,
+}
+
+/// The registry-wide CONNECT-word memory, shared with every [`Match`] so a
+/// binding can teach it at the moment it is made. Lock order: taken while the
+/// `matches` lock is held, never held while taking another lock.
+type ConnectDataMemory = Arc<Mutex<HashMap<u32, LearnedConnectData>>>;
+
+/// Remember that `data` belongs to `account` (#694). A word claimed by a second
+/// account is poisoned rather than overwritten.
+fn learn_connect_data(memory: &ConnectDataMemory, data: u32, account: Uuid, now: Instant) {
+    if data == 0 {
+        return;
+    }
+    let mut words = memory.lock().unwrap();
+    words.retain(|_, w| now.saturating_duration_since(w.learned_at) < LEARNED_CONNECT_DATA_TTL);
+    if let Some(w) = words.get_mut(&data) {
+        if w.account.is_some() && w.account != Some(account) {
+            warn!(
+                "match registry: ENet CONNECT data {data:#010x} was bound to account {:?} and \
+                 now to {account}; it will no longer identify anyone",
+                w.account
+            );
+            w.account = None;
+        }
+        w.learned_at = now;
+        return;
+    }
+    if words.len() >= MAX_LEARNED_CONNECT_DATA
+        && let Some(oldest) = words
+            .iter()
+            .min_by_key(|(_, w)| w.learned_at)
+            .map(|(&k, _)| k)
+    {
+        words.remove(&oldest);
+    }
+    words.insert(
+        data,
+        LearnedConnectData {
+            account: Some(account),
+            learned_at: now,
+        },
+    );
+}
+
+/// The account `data` is known to belong to, if any (#694).
+fn learned_connect_data_account(
+    memory: &ConnectDataMemory,
+    data: u32,
+    now: Instant,
+) -> Option<Uuid> {
+    if data == 0 {
+        return None;
+    }
+    let words = memory.lock().unwrap();
+    let w = words.get(&data)?;
+    (now.saturating_duration_since(w.learned_at) < LEARNED_CONNECT_DATA_TTL)
+        .then_some(w.account)
+        .flatten()
+}
+
 /// How the registry treats a human peer that drops out of a live match (#506).
 ///
 /// Tracker #506 (HauDrauf, 2026-11-13 10:34 UTC, match edceb0b5): his phone left
@@ -270,9 +357,42 @@ struct Match {
     fallback_logged: bool,
     /// Log-once latch: a frame had to be addressed with no authoritative binding.
     misaddress_logged: bool,
+    /// The registry's CONNECT-word memory (#694): every authoritative binding
+    /// teaches it the peer's word → the slot's account.
+    connect_data_memory: ConnectDataMemory,
 }
 
 impl Match {
+    /// An authoritative binding of `peer` to `slot` was just made: remember that
+    /// the peer's ENet CONNECT word belongs to the slot's account (#694). Never
+    /// called for the FIFO fallback, which is a guess.
+    fn learn_connect_data(&self, peer: SocketAddr, slot: usize) {
+        let Some(data) = self
+            .players
+            .iter()
+            .find(|p| p.addr == peer)
+            .and_then(|p| p.connect_data)
+        else {
+            return;
+        };
+        let Some(account) = self.slot_accounts.get(slot).copied().flatten() else {
+            return;
+        };
+        learn_connect_data(&self.connect_data_memory, data, account, Instant::now());
+    }
+
+    /// The one still-unbound fighter slot held by `account`, if exactly one slot
+    /// of this match is that account's (#694).
+    fn free_slot_of_account(&self, account: Uuid) -> Option<usize> {
+        let mut slots = (0..self.capacity)
+            .filter(|&s| self.slot_accounts.get(s).copied().flatten() == Some(account));
+        let slot = slots.next()?;
+        if slots.next().is_some() || self.peer_to_slot.values().any(|&b| b == slot) {
+            return None;
+        }
+        Some(slot)
+    }
+
     /// Has the account holding `player`'s fighter slot made an authenticated
     /// request from `ip` during this match (#506)? False for a slot with no known
     /// account or no authoritative fighter binding.
@@ -315,7 +435,26 @@ impl Match {
     /// and logged as an error: once frames have gone out under a mapping, silently
     /// swapping a peer's identity mid-match is strictly worse than the original
     /// mistake. `how` names the evidence, for the log.
+    ///
+    /// The evidence names WHO the peer is (ticket IP, playerSessionId, a CONNECT
+    /// word already learned), so the binding also teaches the CONNECT-word memory
+    /// (#694). See [`Self::bind_slot_without_identity`] for the one that does not.
     fn bind_slot(&mut self, peer: SocketAddr, slot: usize, how: &str) -> bool {
+        let bound = self.bind_slot_inner(peer, slot, how);
+        if bound {
+            self.learn_connect_data(peer, slot);
+        }
+        bound
+    }
+
+    /// [`Self::bind_slot`] for evidence about the SLOT only (a single-peer match has
+    /// one possible slot, whoever connected): it must not teach the CONNECT-word
+    /// memory that this peer is that slot's account.
+    fn bind_slot_without_identity(&mut self, peer: SocketAddr, slot: usize, how: &str) -> bool {
+        self.bind_slot_inner(peer, slot, how)
+    }
+
+    fn bind_slot_inner(&mut self, peer: SocketAddr, slot: usize, how: &str) -> bool {
         match self.peer_to_slot.get(&peer) {
             Some(&existing) if existing == slot => return false, // already known
             Some(&existing) => {
@@ -378,6 +517,9 @@ impl Match {
         if free.len() != 1 {
             return;
         }
+        // Not taught to the CONNECT-word memory (#694): elimination knows the slot
+        // only if this peer really belongs to this match, and the match was picked
+        // by IP or allocation order — not by anything that names the peer.
         self.peer_to_slot.insert(unbound[0], free[0]);
         info!(
             "match registry: match {} — peer {} → fighter slot {} (by elimination: last free slot) \
@@ -560,6 +702,10 @@ pub struct MatchRegistry {
     /// Cleared when the address is admitted or rebound, dropped with `connect_data`.
     /// Lock order: a leaf, like `addr_owner`.
     connect_bar: Mutex<HashMap<SocketAddr, Uuid>>,
+    /// ENet CONNECT `data` word → the account an authoritative binding put behind
+    /// it (#694). Lets two phones on one public IP be told apart in their next
+    /// matches of the same arena session (see [`LEARNED_CONNECT_DATA_TTL`]).
+    connect_data_memory: ConnectDataMemory,
 }
 
 /// **DEBUG/experimental.** One queued packet injection: raw decrypted s2c
@@ -678,6 +824,7 @@ impl MatchRegistry {
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
+            connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -703,6 +850,7 @@ impl MatchRegistry {
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
+            connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -736,6 +884,7 @@ impl MatchRegistry {
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
+            connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
     }
@@ -940,6 +1089,7 @@ impl MatchRegistry {
                 full_at: None,
                 fallback_logged: false,
                 misaddress_logged: false,
+                connect_data_memory: self.connect_data_memory.clone(),
             },
         );
         let mut pending = self.pending.lock().unwrap();
@@ -1046,11 +1196,35 @@ impl MatchRegistry {
         // reaching this method; excluding it here is a second guard against ever
         // appending the fresh key exchange to its previous match.
         let previous = self.addr_index.lock().unwrap().get(&peer).copied();
+        let connect_data = self.connect_data.lock().unwrap().get(&peer).copied();
+        // #694: a CONNECT word an earlier authoritative binding tied to an account
+        // names this phone even when its public IP is shared with another player's.
+        let known_account = connect_data.and_then(|d| {
+            learned_connect_data_account(&self.connect_data_memory, d, Instant::now())
+        });
         let mut matches = self.matches.lock().unwrap();
-        let gsid = matches
-            .values()
-            .filter(|m| Some(m.game_session_id) != previous && m.accepts_new_connection())
-            .min_by_key(|m| (!m.expected_ip_to_slot.contains_key(&peer.ip()), m.order))
+        let accepting = || {
+            matches
+                .values()
+                .filter(|m| Some(m.game_session_id) != previous && m.accepts_new_connection())
+        };
+        // Two connecting matches both expecting this IP (two phones behind one NAT,
+        // in different matches): an IP binding then rests on which match was picked,
+        // so it must not teach the CONNECT-word memory.
+        let ip_in_several_matches = accepting()
+            .filter(|m| m.expected_ip_to_slot.contains_key(&peer.ip()))
+            .count()
+            > 1;
+        let gsid = accepting()
+            .min_by_key(|m| {
+                (
+                    known_account
+                        .and_then(|a| m.free_slot_of_account(a))
+                        .is_none(),
+                    !m.expected_ip_to_slot.contains_key(&peer.ip()),
+                    m.order,
+                )
+            })
             .map(|m| m.game_session_id)?;
         let m = matches.get_mut(&gsid).expect("just selected");
 
@@ -1061,7 +1235,6 @@ impl MatchRegistry {
         // Submit this peer's key to the capture platform (fire-and-forget; no-op
         // when disabled) so the match's captured frames become decryptable.
         self.submit_key(&crypto, peer);
-        let connect_data = self.connect_data.lock().unwrap().get(&peer).copied();
         m.players.push(PlayerConn {
             addr: peer,
             player_session_id: String::new(), // bound later if/when the psid arrives
@@ -1077,20 +1250,37 @@ impl MatchRegistry {
         if m.players.len() >= m.capacity {
             m.reached_capacity = true;
         }
-        // No psid on the wire — but two cases are still decidable right here:
-        //   1. a single-peer match (solo / vs-bot) has exactly ONE possible fighter
+        // No psid on the wire — but these cases are still decidable right here:
+        //   1. the ticket's trusted HTTP source IP is unique in this match;
+        //   2. a single-peer match (solo / vs-bot) has exactly ONE possible fighter
         //      slot, so admission order cannot be wrong;
-        //   2. if every other peer is already bound, this one is the last free slot.
+        //   3. the CONNECT word was learned from this account in an earlier match of
+        //      the same arena session (#694 — two phones behind one NAT);
+        //   4. if every other peer is already bound, this one is the last free slot.
         // Everything else waits for an identity-bearing c2s frame (or the bounded
         // SLOT_BIND_GRACE fallback); `tick_matches` holds the identity burst until then.
+        let learned_slot = known_account.and_then(|a| m.free_slot_of_account(a));
         if let Some(slot) = m.expected_ip_to_slot.get(&peer.ip()).copied() {
-            m.bind_slot(peer, slot, "trusted matchmaking HTTP source IP");
+            if ip_in_several_matches {
+                m.bind_slot_without_identity(peer, slot, "trusted matchmaking HTTP source IP");
+            } else {
+                m.bind_slot(peer, slot, "trusted matchmaking HTTP source IP");
+            }
         } else if m.capacity <= 1 {
             let slot = m.psid_to_slot.values().copied().min().unwrap_or(0);
-            m.bind_slot(
+            m.bind_slot_without_identity(
                 peer,
                 slot,
                 "single-peer match — only one possible fighter slot",
+            );
+        } else if let Some(slot) = learned_slot {
+            m.bind_slot(
+                peer,
+                slot,
+                &format!(
+                    "ENet CONNECT data {:#010x} learned from this account's earlier match",
+                    connect_data.unwrap_or_default()
+                ),
             );
         } else {
             m.bind_by_elimination();
@@ -3260,6 +3450,169 @@ mod tests {
             "ENet admission order ≠ ticket order must NOT change who is which fighter.\n  {}",
             failures.join("\n  "),
         );
+    }
+
+    // ── #694: two phones behind one public IP ───────────────────────────────────
+    // Prod 2026-12-01: Diablo and Viventus share 76.35.86.156. Their CONNECT words
+    // (random per arena session, see LEARNED_CONNECT_DATA_TTL) were each bound by a
+    // unique ticket IP in a match against someone else, then their next match
+    // against each other (f353b0f5, 06:05) fell back to FIFO and swapped them.
+
+    const HOME_IP: &str = "76.35.86.156";
+    const DIABLO_DATA: u32 = 0xb563_670a;
+    const VIVENTUS_DATA: u32 = 0xd98d_2a4c;
+
+    /// Allocate a 2-human match whose ticket `i` is `accounts[i]` from `ips[i]`.
+    fn pvp_match(reg: &MatchRegistry, accounts: [Uuid; 2], ips: [&str; 2]) -> Uuid {
+        let gsid = Uuid::new_v4();
+        let ips: Vec<Option<IpAddr>> = ips.iter().map(|ip| Some(ip.parse().unwrap())).collect();
+        assert!(reg.allocate_with_bots_and_peer_ips(
+            &[Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+            vec![
+                ident_loadout("Slot0", UUID_A),
+                ident_loadout("Slot1", UUID_B)
+            ],
+            gsid,
+            0,
+            &ips,
+            MatchRankingContext::default(),
+        ));
+        reg.set_slot_accounts(gsid, &[Some(accounts[0]), Some(accounts[1])]);
+        gsid
+    }
+
+    /// The ENet CONNECT event, then the op-0x38 key exchange.
+    fn connect(reg: &MatchRegistry, addr: &str, data: u32) -> SocketAddr {
+        let addr: SocketAddr = addr.parse().unwrap();
+        reg.note_connect(addr, data);
+        reg.admit_connection(addr, &[9u8; 32]).expect("admitted");
+        addr
+    }
+
+    fn slot_of(reg: &MatchRegistry, gsid: Uuid, addr: SocketAddr) -> Option<usize> {
+        reg.matches
+            .lock()
+            .unwrap()
+            .get(&gsid)
+            .unwrap()
+            .peer_to_slot
+            .get(&addr)
+            .copied()
+    }
+
+    /// Diablo vs HauDrauf, then Viventus vs HauDrauf: each household phone is the
+    /// only ticket from the home IP, so the IP binds it — and teaches its word.
+    fn household_plays_others_first(reg: &MatchRegistry, diablo: Uuid, viventus: Uuid) {
+        let haudrauf = Uuid::new_v4();
+        let m1 = pvp_match(reg, [diablo, haudrauf], [HOME_IP, "62.157.57.164"]);
+        let hd = connect(reg, "62.157.57.164:38568", 0xcd43_f510);
+        let d = connect(reg, "76.35.86.156:47265", DIABLO_DATA);
+        assert_eq!(
+            slot_of(reg, m1, d),
+            Some(0),
+            "unique ticket IP binds Diablo"
+        );
+        reg.remove(&hd);
+        reg.remove(&d);
+
+        let m2 = pvp_match(reg, [haudrauf, viventus], ["62.157.57.164", HOME_IP]);
+        let hd = connect(reg, "62.157.57.164:37325", 0xcd43_f510);
+        let v = connect(reg, "76.35.86.156:47266", VIVENTUS_DATA);
+        assert_eq!(
+            slot_of(reg, m2, v),
+            Some(1),
+            "unique ticket IP binds Viventus"
+        );
+        reg.remove(&hd);
+        reg.remove(&v);
+    }
+
+    /// f353b0f5: Diablo (ticket 0) and Viventus (ticket 1), both from the home IP,
+    /// Viventus's phone connects first. Their CONNECT words, learned in their
+    /// previous matches, must bind each to its own fighter at admit — before the
+    /// identity burst, without the FIFO fallback that swapped them on prod.
+    #[test]
+    fn shared_ip_pair_is_bound_by_connect_data_learned_in_earlier_matches() {
+        let reg = MatchRegistry::new(4);
+        let (diablo, viventus) = (Uuid::new_v4(), Uuid::new_v4());
+        household_plays_others_first(&reg, diablo, viventus);
+
+        let gsid = pvp_match(&reg, [diablo, viventus], [HOME_IP, HOME_IP]);
+        let v = connect(&reg, "76.35.86.156:47267", VIVENTUS_DATA);
+        assert_eq!(
+            slot_of(&reg, gsid, v),
+            Some(1),
+            "Viventus connected first, but its CONNECT word names ticket 1 — FIFO would \
+             have made it slot 0 and handed each player the other's character"
+        );
+        let d = connect(&reg, "76.35.86.156:47268", DIABLO_DATA);
+        assert_eq!(slot_of(&reg, gsid, d), Some(0), "Diablo → ticket 0");
+        let matches = reg.matches.lock().unwrap();
+        let m = matches.get(&gsid).unwrap();
+        assert!(m.all_slots_bound(), "bound at admit: no grace wait");
+        assert!(!m.fallback_logged, "no FIFO fallback");
+    }
+
+    /// Control: a word seen only in a match that fell back to FIFO is a guess, not
+    /// evidence. b01a7032 (06:20) was the first match of fresh arena sessions —
+    /// words never seen before — and must still wait, then fall back, as today.
+    #[test]
+    fn connect_data_from_a_fifo_fallback_is_never_learned() {
+        let reg = MatchRegistry::new(4);
+        let (diablo, viventus) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = pvp_match(&reg, [diablo, viventus], [HOME_IP, HOME_IP]);
+        let a = connect(&reg, "76.35.86.156:47277", 0xc1b9_2c5b);
+        let b = connect(&reg, "76.35.86.156:47278", 0x12ec_b5da);
+        assert_eq!(
+            slot_of(&reg, first, a),
+            None,
+            "unknown words: nothing to go on"
+        );
+        let t0 = Instant::now();
+        for i in 0..=40u32 {
+            reg.tick_matches(t0 + Duration::from_millis(100) * i);
+        }
+        assert_eq!(slot_of(&reg, first, a), Some(0), "FIFO fallback committed");
+        reg.remove(&a);
+        reg.remove(&b);
+
+        // Same phones, same session, same pairing, reversed order.
+        let second = pvp_match(&reg, [diablo, viventus], [HOME_IP, HOME_IP]);
+        let b2 = connect(&reg, "76.35.86.156:47279", 0x12ec_b5da);
+        assert_eq!(
+            slot_of(&reg, second, b2),
+            None,
+            "the FIFO guess from the previous match must not become an identity"
+        );
+    }
+
+    /// A word an authoritative binding put behind two different accounts identifies
+    /// nobody (32 random bits make this a collision, not a phone).
+    #[test]
+    fn connect_data_claimed_by_two_accounts_is_not_trusted() {
+        let reg = MatchRegistry::new(4);
+        let (diablo, viventus) = (Uuid::new_v4(), Uuid::new_v4());
+        household_plays_others_first(&reg, diablo, viventus);
+        // Someone else's phone, elsewhere, presents Diablo's word under its own ticket IP.
+        let (other, opp) = (Uuid::new_v4(), Uuid::new_v4());
+        let m = pvp_match(&reg, [other, opp], ["198.51.100.7", "203.0.113.9"]);
+        let o = connect(&reg, "198.51.100.7:4000", DIABLO_DATA);
+        let p = connect(&reg, "203.0.113.9:4000", 0x0bad_f00d);
+        assert_eq!(slot_of(&reg, m, o), Some(0));
+        reg.remove(&o);
+        reg.remove(&p);
+
+        let gsid = pvp_match(&reg, [diablo, viventus], [HOME_IP, HOME_IP]);
+        let d = connect(&reg, "76.35.86.156:47300", DIABLO_DATA);
+        assert_eq!(
+            slot_of(&reg, gsid, d),
+            None,
+            "a poisoned word binds nothing"
+        );
+        // Viventus's word is still good, and elimination then places Diablo.
+        let v = connect(&reg, "76.35.86.156:47301", VIVENTUS_DATA);
+        assert_eq!(slot_of(&reg, gsid, v), Some(1));
+        assert_eq!(slot_of(&reg, gsid, d), Some(0), "by elimination");
     }
 
     /// Regression for the Yaskrava/Flappety match: ticket slot 0 used WireGuard,

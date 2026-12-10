@@ -260,9 +260,14 @@ fn elo_opponent_trophies(own: &PrePvpState, opponent: Option<(&PrePvpState, bool
 
 /// Build the capture-derived `rewardNewLevelArena` object independently of the
 /// match state machine so its exact wire shape can be regression-tested.
+///
+/// `items` are the promotion items this card grants (the Blades piece of a new
+/// arena, #319) — exactly the list the card also puts in
+/// `inventory.backpack.items`, so empty when the card hides them.
 fn promotion_reward_json(
     promo: &crate::arena::arena_ladder::PromotionRewards,
     chests: &[messages::MatchEndChest],
+    items: &[blades_lib::economy::RewardItem],
 ) -> serde_json::Value {
     if promo.is_empty() {
         return serde_json::json!({});
@@ -271,6 +276,13 @@ fn promotion_reward_json(
     let mut value = serde_json::Map::new();
     if !chests.is_empty() {
         value.insert("chests".into(), serde_json::json!(chests));
+    }
+    // The new-arena reward screen lists what this block holds. With the Blades
+    // piece only in `inventory.backpack.items` it showed the Gems and chests and
+    // no piece, and could hang (#762/#763). Same `items` shape as the match
+    // `reward` block's #401 weapon, which the client renders.
+    if !items.is_empty() {
+        value.insert("items".into(), serde_json::json!(items));
     }
     if !promo.stackable_items.is_empty() {
         value.insert(
@@ -1050,6 +1062,17 @@ impl MatchInstance {
                 );
                 return out;
             }
+            // HauDrauf, #678 (2026-12-05): "aus ist dann ganz aus". A player with
+            // Guffaw off does not see even their own: the client plays the
+            // emoter's animation only from this echo, so withholding it is enough.
+            if self.hides_guffaw.get(sender).copied().unwrap_or(false)
+                && crate::global_shop::is_guffaw_emote(&emote_id)
+            {
+                info!(
+                    "combat c2s: slot {sender} op72 PlayEmote (\"{emote_id}\") dropped: the emoter has Guffaw off (#678)"
+                );
+                return out;
+            }
             if let Some(emoter) = self.combat.fighters.get(sender) {
                 let relay = messages::play_emote_relay(emoter.net_object_id, &emote_id);
                 // Echo to the emoter first (its own animation), then relay to the opponent.
@@ -1057,8 +1080,9 @@ impl MatchInstance {
                 if let Some(opp) = self.combat.opponent_of(sender) {
                     // Tracker #678: a viewer who opted out of Guffaw is not sent the
                     // opponent's. #701 (HauDrauf approved): it works both ways, so a
-                    // player who hides Guffaw cannot send it either. The emoter's own
-                    // echo above is never withheld.
+                    // player who hides Guffaw cannot send it either. Together (#773):
+                    // Guffaw reaches the opponent only when BOTH have it on. (An
+                    // emoter with it off never gets here: dropped above, no echo.)
                     let sender_hides = self.hides_guffaw.get(sender).copied().unwrap_or(false);
                     let opp_hides = self.hides_guffaw.get(opp).copied().unwrap_or(false);
                     if (sender_hides || opp_hides)
@@ -1614,6 +1638,9 @@ impl MatchInstance {
                         // and the result own the first ~216 ms.
                         if matches!(state, MatchState::ChooseLoadout) {
                             for f in self.combat.fighters.iter_mut() {
+                                // The client cleared its state history on PostRound, so
+                                // this Emote is index 0 of the next round (report #738).
+                                f.restart_state_history();
                                 f.force_actor_state(super::state::ActorStateType::Emote, now);
                             }
                             out.extend(resolve::drain_state_changes(&mut self.combat, now));
@@ -2286,7 +2313,8 @@ impl MatchInstance {
             // retail does when no tier changes.
             let ladder_promo =
                 arena_ladder::promotion_rewards(p.high_water, post_high_water, level);
-            let reward_new_level_arena = promotion_reward_json(&ladder_promo, &promotion_chests);
+            let reward_new_level_arena =
+                promotion_reward_json(&ladder_promo, &promotion_chests, &inventory_items);
 
             let wallet_gold = f
                 .loadout
@@ -2601,6 +2629,15 @@ impl MatchInstance {
                     }),
                     h2h: h2h_match,
                     hide_helmet: self.reported_hide_helmet(slot),
+                    consumables_used: f
+                        .consumed_this_match
+                        .iter()
+                        .filter_map(|(item, n)| {
+                            uuid::Uuid::parse_str(item)
+                                .ok()
+                                .map(|id| (id, u64::from(*n)))
+                        })
+                        .collect(),
                 });
             }
         }
@@ -2940,7 +2977,7 @@ pub(in crate::arena::combat) mod tests {
             tier: 2,
             level: 86,
         }];
-        let value = super::promotion_reward_json(&promo, &chests);
+        let value = super::promotion_reward_json(&promo, &chests, &[]);
         assert_eq!(
             value["stackableItems"]["d94bab85-53d5-4c9c-a637-acd94fc66c98"],
             serde_json::json!(3)
@@ -2957,7 +2994,7 @@ pub(in crate::arena::combat) mod tests {
     #[test]
     fn a_new_arena_puts_its_gems_on_the_match_end_card() {
         let promo = crate::arena::arena_ladder::promotion_rewards(499, 500, 86);
-        let value = super::promotion_reward_json(&promo, &[]);
+        let value = super::promotion_reward_json(&promo, &[], &[]);
         // Retail's 50, doubled by the owner-approved #390/#391 policy.
         assert_eq!(
             value["currencies"]["470c8f58-a8dd-4c07-8c92-843b785e1139"],
@@ -2970,8 +3007,58 @@ pub(in crate::arena::combat) mod tests {
     fn a_rung_without_currencies_adds_no_currencies_key() {
         let promo = crate::arena::arena_ladder::promotion_rewards(180, 206, 86);
         assert!(promo.currencies.is_empty(), "precondition");
-        let value = super::promotion_reward_json(&promo, &[]);
+        let value = super::promotion_reward_json(&promo, &[], &[]);
         assert!(value.get("currencies").is_none());
+    }
+
+    /// Tracker #762 / #763: the new-arena reward screen is built from
+    /// `rewardNewLevelArena`. It showed the Gems and the Elder chest(s) but never
+    /// the Blades piece, because that piece rode only in `inventory.backpack.items`.
+    /// The piece the card grants must be listed in the promotion block too, in the
+    /// `items` shape the match `reward` block already uses for the #401 weapon.
+    #[test]
+    fn a_new_arena_puts_its_blades_piece_on_the_reward_screen() {
+        let character = uuid::Uuid::from_u128(0x762);
+        let season = uuid::Uuid::from_u128(0x3ee6);
+        let promo = crate::arena::arena_ladder::promotion_rewards(970, 1025, 73);
+        let items = crate::arena::arena_ladder::card_promotion_items(
+            &promo,
+            character,
+            season,
+            &Default::default(),
+            true,
+        );
+        assert_eq!(items.len(), 1, "precondition: 1000 grants the Gauntlets");
+        let chests = vec![super::messages::MatchEndChest {
+            id: "113".into(),
+            tier: 4,
+            level: 73,
+        }];
+        let value = super::promotion_reward_json(&promo, &chests, &items);
+        let listed = value["items"]
+            .as_array()
+            .expect("rewardNewLevelArena.items");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0]["itemTemplateId"],
+            serde_json::json!("2e1fd199-7d1e-4ac1-b6a1-c51d3a92389b"),
+            "Blades Gauntlets"
+        );
+        assert_eq!(listed[0]["id"], serde_json::json!(items[0].id.to_string()));
+        // The rest of the block is unchanged.
+        assert_eq!(value["chests"][0]["tier"], serde_json::json!(4));
+        assert!(value["currencies"].is_object());
+        assert_eq!(value["characterXp"], serde_json::json!(0));
+    }
+
+    /// CONTROL: when the card carries no promotion item (a rung without one, the
+    /// switch off, or the piece already owned) there is no `items` key — the
+    /// retail shape of every captured promotion.
+    #[test]
+    fn a_promotion_without_a_card_item_adds_no_items_key() {
+        let promo = crate::arena::arena_ladder::promotion_rewards(970, 1025, 73);
+        let value = super::promotion_reward_json(&promo, &[], &[]);
+        assert!(value.get("items").is_none());
     }
 
     /// The op51 REMOVE must reach the wire, not just the state layer.
@@ -4809,6 +4896,73 @@ pub(in crate::arena::combat) mod tests {
         panic!("the walk never reached ChooseLoadout");
     }
 
+    /// **Report #738 — round 2 opens the owner's state history at the Emote.** The
+    /// client clears its histories on PostRound (`PvpEncounter$$OnEnterPostRound
+    /// @0x17845c0` -> `PvpAvatar$$ResetStateHistory@0x1784770`), so the round-end
+    /// Emote is its index 0 and the InRound Idle index 1; retail's owner frames carry
+    /// exactly that (186/186 round-start Idles: `[Emote, Idle]` from index 0). We
+    /// cleared at InRound instead, so round 2 started `[Idle]@0`, one entry short of
+    /// the client for the whole round, and `CheckShouldForceServerState@0x1792864`
+    /// compared every state at the wrong index (combos failing from round 2 on).
+    #[test]
+    fn round_two_history_starts_with_the_emote_then_idle_for_both_owners() {
+        let (mut m, t0) = live_inst(2);
+        let (_death, t) = swing_until_death(&mut m, 0, t0);
+        let objs = [
+            m.combat.fighters[0].net_object_id as i64,
+            m.combat.fighters[1].net_object_id as i64,
+        ];
+        // Every generic state frame each OWNER receives about itself, as
+        // (state, packed history), in order.
+        let mut own: [Vec<(i64, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
+        let step = Duration::from_millis(100);
+        for i in 1..=600u32 {
+            for (viewer, b) in m.on_tick(2, t + step * i) {
+                if b.len() <= 2 || b[1] != 0x36 || viewer > 1 {
+                    continue;
+                }
+                let nd = arena_proto::parse_netdata(&b[2..]);
+                if nd.int(3) != Some(39) || nd.int(0) != Some(objs[viewer]) {
+                    continue;
+                }
+                let hist = match nd.get(7) {
+                    Some(arena_proto::NetDataValue::ByteArray(h)) => h.clone(),
+                    other => panic!("39 without a ByteArray history: {other:?}"),
+                };
+                own[viewer].push((nd.int(6).unwrap(), hist));
+            }
+            if m.phase() == FlowState::StateTimeout {
+                break;
+            }
+        }
+        assert_eq!(m.phase(), FlowState::StateTimeout, "round 2 must re-open");
+        let emote = ActorStateType::Emote as u8;
+        let idle = ActorStateType::Idle as u8;
+        for (slot, frames) in own.iter().enumerate() {
+            let e = frames
+                .iter()
+                .find(|(st, _)| *st == emote as i64)
+                .unwrap_or_else(|| panic!("slot {slot}: no round-end Emote: {frames:?}"));
+            assert_eq!(
+                e.1,
+                vec![1, 0, 0, emote],
+                "slot {slot}: the round-end Emote opens the new round's history"
+            );
+            let last = frames.last().unwrap();
+            assert_eq!(last.0, idle as i64, "slot {slot}: round 2 opens in Idle");
+            assert_eq!(
+                last.1,
+                vec![2, 0, 0, emote, idle],
+                "slot {slot}: round 2's Idle is index 1, after the Emote"
+            );
+        }
+        // The resolver's own ring agrees with what went on the wire.
+        assert_eq!(
+            m.combat.fighters[0].packed_state_history(),
+            vec![2, 0, 0, emote, idle]
+        );
+    }
+
     /// **12-D5 / #227 — a round-1 death must be SHOWN.** The client displays a death
     /// only from op29, and `PvpAvatar$$CheckShouldForceServerState@0x1792864` skips a
     /// state message whose history indices it already holds. The fork used to drain a
@@ -5134,6 +5288,275 @@ pub(in crate::arena::combat) mod tests {
             rank4 as f32 > rank1 as f32 * 1.6,
             "rank-4 Ice Spike must hit far harder than rank 1 ({rank4} vs {rank1})"
         );
+    }
+
+    /// Report #712 (Enchantment Synergy audit, part 08): defensive stats across a
+    /// between-rounds gear switch.
+    ///
+    /// The defender's loadout for each round is built by the same `from_character`
+    /// a match start uses, from real item and enchantment ids, and adopted through
+    /// the real between-rounds walk. Every round's mitigation must equal a FRESH
+    /// fighter built from that round's gear: no Armor Rating, Matching Set, Synergy,
+    /// innate or enchanted resistance left over from earlier gear, none counted twice
+    /// when the same gear is kept, and no Ward / Resist Elements carried over.
+    mod defence_across_rounds_712 {
+        use super::super::super::damage::mitigate_components;
+        use super::super::super::state::{ActiveSide, DamageSource, DamageType, Fighter};
+        use super::*;
+        use blades_lib::user_data::{
+            Backpack, CompleteCharacter, CompleteInventory, Item, ItemPropertiesAll,
+            ItemSingleProperty, SingleEquippedItem, Treasury,
+        };
+        use serde_json::{Value, json};
+        use uuid::Uuid;
+
+        const ENCHANTMENT_SYNERGY: &str = "780b82d1-a371-4454-baea-e18389f315e5";
+        const MATCHING_SET: &str = "3dcb91c5-2279-4003-b6a6-53eac6fb86c8";
+        const RESIST_SLASHING: &str = "d12b80eb-1c2e-42a3-b939-b92e308f1b22";
+        const FORTIFY_HEALTH: &str = "b4de8d1b-d8a1-4575-8517-c1e5800a7525";
+        const HELMET: &str = "a0c419d0-613c-44fe-91a3-6e48f88e01cc"; // Daedric Mail, 118.8
+        const CUIRASS: &str = "769fdae8-2341-494f-931e-40d8a4468286"; // 207.9
+        const GAUNTLETS: &str = "9586ac2b-5ee1-4377-ae08-04bb61edfba7"; // 84.15
+        const BOOTS: &str = "919009b4-e38c-408b-a972-b873831204bf"; // 84.15
+        const DEFENDER: &str = "1131a037-716c-49cc-b165-32d8ddc14f49"; // slot 1, "Blank"
+        const HIT: [(DamageType, f32); 2] =
+            [(DamageType::Slashing, 300.0), (DamageType::Fire, 100.0)];
+
+        fn item(template: &str, enchants: &[(&str, u64)]) -> Item {
+            Item {
+                item_template_id: Uuid::parse_str(template).unwrap(),
+                tempering_level: 0,
+                durability: 75.0,
+                grade: None,
+                arcane_tier: None,
+                properties: ItemPropertiesAll {
+                    enchanting: enchants
+                        .iter()
+                        .map(|(id, tier)| ItemSingleProperty {
+                            id: Uuid::parse_str(id).unwrap(),
+                            tier: *tier,
+                        })
+                        .collect(),
+                    grading: vec![],
+                },
+            }
+        }
+
+        /// A level-50 character wearing `items`, with Matching Set rank 9 and
+        /// Enchantment Synergy rank 7, built by the production loadout builder.
+        fn wear(items: Vec<Item>) -> Loadout {
+            let mut lo = blades_lib::user_data::Loadout::default();
+            for (i, item) in items.into_iter().enumerate() {
+                let slot = Uuid::from_u128(1000 + i as u128);
+                lo.equipped_items.0.insert(
+                    slot,
+                    SingleEquippedItem {
+                        id: Uuid::from_u128(2000 + i as u128),
+                        slot,
+                        item,
+                    },
+                );
+            }
+            let inventory = CompleteInventory {
+                backpack: Backpack::default(),
+                loadout: lo,
+                treasury: Treasury::default(),
+                overflow_treasury: Treasury::default(),
+                backpack_version: 1,
+                treasury_version: 0,
+            };
+            let character = CompleteCharacter {
+                level: 50,
+                equipped_abilities: Value::Null,
+                abilities: json!({ MATCHING_SET: 9, ENCHANTMENT_SYNERGY: 7 }),
+                ..Default::default()
+            };
+            let mut out = crate::arena::combat::loadout::from_character(&character, &inventory);
+            out.character_uuid = DEFENDER.into();
+            out.profile_equipped_json = r#"{"equippedItems":{}}"#.to_string();
+            out.profile_character_json = format!(r#"{{"id":"{DEFENDER}","name":"Blank"}}"#);
+            out
+        }
+
+        /// Gear E of part 07: full Divine Daedric Mail (Matching Set applies),
+        /// Resist Slashing T10 on helmet and boots, plus Fortify Health T10 on the
+        /// cuirass.
+        fn full_set() -> Loadout {
+            let rs: &[(&str, u64)] = &[(RESIST_SLASHING, 10)];
+            wear(vec![
+                item(HELMET, rs),
+                item(CUIRASS, &[(FORTIFY_HEALTH, 10)]),
+                item(GAUNTLETS, &[]),
+                item(BOOTS, rs),
+            ])
+        }
+
+        /// The same set with the helmet taken off: no Matching Set (one slot is
+        /// empty), one Resist Slashing fewer, and a cuirass without Fortify Health.
+        fn helmet_off() -> Loadout {
+            wear(vec![
+                item(CUIRASS, &[]),
+                item(GAUNTLETS, &[]),
+                item(BOOTS, &[(RESIST_SLASHING, 10)]),
+            ])
+        }
+
+        /// No armour at all.
+        fn bare() -> Loadout {
+            wear(vec![])
+        }
+
+        /// A live match whose slot 1 fights round 1 in `gear`.
+        fn match_in(gear: Loadout) -> (MatchInstance, Instant) {
+            let (mut m, t) = profiled_live_inst();
+            let f = &mut m.combat.fighters[1];
+            f.adopt_between_rounds_loadout(gear);
+            f.health = f.max_health;
+            (m, t)
+        }
+
+        /// The hit slot 0 lands on `target`, through the production mitigation.
+        fn taken(m: &MatchInstance, target: &Fighter, at: Instant) -> f32 {
+            let mut comps = HIT.to_vec();
+            mitigate_components(
+                &m.combat.fighters[0].loadout,
+                target,
+                DamageSource::Attack,
+                ActiveSide::Right,
+                ActiveSide::Right,
+                &mut comps,
+                at,
+                1.0,
+            )
+            .total
+        }
+
+        /// End the round (`killer` kills the other slot), stage each of `saves` for
+        /// slot 1 in order, and walk the break until the next round is live. Best of
+        /// three: alternate the killer so a third round exists.
+        fn next_round(
+            m: &mut MatchInstance,
+            killer: usize,
+            saves: Vec<Loadout>,
+            t: Instant,
+        ) -> Instant {
+            // Armour this heavy floors a Glass Dagger at 5%: end the round in one hit.
+            m.combat.fighters[1 - killer].health = 1;
+            let (_death, t) = swing_until_death(m, killer, t + Duration::from_secs(4));
+            assert_eq!(m.phase(), FlowState::NextState);
+            for lo in saves {
+                assert!(m.stage_between_rounds_loadout(DEFENDER, lo));
+            }
+            let mut now = t;
+            while m.phase() != FlowState::StateTimeout {
+                now += Duration::from_millis(250);
+                assert!(now < t + Duration::from_secs(60), "walk never went live");
+                m.on_tick(2, now);
+            }
+            now
+        }
+
+        /// Slot 1's mitigation, Armor Rating, Slashing resistance and max Health equal
+        /// a fighter built fresh from `expected`; returns the damage taken.
+        fn assert_fresh(m: &MatchInstance, expected: &Loadout, at: Instant, what: &str) -> f32 {
+            let live = &m.combat.fighters[1];
+            let fresh = Fighter::new(1, live.net_object_id, expected.clone(), at);
+            let (got, want) = (taken(m, live, at), taken(m, &fresh, at));
+            assert!(
+                (got - want).abs() < 1e-3,
+                "{what}: took {got}, a fresh fighter takes {want}"
+            );
+            assert!(
+                (live.armor_rating_at(at) - fresh.armor_rating_at(at)).abs() < 1e-3,
+                "{what}: Armor Rating {} vs {}",
+                live.armor_rating_at(at),
+                fresh.armor_rating_at(at)
+            );
+            let slash = |f: &Fighter| {
+                f.resistance_rating_against_source(
+                    DamageType::Slashing,
+                    DamageSource::Attack,
+                    0.0,
+                    0.0,
+                ) + f.transient_resistance_against(DamageType::Slashing, at)
+            };
+            // Within float noise: the builder sums perk maps in hash order.
+            assert!(
+                (slash(live) - slash(&fresh)).abs() < 1e-3,
+                "{what}: Slashing resistance {} vs {}",
+                slash(live),
+                slash(&fresh)
+            );
+            assert_eq!(live.max_health, fresh.max_health, "{what}: max Health");
+            assert_eq!(
+                live.health, live.max_health,
+                "{what}: the round opens on full Health"
+            );
+            eprintln!(
+                "#712 {what}: A={:.2} R_slash={:.2} maxHP={} took {got:.2} of 300 Slashing + 100 Fire",
+                live.armor_rating_at(at),
+                slash(live),
+                live.max_health
+            );
+            got
+        }
+
+        #[test]
+        fn defensive_stats_follow_a_between_rounds_gear_switch() {
+            let (mut m, t) = match_in(full_set());
+            let r1 = assert_fresh(&m, &full_set(), t, "round 1, full set");
+            // Part 07's setup L: 300 − 63.8 − 75.02 Slashing, 100 − 33.02 Fire.
+            assert!((r1 - 228.16).abs() < 0.02, "round 1: {r1}");
+
+            // A cast Ward and a Resist Elements are still up when round 1 ends.
+            let far = t + Duration::from_secs(600);
+            m.combat.fighters[1].ward_armor.push((500.0, far));
+            m.combat.fighters[1]
+                .transient_resistances
+                .push((DamageType::Slashing, 80.0, far));
+
+            // Round 2: the helmet comes off between rounds.
+            let t2 = next_round(&mut m, 0, vec![helmet_off()], t);
+            let r2 = assert_fresh(&m, &helmet_off(), t2, "round 2, helmet off");
+            assert!(
+                r2 > r1,
+                "less gear must mean more damage taken ({r2} vs {r1})"
+            );
+
+            // Round 3: back into the full set, saved twice.
+            let t3 = next_round(&mut m, 1, vec![full_set(), full_set()], t2);
+            let r3 = assert_fresh(&m, &full_set(), t3, "round 3, full set again");
+            assert!(
+                (r3 - r1).abs() < 1e-3,
+                "nothing counted twice: {r3} vs {r1}"
+            );
+        }
+
+        #[test]
+        fn defensive_stats_hold_steady_when_the_gear_is_kept() {
+            let (mut m, t) = match_in(full_set());
+            let r1 = assert_fresh(&m, &full_set(), t, "kept, round 1");
+            let t2 = next_round(&mut m, 0, vec![], t);
+            let r2 = assert_fresh(&m, &full_set(), t2, "kept, round 2 (no save)");
+            let t3 = next_round(&mut m, 1, vec![full_set()], t2);
+            let r3 = assert_fresh(&m, &full_set(), t3, "kept, round 3 (same gear saved)");
+            assert!(
+                (r1 - r2).abs() < 1e-3 && (r1 - r3).abs() < 1e-3,
+                "{r1} {r2} {r3}"
+            );
+        }
+
+        #[test]
+        fn taking_all_armour_off_between_rounds_leaves_nothing_behind() {
+            let (mut m, t) = match_in(full_set());
+            let t2 = next_round(&mut m, 0, vec![bare()], t);
+            let r2 = assert_fresh(&m, &bare(), t2, "round 2, no armour");
+            assert_eq!(m.combat.fighters[1].armor_rating_at(t2), 0.0);
+            assert!(
+                (r2 - 400.0).abs() < 1e-3,
+                "bare: the whole 400 lands, got {r2}"
+            );
+        }
     }
 
     /// A bot is a COPY of somebody's character. The owner saving a loadout must never
@@ -7686,8 +8109,40 @@ pub(in crate::arena::combat) mod tests {
         assert_eq!(m.phase(), FlowState::StateTimeout);
     }
 
+    /// Tracker #773 (HauDrauf's wording): "Guffaw reaches an opponent only if you
+    /// have both switched it on." Every on/off pair, both directions: the opponent
+    /// gets it only from on+on. HauDrauf, #678 2026-12-05: "aus ist dann ganz aus"
+    /// — a player with it off does not see even their own Guffaw (no echo).
+    #[test]
+    fn guffaw_reaches_the_opponent_only_when_both_have_it_on() {
+        let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
+        for (on0, on1) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (mut m, t0) = live_inst(2);
+            m.guffaw_kill_switch = false;
+            m.set_slot_hides_guffaw(0, !on0);
+            m.set_slot_hides_guffaw(1, !on1);
+            let both = on0 && on1;
+            let expect = |me: usize, opp: usize, me_on: bool| match (both, me_on) {
+                (true, _) => vec![me, opp],
+                (false, true) => vec![me],
+                (false, false) => vec![],
+            };
+            assert_eq!(
+                emote_viewers(&mut m, 0, &guffaw, t0),
+                expect(0, 1, on0),
+                "on {on0}/{on1}, 0 emotes"
+            );
+            assert_eq!(
+                emote_viewers(&mut m, 1, &guffaw, t0),
+                expect(1, 0, on1),
+                "on {on0}/{on1}, 1 emotes"
+            );
+        }
+    }
+
     /// Tracker #678: a viewer who opted out is not sent the opponent's Guffaw; the
-    /// emoter still gets its echo, the other direction is untouched, and every
+    /// emoter (who has it on) still gets its echo, the opted-out player's own Guffaw
+    /// reaches nobody, and every
     /// other emote still reaches the opted-out viewer.
     #[test]
     fn an_opted_out_viewer_does_not_receive_the_opponents_guffaw() {
@@ -7704,10 +8159,9 @@ pub(in crate::arena::combat) mod tests {
             vec![0],
             "the id is matched case-insensitively"
         );
-        assert_eq!(
-            emote_viewers(&mut m, 1, &guffaw, t0),
-            vec![1],
-            "#701: the opted-out player's OWN Guffaw echoes to them but does not reach the opponent"
+        assert!(
+            emote_viewers(&mut m, 1, &guffaw, t0).is_empty(),
+            "#678 \"aus ist ganz aus\": the opted-out player's own Guffaw reaches nobody, not even them"
         );
         let heart = crate::global_shop::HEART_EMOTE_TEMPLATE.to_string();
         assert_eq!(
@@ -7718,15 +8172,17 @@ pub(in crate::arena::combat) mod tests {
         assert_eq!(emote_viewers(&mut m, 0, "emote_wave", t0), vec![0, 1]);
     }
 
-    /// Tracker #678: both opted out — each still sees only their own Guffaw.
+    /// Tracker #678: both opted out — nobody sees any Guffaw, their own included.
     #[test]
-    fn two_opted_out_players_each_see_only_their_own_guffaw() {
+    fn two_opted_out_players_see_no_guffaw_at_all() {
         let (mut m, t0) = live_inst(2);
         m.set_slot_hides_guffaw(0, true);
         m.set_slot_hides_guffaw(1, true);
         let guffaw = crate::global_shop::GUFFAW_EMOTE_TEMPLATE.to_string();
-        assert_eq!(emote_viewers(&mut m, 0, &guffaw, t0), vec![0]);
-        assert_eq!(emote_viewers(&mut m, 1, &guffaw, t0), vec![1]);
+        assert!(emote_viewers(&mut m, 0, &guffaw, t0).is_empty());
+        assert!(emote_viewers(&mut m, 1, &guffaw, t0).is_empty());
+        let heart = crate::global_shop::HEART_EMOTE_TEMPLATE.to_string();
+        assert_eq!(emote_viewers(&mut m, 0, &heart, t0), vec![0, 1], "the Heart is untouched");
     }
 
     /// The #638 kill switch still swallows every Guffaw, the emoter's echo
