@@ -455,6 +455,7 @@ fn end_executions(
             // `_damageReduction` and Reflecting Bash's redirect.
             f.maneuver_state_until = f.maneuver_state_until.map(|t| t.min(at));
             f.reflect_until = f.reflect_until.map(|t| t.min(at));
+            end_maneuver_resistance(f, &e.ability_uuid, e.started_at, at);
             if let Some(guard) = gamedata::ability_rank_clamped(&e.ability_uuid, 1)
                 .and_then(|r| r.block_duration())
                 .filter(|v| v.is_finite() && *v > 0.0)
@@ -499,6 +500,43 @@ fn end_executions(
     out
 }
 
+/// How long a maneuver's `_bonusResistance` (Indomitable Smash) is granted for:
+/// to `OnManeuverEnded`, floored at the ability-use window for anything without an
+/// authored timing. Shared with [`end_maneuver_resistance`], which finds the entry
+/// by this expiry.
+pub fn bonus_resistance_window_secs(
+    ability_uuid: &str,
+    level: u8,
+    weapon: Option<WeaponType>,
+) -> f32 {
+    maneuver_timing(ability_uuid, level, weapon)
+        .map(|t| t.end)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+        .max(super::perks::ABILITY_USE_MIN_WINDOW_SECS)
+}
+
+/// Indomitable Smash registers its resistance in
+/// `AbilityDoIndomitableSmash$$BeginExecution@0x1e95aa4` and unregisters it in
+/// `Cleanup@0x1e95c88`, which an interrupt's `ForceStop` runs (06 §1.8). Cut the
+/// entry the cast granted (`resolve::apply_caster_begin_effects`) to `at` (#761).
+fn end_maneuver_resistance(f: &mut Fighter, ability_uuid: &str, started_at: Instant, at: Instant) {
+    let Some(r) = gamedata::ability_rank_clamped(ability_uuid, 1) else {
+        return;
+    };
+    if r.get(gamedata::AbilityField::BonusResistance).is_none() {
+        return;
+    }
+    // The timing depends only on the family and the weapon, never on the rank.
+    let window = bonus_resistance_window_secs(ability_uuid, 1, timing_weapon(f));
+    let granted_until = started_at + Duration::from_secs_f32(window);
+    for entry in f.transient_all_resistance.iter_mut() {
+        if entry.1 == granted_until && entry.1 > at {
+            entry.1 = at;
+        }
+    }
+}
+
 /// Frostbite grants `_resistanceBonus` on `_resistTypes` for the channel
 /// (`resolve::apply_shipped_effects`); an interrupted channel ends it at `at`.
 fn end_channel_resistance(f: &mut Fighter, ability_uuid: &str, started_at: Instant, at: Instant) {
@@ -539,7 +577,7 @@ mod tests {
     use super::super::resolve::{self, drain_state_changes, on_c2s_input, on_tick};
     use super::super::state::{
         AbilityTag, ActorStateType, BotObservedState, BotOpponentSnapshot, DamageNegationSource,
-        EquippedAbility, Fighter, FlowState, MatchCombat,
+        DamageType, EquippedAbility, Fighter, FlowState, MatchCombat,
     };
     use super::*;
 
@@ -1116,6 +1154,66 @@ mod tests {
         assert_eq!(
             c.fighters[0].cooldowns.get(uuid_of("PowerAttack")).copied(),
             Some(at + secs(8.09)),
+        );
+    }
+
+    /// Report #761: Indomitable Smash's `_bonusResistance` is a step bonus, registered
+    /// in `AbilityDoIndomitableSmash$$BeginExecution@0x1e95aa4` and unregistered in
+    /// `Cleanup@0x1e95c88`. An interrupt force-stops the step and runs that cleanup
+    /// (06 §1.8), so a stagger 0.2 s in ends the +250 then, not at `OnManeuverEnded`
+    /// (0.917 s with the starter dagger).
+    #[test]
+    fn a_stagger_ends_indomitable_smash_resistance() {
+        let t0 = Instant::now();
+        let mut c = combat(t0, 0);
+        cast(&mut c, 0, "IndomitableSmash", AbilityTag::Maneuver, t0);
+        assert_eq!(
+            c.fighters[0].transient_resistance_against(DamageType::Fire, t0 + secs(0.1)),
+            250.0,
+            "IndomitableSmashRank1._bonusResistance while the maneuver runs"
+        );
+        let at = t0 + secs(0.2);
+        c.fighters[0].apply_stagger_for(at, 1.5);
+        let out = drain_state_changes(&mut c, at);
+        assert_op59(&out, uuid_of("IndomitableSmash"), false);
+        for probe in [0.3, 0.6, 0.9] {
+            assert_eq!(
+                c.fighters[0].transient_resistance_against(DamageType::Fire, t0 + secs(probe)),
+                0.0,
+                "the interrupt unregisters the resistance ({probe} s)"
+            );
+        }
+    }
+
+    /// Control for the above, and the self-interrupt half: a Quick maneuver cast
+    /// mid-smash replaces it (`ChangeManeuverInProgress@0x1d55a54`), which runs the
+    /// same cleanup. Left alone, the bonus lasts to the end of the smash.
+    #[test]
+    fn a_replaced_indomitable_smash_loses_its_resistance() {
+        let t0 = Instant::now();
+        let mut control = combat(t0, 0);
+        cast(
+            &mut control,
+            0,
+            "IndomitableSmash",
+            AbilityTag::Maneuver,
+            t0,
+        );
+        assert_eq!(
+            control.fighters[0].transient_resistance_against(DamageType::Frost, t0 + secs(0.9)),
+            250.0,
+            "uninterrupted, the bonus covers the whole maneuver"
+        );
+
+        let mut c = combat(t0, 0);
+        cast(&mut c, 0, "IndomitableSmash", AbilityTag::Maneuver, t0);
+        let at = t0 + secs(0.3);
+        let out = cast(&mut c, 0, "DodgingStrike", AbilityTag::Maneuver, at);
+        assert_op59(&out, uuid_of("IndomitableSmash"), true);
+        assert_eq!(
+            c.fighters[0].transient_resistance_against(DamageType::Frost, t0 + secs(0.5)),
+            0.0,
+            "the replaced smash's resistance ends with it"
         );
     }
 
