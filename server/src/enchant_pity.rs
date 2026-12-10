@@ -27,8 +27,10 @@
 //! replaced by primary + Ravage Magicka + Ravage Stamina and the counter is cleared.
 //! The counter lives in `server_state.enchantPityMisses`, which the client never sees.
 //!
-//! A class with a `pityAtRange` (tracker #645, HauDrauf 2026-11-28: Arcane II weapons,
-//! 45..=55) has no fixed threshold: the enchant number the pair is due on is drawn from
+//! A class with a `pityAtRange` has no fixed threshold (tracker #645, HauDrauf
+//! 2026-11-28, set Arcane II weapons to 45..=55; tracker #493, 2026-12-04, took it out
+//! of the shipped file again, so no class uses it today and Arcane II weapons are back
+//! on the fixed 50th enchant): the enchant number the pair is due on is drawn from
 //! the range per character, kept in `server_state.enchantPityDraws`, and re-drawn
 //! every time the class's counter restarts, i.e. after every "hit" (the pair, forced by
 //! the timer or rolled naturally). The draw is seeded from the character, the class and
@@ -348,17 +350,92 @@ mod tests {
         e
     }
 
+    /// The shipped tuning plus the #645 drawn range for Arcane II weapons (45..=55),
+    /// which #493 took back out of the shipped file on 2026-12-04. The mechanism stays
+    /// so the rule can be switched on again by config; these tests keep it honest.
+    fn with_drawn_range() -> EnchantingData {
+        let mut e = shipped();
+        e.tuning
+            .double_ravage_pity
+            .pity_at_range
+            .insert("arcane2".to_string(), [45, 55]);
+        e
+    }
+
+    /// HauDrauf, tracker #493 (2026-12-04): Arcane II weapons are back on the fixed
+    /// 50th enchant. After 48 misses the 49th enchant is an ordinary miss; after 49
+    /// misses the 50th gets the pair, every time, and nothing is drawn. Red before:
+    /// the shipped `pityAtRange.arcane2` [45, 55] made the due enchant a per-character
+    /// draw, so a 49-miss character could be forced early (45..=49) or late (51..=55).
+    #[test]
+    fn shipped_arcane_two_weapons_get_the_pair_on_the_fiftieth_enchant() {
+        let e = shipped();
+        let before = item(MADNESS_BATTLEAXE, Some(2));
+        let mut d = BTreeMap::new();
+        let mut m = misses(&[("arcane2", 48)]);
+        let mut rolled = with_enchant(before.clone(), &[FORTIFY_A, RAVAGE_MAGICKA]);
+        let out = super::apply(
+            &e,
+            CHARACTER,
+            &before,
+            MAGICKA_DAMAGE_T10,
+            &mut rolled,
+            &mut m,
+            &mut d,
+        );
+        assert_eq!(
+            out,
+            PityOutcome::Miss {
+                class: "arcane2".into(),
+                misses: 49
+            },
+            "the 49th enchant is not forced"
+        );
+        assert!(!has_double_ravage(&rolled.properties.enchanting));
+        let mut rolled = with_enchant(before.clone(), &[FORTIFY_A, RAVAGE_MAGICKA]);
+        let out = super::apply(
+            &e,
+            CHARACTER,
+            &before,
+            MAGICKA_DAMAGE_T10,
+            &mut rolled,
+            &mut m,
+            &mut d,
+        );
+        assert_eq!(
+            out,
+            PityOutcome::Forced {
+                class: "arcane2".into(),
+                misses: 49,
+                threshold: 49
+            },
+            "the 50th enchant gets the pair"
+        );
+        assert!(has_double_ravage(&rolled.properties.enchanting));
+        assert!(m.is_empty(), "the counter restarts");
+        assert!(d.is_empty(), "no point is drawn");
+        // The same for any character, and a point left over from #645 is ignored.
+        for c in [Uuid::from_u128(1), Uuid::from_u128(0xBEEF), CHARACTER] {
+            let mut d = BTreeMap::from([("arcane2".to_string(), drawn(45, 4))]);
+            let mut m = misses(&[("arcane2", 47)]);
+            let mut rolled = with_enchant(before.clone(), &[FORTIFY_A]);
+            let out = super::apply(&e, c, &before, MAGICKA_DAMAGE_T10, &mut rolled, &mut m, &mut d);
+            assert!(matches!(out, PityOutcome::Miss { misses: 48, .. }), "{c}: {out:?}");
+        }
+    }
+
     fn drawn(at: u32, draws: u32) -> EnchantPityDraw {
         EnchantPityDraw { at, draws }
     }
 
-    /// HauDrauf's rule (tracker #645): on an Arcane II weapon the pair is forced on
+    /// HauDrauf's rule (tracker #645, now off in the shipped file): with
+    /// `pityAtRange.arcane2` configured, on an Arcane II weapon the pair is forced on
     /// exactly the drawn enchant number (here 47: after 46 misses), and the hit draws
     /// the next number (draw #4 of this character's arcane2 sequence). Red before: the
     /// threshold was the fixed 49 and nothing was drawn.
     #[test]
     fn an_arcane_two_weapon_is_forced_on_its_drawn_enchant_and_redraws() {
-        let e = shipped();
+        let e = with_drawn_range();
         let before = item(MADNESS_BATTLEAXE, Some(2));
         let mut d = BTreeMap::from([("arcane2".to_string(), drawn(47, 3))]);
         // 45 misses: the 46th enchant is an ordinary miss.
@@ -411,7 +488,7 @@ mod tests {
     /// A natural pair is a hit too: the counter restarts AND a new point is drawn.
     #[test]
     fn a_natural_pair_on_arcane_two_also_draws_a_new_point() {
-        let e = shipped();
+        let e = with_drawn_range();
         let before = item(MADNESS_BATTLEAXE, Some(2));
         let mut d = BTreeMap::from([("arcane2".to_string(), drawn(52, 7))]);
         let mut m = misses(&[("arcane2", 20)]);
@@ -443,7 +520,7 @@ mod tests {
     /// (the range was edited) is replaced the same way.
     #[test]
     fn the_first_point_is_drawn_on_the_first_counted_enchant() {
-        let e = shipped();
+        let e = with_drawn_range();
         let before = item(MADNESS_BATTLEAXE, Some(2));
         for (start, want) in [
             (
@@ -496,14 +573,14 @@ mod tests {
         assert_ne!(seq(CHARACTER), seq(Uuid::from_u128(0xBEEF)));
     }
 
-    /// Real Arcane II weapon rolls with the shipped tuning and the state persisting
+    /// Real Arcane II weapon rolls with the #645 range configured and the state persisting
     /// between enchants: every stored point stays within 45..=55, each pair forced by
     /// the timer lands on exactly the stored point, every hit draws again, and no run
     /// goes past 54 misses.
     #[test]
     fn real_arcane_two_weapon_rolls_follow_the_drawn_points() {
         use rand::SeedableRng;
-        let e = shipped();
+        let e = with_drawn_range();
         let before = item(MADNESS_BATTLEAXE, Some(2));
         let mut rng = rand::rngs::StdRng::seed_from_u64(645);
         let (mut m, mut d) = (BTreeMap::new(), BTreeMap::new());
@@ -881,8 +958,8 @@ mod tests {
     }
 
     /// Real Arcane II shield and weapon rolls with the shipped thresholds never go
-    /// past 50 enchants without their pair (#463). Weapons now draw their point from
-    /// 45..=55 (#645), so theirs is capped at 55.
+    /// past 50 enchants without their pair (#463; weapons again since #493 took the
+    /// #645 range back out).
     #[test]
     fn shipped_thresholds_cap_arcane_two_runs_at_fifty() {
         use rand::SeedableRng;
@@ -919,8 +996,7 @@ mod tests {
                     longest = longest.max(streak);
                 }
             }
-            let cap = if pair[0] == RAVAGE_MAGICKA { 55 } else { 50 };
-            assert!(longest < cap, "longest run without the pair: {longest}");
+            assert!(longest < 50, "longest run without the pair: {longest}");
             if pair[0] == RAVAGE_MAGICKA {
                 assert!(forced > 0, "weapons at 1.05% hit the timer in 3,000 tries");
             }
