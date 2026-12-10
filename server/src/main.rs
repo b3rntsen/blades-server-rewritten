@@ -72,6 +72,7 @@ mod jewelry_roll;
 mod json_db;
 mod log_redact;
 pub mod models;
+mod player_activity;
 mod quest;
 mod repair;
 mod route_registration;
@@ -319,6 +320,8 @@ async fn main() -> Result<()> {
             dev_alt_lock::ensure_table(&db_pool).await;
             // Guild exchange requests are keyed by alt (#667); same reason.
             guild::ensure_exchange_alt_column(&db_pool).await;
+            // The durable per-day activity record (player-analysis dashboard).
+            player_activity::ensure_table(&db_pool).await;
 
             // Refuse to serve guilds against a schema without their tables: a
             // hand restart or an `arena.sh sync` must never run this binary
@@ -629,9 +632,28 @@ async fn main() -> Result<()> {
                         let arena_registry = req
                             .app_data::<actix_web::web::Data<Arc<ServerGlobal>>>()
                             .map(|g| g.arena.registry.clone());
+                        // Player-activity day record: classify the path now (no
+                        // allocation), write after the session resolves. At most
+                        // one spawned upsert per account per new area per day.
+                        let activity = player_activity::area_of(req.path());
+                        let activity_global = (activity != 0)
+                            .then(|| {
+                                req.app_data::<actix_web::web::Data<Arc<ServerGlobal>>>()
+                                    .cloned()
+                            })
+                            .flatten();
                         let res_fut = srv.call(req);
                         async move {
                             let maybe_session = session_fut.await?;
+                            if let (Ok(session), Some(global)) =
+                                (maybe_session.get_session_or_error(), &activity_global)
+                            {
+                                player_activity::note(
+                                    &global.db_pool,
+                                    session.session.user_id,
+                                    activity,
+                                );
+                            }
                             if let (Ok(session), Some(ip), Some(registry)) = (
                                 maybe_session.get_session_or_error(),
                                 client_ip,
@@ -857,6 +879,7 @@ async fn main() -> Result<()> {
                     .service(arena::top100_boards::get_arena_guild_members)
                     .service(arena::top100_boards::get_arena_h2h_matches)
                     .service(arena::top100_renames::get_arena_recent_renames)
+                    .service(arena::player_analysis::get_player_analysis_accounts)
                     .service(arena::monthly_matches::get_arena_monthly_matches)
                     .service(arena::monthly_matches::get_arena_season_matches)
                     .service(admin::rebuild_arena_h2h_ratings)
