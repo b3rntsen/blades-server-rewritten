@@ -6145,3 +6145,165 @@ mod light_armor_materials_709 {
         );
     }
 }
+
+/// Matching Set (`3dcb91c5-…`) over Newblades item clones (`itemClones` in
+/// newblades_content.json). A clone is a retail armour piece under its own
+/// template uid; it must count as its base's armour set, so a set made of clones,
+/// or of clones mixed with retail pieces of the same set, pays Matching Set
+/// exactly as the all-retail set does — and a clone of a piece from another set
+/// breaks the set exactly as that retail piece would.
+///
+/// The set test reads `gamedata::armor(template).armor_set`; `armor()` resolves a
+/// clone to its base through `newblades_content::base_template_str`. The clones
+/// come from the production loader (see `clone_registry_fixture`).
+#[cfg(test)]
+mod clone_matching_set {
+    use super::*;
+    use blades_lib::user_data::{
+        Backpack, CompleteInventory, Item, ItemPropertiesAll, SingleEquippedItem, Treasury,
+    };
+    use serde_json::json;
+
+    const MATCHING_SET: &str = "3dcb91c5-2279-4003-b6a6-53eac6fb86c8";
+
+    // Retail Dragonplate, armorSet 10, slots 1 / 3 / 4 / 7.
+    const HELMET: &str = "a7630f30-40c4-4485-afee-eeeb95fb397d";
+    const CUIRASS: &str = "b0af182d-d15f-4fed-8be5-b09a3ee02eb2";
+    const GAUNTLETS: &str = "207acfa0-2d32-4db6-8778-216dbe3a0e8e";
+    const BOOTS: &str = "01d19d80-cd29-4afc-80d1-0d8ff4a0219f";
+    /// Retail Daedric Mail Helmet, armorSet 20.
+    const DAEDRIC_HELMET: &str = "a0c419d0-613c-44fe-91a3-6e48f88e01cc";
+
+    // Their clones. The cuirass clone is the COMMITTED one (Flappety's trophy);
+    // the rest are test-only (testdata/clone_sets_registry.json).
+    const CLONE_HELMET: &str = "c10e5e70-0000-4000-8000-000000000001";
+    const CLONE_CUIRASS: &str = "d63185ce-5616-4eec-aa56-e9be159ca82a";
+    const CLONE_GAUNTLETS: &str = "c10e5e70-0000-4000-8000-000000000004";
+    const CLONE_BOOTS: &str = "c10e5e70-0000-4000-8000-000000000007";
+    const CLONE_DAEDRIC_HELMET: &str = "c10e5e70-0000-4000-8000-000000000020";
+
+    const RETAIL: [&str; 4] = [HELMET, CUIRASS, GAUNTLETS, BOOTS];
+    const CLONES: [&str; 4] = [CLONE_HELMET, CLONE_CUIRASS, CLONE_GAUNTLETS, CLONE_BOOTS];
+
+    /// A level-50 character with Matching Set rank 9 wearing `templates`, built
+    /// by the production loadout builder.
+    fn wear(templates: &[&str]) -> Loadout {
+        super::super::clone_registry_fixture::install();
+        let mut inv = blades_lib::user_data::Loadout::default();
+        for (i, t) in templates.iter().enumerate() {
+            let slot = Uuid::from_u128(1000 + i as u128);
+            inv.equipped_items.0.insert(
+                slot,
+                SingleEquippedItem {
+                    id: Uuid::from_u128(2000 + i as u128),
+                    slot,
+                    item: Item {
+                        item_template_id: Uuid::parse_str(t).unwrap(),
+                        tempering_level: 0,
+                        durability: 100.0,
+                        grade: None,
+                        arcane_tier: None,
+                        properties: ItemPropertiesAll::default(),
+                    },
+                },
+            );
+        }
+        let inventory = CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: inv,
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        let character = CompleteCharacter {
+            level: 50,
+            abilities: json!({ MATCHING_SET: 9 }),
+            ..Default::default()
+        };
+        from_character(&character, &inventory)
+    }
+
+    /// The all-retail baseline every clone combination is compared with.
+    fn retail_set() -> Loadout {
+        let lo = wear(&RETAIL);
+        assert!(
+            lo.perks.matching_set_armor > 0.0,
+            "baseline: full retail Dragonplate must pay Matching Set"
+        );
+        lo
+    }
+
+    #[test]
+    fn a_full_set_of_clones_pays_matching_set_like_retail() {
+        let retail = retail_set();
+        // CONTROL: no clone is a row of the retail armour table; only the registry
+        // can make them armour at all.
+        for c in CLONES {
+            assert!(gamedata::ARMORS.iter().all(|a| a.uuid != c), "{c}");
+        }
+        let clones = wear(&CLONES);
+        assert_eq!(
+            clones.perks.matching_set_armor, retail.perks.matching_set_armor,
+            "a set made entirely of Dragonplate clones is a Dragonplate set"
+        );
+        assert_eq!(clones.armor_rating, retail.armor_rating);
+    }
+
+    #[test]
+    fn every_mix_of_clone_and_retail_pieces_pays_matching_set_like_retail() {
+        let retail = retail_set();
+        // All 16 per-slot choices of clone or retail (0b0000 = all retail,
+        // 0b1111 = all clones).
+        for mask in 0u8..16 {
+            let pieces: Vec<&str> = (0..4)
+                .map(|i| {
+                    if mask & (1 << i) != 0 {
+                        CLONES[i]
+                    } else {
+                        RETAIL[i]
+                    }
+                })
+                .collect();
+            let lo = wear(&pieces);
+            assert_eq!(
+                lo.perks.matching_set_armor, retail.perks.matching_set_armor,
+                "mask {mask:04b}: {pieces:?}"
+            );
+            assert_eq!(lo.armor_rating, retail.armor_rating, "mask {mask:04b}");
+        }
+    }
+
+    /// CONTROL: a clone of a piece from a DIFFERENT set breaks the set, exactly
+    /// as that retail piece does — clones inherit their base's set, not "any set".
+    #[test]
+    fn a_clone_from_another_set_breaks_the_set_like_its_base() {
+        assert_eq!(gamedata::armor(DAEDRIC_HELMET).unwrap().armor_set, 20);
+        let retail_mixed = wear(&[DAEDRIC_HELMET, CUIRASS, GAUNTLETS, BOOTS]);
+        assert_eq!(retail_mixed.perks.matching_set_armor, 0.0);
+
+        for rest in [&RETAIL[1..], &CLONES[1..]] {
+            let mut pieces = vec![CLONE_DAEDRIC_HELMET];
+            pieces.extend_from_slice(rest);
+            let lo = wear(&pieces);
+            assert_eq!(lo.perks.matching_set_armor, 0.0, "{pieces:?}");
+            assert_eq!(lo.armor_rating, retail_mixed.armor_rating, "{pieces:?}");
+        }
+    }
+
+    /// CONTROL: the same four pieces under template uids the registry does NOT
+    /// list are not armour at all, so no set — the clone result above comes from
+    /// the registry's base resolution, not from the uid shape or the slots.
+    #[test]
+    fn unregistered_templates_do_not_pay_matching_set() {
+        let unregistered = [
+            "c10e5e70-0000-4000-8000-0000000000f1",
+            "c10e5e70-0000-4000-8000-0000000000f3",
+            "c10e5e70-0000-4000-8000-0000000000f4",
+            "c10e5e70-0000-4000-8000-0000000000f7",
+        ];
+        let lo = wear(&unregistered);
+        assert_eq!(lo.perks.matching_set_armor, 0.0);
+        assert!(retail_set().perks.matching_set_armor > 0.0);
+    }
+}
