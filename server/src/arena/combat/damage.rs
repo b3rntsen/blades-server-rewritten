@@ -725,6 +725,17 @@ impl RetailDamageModel {
         // weapon-based (`Damage$$IsWeaponBased@0x1bd3e6c` excludes source 11), and
         // the weapon's alchemy poison does not ride a bash either (05 §3.11).
         if source == DamageSource::ShieldManeuver {
+            // The shield's own elemental damage gets EDOC like any elemental
+            // component: Opportunist checks no source (report #707).
+            apply_opportunist(
+                0.0,
+                attacker.opportunist_elemental,
+                target,
+                &mut components,
+                scale,
+                false,
+                now,
+            );
             apply_adrenaline(attacker, &mut components, scale, false);
             return components;
         }
@@ -738,17 +749,6 @@ impl RetailDamageModel {
         // "Stacked" is the same element carried by more than one equipped
         // enchantment; a lone enchantment is not stacked and gets nothing.
         let synergy = attacker.perks.enchantment_synergy;
-        // EDOC — `Opportunist Elemental`. Same gate as PDOC, but it lands on the
-        // enchant track, which sits OUTSIDE `scale`. So elemental damage does not
-        // scale with crit/combo while physical does — the asymmetry the community
-        // guides describe, and it falls out of the existing structure rather than
-        // being imposed.
-        let edoc = if attacker.opportunist_elemental > 0.0 && target.is_conditioned(now) {
-            attacker.opportunist_elemental
-        } else {
-            0.0
-        };
-        let mut edoc_left = edoc;
         for (idx, (ench_ty, magnitude)) in enchant_tracks(attacker).into_iter().enumerate() {
             // Fortify is a FLAT add and is paid once per hit in `finish_resolved`
             // step 0, alongside the Augmented* perks it shares its shape with — not
@@ -787,12 +787,7 @@ impl RetailDamageModel {
                 .copied()
                 .unwrap_or(1.0);
             let xvalue_mult = primary_mult + if stacked { synergy } else { 0.0 };
-            let mut v = magnitude * amp * xvalue_mult;
-            // Once per swing, on the first elemental track, mirroring PDOC.
-            if edoc_left > 0.0 {
-                v += edoc_left;
-                edoc_left = 0.0;
-            }
+            let v = magnitude * amp * xvalue_mult;
             // One entry per damage TYPE, as retail's `DamageList` is a
             // `Dictionary<int, Damage>` (dump.cs:546280): a second fire track adds
             // into the existing Fire entry instead of becoming a second component.
@@ -805,8 +800,65 @@ impl RetailDamageModel {
                 components.push((ench_ty, v));
             }
         }
+        // EDOC — `Opportunist Elemental`, after the tracks so every elemental
+        // component is there to receive it. It lands OUTSIDE `scale`, so elemental
+        // damage does not grow with crit/combo while physical (PDOC, added to the
+        // base above) does.
+        apply_opportunist(
+            0.0,
+            attacker.opportunist_elemental,
+            target,
+            &mut components,
+            scale,
+            false,
+            now,
+        );
         apply_adrenaline(attacker, &mut components, scale, false);
         components
+    }
+}
+
+/// **Opportunist** — PDOC ("Increases physical damage by {0} against targets
+/// suffering a condition") and EDOC (the same for elemental damage).
+///
+/// `OpportunistBonusInstance$$GetBonusDamage@0x1d50e8c` returns `GetXValue()` (so
+/// Fortify Primary and Enchantment Synergy are already in the magnitudes) for EVERY
+/// component whose type is in `_targetDamageTypes` — Physical [1,2,3], Elemental
+/// [4,5,6,7], never Stamina/Magicka/Health — while the TARGET `HasStatus` one of
+/// `_triggerStatusEffects` [4 Burning, 5 Frozen, 6 Enervated, 7 Poisoned]. It reads
+/// no damage source. Instances sum in the situational-additive list, which
+/// `Actor$$ResolveDamageBonuses@0x1c55860` applies per component with v > 0, scaled
+/// by 0.75 x 0.1 on a periodic source, before the physical pass multiplies by
+/// `1 + attack-type factor` (combat-spec 01 D3/D4).
+///
+/// The swing path adds PDOC to the physical base itself (so the combo factor
+/// multiplies it) and passes `physical = 0` here; the spell path passes both.
+pub(super) fn apply_opportunist(
+    physical: f32,
+    elemental: f32,
+    target: &Fighter,
+    components: &mut [(DamageType, f32)],
+    physical_factor: f32,
+    periodic: bool,
+    now: Instant,
+) {
+    if (physical <= 0.0 && elemental <= 0.0) || !target.is_conditioned(now) {
+        return;
+    }
+    let scale = if periodic {
+        combat_params::CONTINUOUS_DAMAGE_FORTIFY_EFFECTIVENESS * combat_params::GLOBAL_TICK_INTERVAL
+    } else {
+        1.0
+    };
+    for (ty, v) in components.iter_mut() {
+        if *v <= 0.0 {
+            continue;
+        }
+        if is_physical(*ty) {
+            *v += physical.max(0.0) * scale * physical_factor;
+        } else if is_elemental(*ty) {
+            *v += elemental.max(0.0) * scale;
+        }
     }
 }
 
@@ -1084,6 +1136,16 @@ impl DamageModel for RetailDamageModel {
             &mut components,
             1.0,
             source == DamageSource::ContinuousSpell,
+        );
+        // Opportunist rides spells too: the family has no source filter (#707).
+        apply_opportunist(
+            caster.opportunist_physical,
+            caster.opportunist_elemental,
+            target,
+            &mut components,
+            1.0,
+            source == DamageSource::ContinuousSpell,
+            now,
         );
         finish_resolved(
             &caster_loadout,
@@ -2308,6 +2370,8 @@ mod tests {
             element_fortify: &[],
             adrenaline_physical: 25.2,
             adrenaline_elemental: 10.08,
+            opportunist_physical: 0.0,
+            opportunist_elemental: 0.0,
         };
         let fireball = gamedata::ids::FIREBALL;
         let calm = m.resolve_ability(
@@ -2331,6 +2395,162 @@ mod tests {
             (gain - 10.08).abs() < 0.05,
             "Fireball +10.08 at critical, got {gain}"
         );
+    }
+
+    // ---- Report #707: Opportunist (PDOC / EDOC) follows the situational pass ----
+    //
+    // `OpportunistBonusInstance$$GetBonusDamage@0x1d50e8c` returns X for EVERY damage
+    // component whose type is in `_targetDamageTypes` while the target has one of
+    // `_triggerStatusEffects` [4,5,6,7]. It checks no damage source. It sits in the
+    // situational-additive list, which `Actor$$ResolveDamageBonuses@0x1c55860` runs
+    // per component with v > 0 for every source that carries attacker bonuses —
+    // swings, maneuvers, bashes and spells (combat-spec 01 D3/D4, §2.1).
+
+    fn opportunist_caster(
+        perks: &crate::arena::combat::perks::PerkBonuses,
+        edoc: f32,
+    ) -> crate::arena::combat::perks::CasterPerks<'_> {
+        crate::arena::combat::perks::CasterPerks {
+            perks,
+            magicka_full: false,
+            health_critical: false,
+            elem_resist_piercing: 0.0,
+            elem_resist_piercing_rating: 0.0,
+            element_fortify: &[],
+            adrenaline_physical: 0.0,
+            adrenaline_elemental: 0.0,
+            opportunist_physical: 0.0,
+            opportunist_elemental: edoc,
+        }
+    }
+
+    /// Two T10 EDOC rings at Synergy rank 7: 2 x 10.08 x 1.25 = 25.2. A Fireball into
+    /// a Poisoned target gains exactly that; into a clean target, nothing (control).
+    #[test]
+    fn report_707_edoc_raises_an_elemental_spell_on_a_conditioned_target() {
+        let m = RetailDamageModel;
+        let now = Instant::now();
+        let perks = crate::arena::combat::perks::PerkBonuses::default();
+        let fireball = gamedata::ids::FIREBALL;
+        let cast = |edoc: f32, t: &Fighter| {
+            comp(
+                &m.resolve_ability(
+                    fireball,
+                    1,
+                    &opportunist_caster(&perks, edoc),
+                    t,
+                    ActiveSide::Middle,
+                    now,
+                ),
+                DamageType::Fire,
+            )
+        };
+        let gain = cast(25.2, &conditioned_target(now)) - cast(0.0, &conditioned_target(now));
+        assert!(
+            (gain - 25.2).abs() < 0.05,
+            "Fireball +25.2 on a conditioned target, got {gain}"
+        );
+        let clean = cast(25.2, &target()) - cast(0.0, &target());
+        assert!(clean.abs() < 0.01, "no condition, no EDOC: got {clean}");
+    }
+
+    /// EDOC's target types are the four elements [4,5,6,7]. A Weapon Stamina Damage
+    /// track is type 8, so it gets nothing; we used to add EDOC to the first enchant
+    /// track whatever its type.
+    #[test]
+    fn report_707_edoc_skips_a_stamina_track() {
+        let m = RetailDamageModel;
+        let now = Instant::now();
+        let stamina_dagger = |edoc: f32| {
+            let mut lo = poison_dagger();
+            lo.enchants = vec![(DamageType::Stamina, 10)];
+            lo.opportunist_elemental = edoc;
+            lo
+        };
+        let hit = |lo: &Loadout| {
+            m.resolve_attack(
+                lo,
+                &conditioned_target(now),
+                DamageSource::Attack,
+                ActiveSide::Left,
+                1.0,
+                0,
+                now,
+            )
+        };
+        let with = hit(&stamina_dagger(25.2));
+        let without = hit(&stamina_dagger(0.0));
+        assert!(
+            comp(&without, DamageType::Stamina) > 0.0,
+            "control: the track lands"
+        );
+        assert!(
+            (comp(&with, DamageType::Stamina) - comp(&without, DamageType::Stamina)).abs() < 0.01,
+            "Stamina is not an EDOC target type"
+        );
+    }
+
+    /// Every elemental component gets EDOC, not only the first track.
+    #[test]
+    fn report_707_edoc_pays_every_elemental_component() {
+        let m = RetailDamageModel;
+        let now = Instant::now();
+        let two_tracks = |edoc: f32| {
+            let mut lo = poison_dagger();
+            lo.enchants = vec![(DamageType::Fire, 10), (DamageType::Shock, 10)];
+            lo.opportunist_elemental = edoc;
+            lo
+        };
+        let hit = |lo: &Loadout| {
+            m.resolve_attack(
+                lo,
+                &conditioned_target(now),
+                DamageSource::Attack,
+                ActiveSide::Left,
+                1.0,
+                0,
+                now,
+            )
+        };
+        let with = hit(&two_tracks(25.2));
+        let without = hit(&two_tracks(0.0));
+        for ty in [DamageType::Fire, DamageType::Shock] {
+            let gain = comp(&with, ty) - comp(&without, ty);
+            assert!((gain - 25.2).abs() < 0.05, "{ty:?} +25.2, got {gain}");
+        }
+    }
+
+    /// A shield bash carries the shield's elemental damage; EDOC applies to it too
+    /// (Opportunist checks no source).
+    #[test]
+    fn report_707_edoc_rides_a_shield_bash() {
+        let m = RetailDamageModel;
+        let now = Instant::now();
+        let basher = |edoc: f32| Loadout {
+            has_shield: true,
+            shield_damage: 60.0,
+            shield_enchant_damage: vec![(DamageType::Fire, 40.0)],
+            opportunist_elemental: edoc,
+            ..poison_dagger()
+        };
+        let bash = |lo: &Loadout| {
+            m.resolve_attack(
+                lo,
+                &conditioned_target(now),
+                DamageSource::ShieldManeuver,
+                ActiveSide::Middle,
+                1.0,
+                0,
+                now,
+            )
+        };
+        let without = bash(&basher(0.0));
+        assert!(
+            comp(&without, DamageType::Fire) > 0.0,
+            "control: the shield fire lands"
+        );
+        let gain = comp(&bash(&basher(25.2)), DamageType::Fire) - comp(&without, DamageType::Fire);
+        assert!((gain - 25.2).abs() < 0.05, "bash Fire +25.2, got {gain}");
     }
 
     /// Report #530: Mercy is flat resistance on the WEARER while it is at critical
@@ -3557,6 +3777,8 @@ mod tests {
             element_fortify: &fortify,
             adrenaline_physical: 0.0,
             adrenaline_elemental: 0.0,
+            opportunist_physical: 0.0,
+            opportunist_elemental: 0.0,
         };
         let fortified = m.resolve_ability(
             spell,
