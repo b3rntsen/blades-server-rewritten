@@ -44212,17 +44212,15 @@ mod tests {
     fn a_trophy_clone_has_its_base_armor_stats() {
         const BASE: &str = "b0af182d-d15f-4fed-8be5-b09a3ee02eb2";
         const CLONE: &str = "d63185ce-5616-4eec-aa56-e9be159ca82a";
-        let reg: blades_lib::game_data::newblades_content::NewbladesContent = serde_json::from_str(
-            include_str!("../../../../deploy/static/newblades_content.json"),
-        )
-        .unwrap();
         // CONTROL: the clone is not a row of the retail table itself.
         assert!(
             super::ARMORS
                 .binary_search_by(|a| a.uuid.cmp(CLONE))
                 .is_err()
         );
-        blades_lib::game_data::newblades_content::install_clone_bases(reg.clone_bases());
+        // The committed registry, through the production loader (shared with
+        // every other clone test: the clone map is process-wide).
+        super::super::clone_registry_fixture::install();
         assert_eq!(super::armor_rating(CLONE), Some(277.2));
         assert_eq!(super::armor(CLONE).map(|a| a.uuid), Some(BASE));
         assert_eq!(

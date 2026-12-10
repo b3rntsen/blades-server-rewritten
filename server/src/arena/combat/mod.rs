@@ -71,6 +71,8 @@ pub mod trace;
 // against an engine that resolves perks and applies them nowhere.
 #[cfg(test)]
 mod perks_effect;
+#[cfg(test)]
+pub(crate) mod clone_registry_fixture;
 
 #[cfg(test)]
 mod roundtrip_s506;
