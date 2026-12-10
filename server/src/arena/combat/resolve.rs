@@ -2870,6 +2870,34 @@ fn maneuver_bonus_damage(rank: &super::gamedata::AbilityRank, two_handed: bool) 
     (params.bonus_damage * mult).max(0.0)
 }
 
+/// A maneuver rank's piercing, added to the cast's cloned loadout (report #711).
+///
+/// Every piercing getter on a maneuver step returns `_value ×
+/// _maneuver._parameters._effectivenessMultiplier`: Skullcrusher
+/// `GetArmorPiercing@0x1e99df0` / `GetBlockPiercing@0x1e99d8c`, Piercing Strikes
+/// `GetBlockPiercing@0x1e97b48` / `GetResistancePiercing@0x1e97bac` (`ldr s1, [x8,
+/// #0x24]; fmul`). `HandleExecutionBegin@0x1e968e8` writes that field from `1 + Σ
+/// EnhanceAbility` — Mettle while health is critical — so `effectiveness` is the
+/// same `mettle` factor the maneuver's bonus damage uses.
+fn apply_maneuver_piercing(
+    loadout: &mut super::state::Loadout,
+    rank: &super::gamedata::AbilityRank,
+    effectiveness: f32,
+) {
+    if let Some(ap) = rank.armor_piercing_percent() {
+        loadout.armor_piercing_rating += ap * effectiveness;
+    }
+    if let Some(erp) = rank.elemental_resistance_piercing() {
+        loadout.elem_resist_piercing_rating += erp * effectiveness;
+    }
+    if let Some(bp) = rank.block_piercing_percent() {
+        loadout.block_piercing_rating += bp * effectiveness;
+    }
+    if let Some(ebp) = rank.elemental_block_piercing() {
+        loadout.elem_block_piercing_rating += ebp * effectiveness;
+    }
+}
+
 fn maneuver_uses_two_handed_grip(loadout: &super::state::Loadout) -> bool {
     match loadout.weapon.weight {
         Some(super::tables::Weight::Light) => false,
@@ -2906,8 +2934,22 @@ pub(super) fn apply_ability_impact(
     let target_absorbing =
         target_slot < combat.fighters.len() && combat.fighters[target_slot].has_absorb(now);
     match tag {
-        AbilityTag::Ward => out.extend(apply_ward(combat, sender, level, now)),
-        AbilityTag::Absorb => out.extend(apply_absorb(combat, sender, level, now)),
+        // Both scale by the cast's effectiveness (Maximum Power on a full magicka bar),
+        // as every other spell here does (tracker #706).
+        AbilityTag::Ward => out.extend(apply_ward(
+            combat,
+            sender,
+            level,
+            now,
+            spell_effectiveness_at_cast(combat, sender, magicka_full_at_cast),
+        )),
+        AbilityTag::Absorb => out.extend(apply_absorb(
+            combat,
+            sender,
+            level,
+            now,
+            spell_effectiveness_at_cast(combat, sender, magicka_full_at_cast),
+        )),
         AbilityTag::ResistElements => out.extend(apply_resist_elements(combat, sender, level, now)),
         // A perk is PASSIVE — it is never "cast", so having nothing to do at
         // activation is correct. What was wrong is that nothing read perks
@@ -2973,18 +3015,7 @@ pub(super) fn apply_ability_impact(
             // shipped values are 225.00 and 60.00, and a percentage reading would make
             // Skullcrusher pierce 22,500% of armor.
             if let Some(r) = super::gamedata::ability_rank_clamped(ability_uuid, level as u16) {
-                if let Some(ap) = r.armor_piercing_percent() {
-                    attacker_loadout.armor_piercing_rating += ap;
-                }
-                if let Some(erp) = r.elemental_resistance_piercing() {
-                    attacker_loadout.elem_resist_piercing_rating += erp;
-                }
-                if let Some(bp) = r.block_piercing_percent() {
-                    attacker_loadout.block_piercing_rating += bp;
-                }
-                if let Some(ebp) = r.elemental_block_piercing() {
-                    attacker_loadout.elem_block_piercing_rating += ebp;
-                }
+                apply_maneuver_piercing(&mut attacker_loadout, r, mettle);
                 // §6 THE MANEUVER'S OWN BONUS DAMAGE. Every maneuver rank ships
                 // `parameters.bonusDamage` with a one-/two-handed multiplier, and
                 // nothing read them — which is why all 17 maneuvers resolved to an
@@ -3061,7 +3092,17 @@ pub(super) fn apply_ability_impact(
                 resolved.total,
             );
             target_blocked = resolved.blocked;
+            // VENOM STRIKES (report #818): while its execution runs, the caster's
+            // weapon poison lands `1 + _poisonEffectIncrease x Mettle` as effective
+            // (`AbilityDoVenomStrikes$$GetPoisonEffect@0x1e9abd0`, read by
+            // `PoisonAlchemy$$ApplyAlchemyEffect@0x1dd9070`). Scoped to this hit.
+            let venom = super::gamedata::ability_rank_clamped(ability_uuid, level as u16)
+                .and_then(|r| r.get(super::gamedata::AbilityField::PoisonEffectIncrease))
+                .unwrap_or(0.0)
+                * mettle;
+            combat.fighters[sender].loadout.poison_effect_multiplier = venom;
             let emitted = emit_damage_with_outcome(combat, sender, target_slot, &resolved, now);
+            combat.fighters[sender].loadout.poison_effect_multiplier = 0.0;
             last_hit_total = emitted.health_damage;
             last_hit_poison = emitted.poison_damage;
             out.extend(emitted.frames);
@@ -4863,7 +4904,19 @@ fn emit_damage_with_outcome(
         .map(|(_, v)| *v)
         .sum();
     let most_resisted = resolved.most_resisted;
-    let flags = resolved.flags;
+    // A hit that took NO health (a shield's Stamina/Magicka retaliation — "of
+    // Exhaustion" / "of Nullifying" — sent back as Revenge with only a pool
+    // component) is still sent, so both clients drain the pool, but without
+    // SHOW_DAMAGE. `ShowDamageText@0x1989584` lets every Revenge (6) frame through
+    // and prints its rounded total, so with SHOW set the client drew a "0" over the
+    // opponent on every high block (report #823, recording 429). Retail never put a
+    // zero-health op50 on the wire: 0 of 3,494 op50 frames in s615/s616 carry a total
+    // of 0, and frames without SHOW exist (flags 2, 14 Spell frames).
+    let flags = if total > 0.0 {
+        resolved.flags
+    } else {
+        resolved.flags & !super::damage::flags::SHOW_DAMAGE
+    };
     let block_physical = resolved.block_physical;
     let blocked = resolved.blocked;
 
@@ -6446,18 +6499,26 @@ fn apply_dot_ticks(combat: &mut MatchCombat, now: Instant) -> Vec<(usize, Vec<u8
 /// both players. The pool drains on incoming elemental hits (existing
 /// `apply_negation_pools` infrastructure); when fully drained, op66 DamageNegated
 /// is emitted by the normal `emit_damage` path. [arena-status-resistance-spec §4.2]
+///
+/// `effectiveness` is the cast's multiplier (`1 + Maximum Power` on a full magicka
+/// bar, else 1). `AbilityDoWard$$BeginExecution@0x1e9ac74` multiplies `_duration`,
+/// `_health` and `_armor` by it (`fmul v0.2s` + `fmul s1` at 0x1e9ace0), tracker #706.
 pub(super) fn apply_ward(
     combat: &mut MatchCombat,
     caster_slot: usize,
     rank: u8,
     now: Instant,
+    effectiveness: f32,
 ) -> Vec<(usize, Vec<u8>)> {
     use super::state::{DamageNegationSource, NegationPool, StatusEffectType};
     let mut out = Vec::new();
     if caster_slot >= combat.fighters.len() {
         return out;
     }
+    let eff = effectiveness.max(0.0);
     let (ward_health, ward_armor, ward_duration) = ward_params(rank);
+    let (ward_health, ward_armor, ward_duration) =
+        (ward_health * eff, ward_armor * eff, ward_duration * eff);
     let f = &mut combat.fighters[caster_slot];
     let ward_expires = now + Duration::from_secs_f32(ward_duration);
     // Add the negation pool.
@@ -6507,11 +6568,17 @@ pub(super) fn apply_ward(
 /// Apply an **Absorb** cast to `caster_slot` (Phase 3.10/3.11): a negation pool of
 /// `_maximumAmountAbsorbed` that HEALS the caster back by `_restorationFactor` of
 /// whatever it eats, for `_duration` seconds. Emits op51 `Absorb`(17).
+///
+/// `effectiveness` is the cast's multiplier (`1 + Maximum Power` on a full magicka
+/// bar, else 1). `AbilityDoAbsorb$$BeginExecution@0x1e90f4c` multiplies only
+/// `_remainingAbsorption` by it (`fmul s0, s0, s8` at 0x1e90fb8): the duration and
+/// the restoration factor stay as shipped, tracker #706.
 fn apply_absorb(
     combat: &mut MatchCombat,
     caster_slot: usize,
     rank: u8,
     now: Instant,
+    effectiveness: f32,
 ) -> Vec<(usize, Vec<u8>)> {
     use super::state::{DamageNegationSource, NegationPool, StatusEffectType};
     let mut out = Vec::new();
@@ -6527,6 +6594,7 @@ fn apply_absorb(
         .map(|a| a.instance_uuid.clone())
         .unwrap_or_else(|| "4e760726-b012-4b25-bc92-0cd6312d6601".to_string());
     let (amount, restoration, duration) = absorb_params(&uuid, rank);
+    let amount = amount * effectiveness.max(0.0);
     let f = &mut combat.fighters[caster_slot];
     f.negation_pools.push(NegationPool {
         source: DamageNegationSource::Absorb,
@@ -6750,12 +6818,21 @@ fn deliver_alchemy_poison(
         return Vec::new();
     }
 
+    // Venom Strikes makes the poison its hits deliver more effective (#818). Retail
+    // writes `1 + sum(EnhancePoisonEffect)` into the status' `_effectivenessMultiplier`;
+    // the status' magnitude is our `value`, so it is scaled here, once, at apply.
+    let effectiveness = 1.0
+        + combat.fighters[attacker_slot]
+            .loadout
+            .poison_effect_multiplier
+            .max(0.0);
+    let value = poison.value * effectiveness;
     combat.fighters[target_slot]
         .effects
         .push(super::state::ActiveEffect {
             effect: poison.effect,
             damage_type: poison.damage_type,
-            value: poison.value,
+            value,
             per_tick_damage: 0.0,
             expires_at: now + Duration::from_secs_f32(poison.duration),
             last_tick: now,
@@ -6765,7 +6842,7 @@ fn deliver_alchemy_poison(
     combat.fighters[attacker_slot].active_poison = (poison.charges_remaining > 0).then_some(poison);
     info!(
         "combat: slot {attacker_slot} delivered alchemy poison {:?} to slot {target_slot} \
-         ({:.2} for {:.1}s, {} charge(s) left)",
+         ({:.2} x{effectiveness:.2} for {:.1}s, {} charge(s) left)",
         poison.effect, poison.value, poison.duration, poison.charges_remaining
     );
     broadcast_alchemy_status_apply(
@@ -6773,7 +6850,7 @@ fn deliver_alchemy_poison(
         target_slot,
         poison.effect,
         poison.duration,
-        poison.value,
+        value,
         poison.charge_count,
         poison.damage_type,
     )
@@ -13112,6 +13189,64 @@ mod potion_tests {
         );
     }
 
+    /// Report #818: Venom Strikes ("poisons delivered with them are {2}% more
+    /// effective", `_poisonEffectIncrease` 0.08 at rank 1 … 0.40 at rank 13) boosts
+    /// the weapon poison its own hits deliver: `PoisonAlchemy$$ApplyAlchemyEffect`
+    /// writes `1 + sum(EnhancePoisonEffect)` into the status' effectiveness, and
+    /// `AbilityDoVenomStrikes` registers its source only while it executes. We never
+    /// set it, so the coating landed at its plain value.
+    #[test]
+    fn report_818_venom_strikes_makes_its_delivered_poison_more_effective() {
+        const VENOM_STRIKES: &str = "e14eedd5-cd50-404e-9697-a37fd1d2ce02";
+        for (rank, increase) in [(1u8, 0.08_f32), (13, 0.40)] {
+            let now = Instant::now();
+            let mut combat = super::tests::make_live_combat(now);
+            set_weapon(&mut combat.fighters[0], DamageType::Slashing, 40.0);
+            combat.fighters[0].equipped_consumable = Some(AVERSION_FROST_TIER3.to_string());
+            let _ = super::on_consume_consumable(&mut combat, 0, now);
+
+            let out = super::apply_ability_impact(
+                &mut combat,
+                0,
+                1,
+                VENOM_STRIKES,
+                rank,
+                super::super::state::AbilityTag::Maneuver,
+                false,
+                now,
+                false,
+            );
+            assert!(
+                !op51s(&out).is_empty(),
+                "rank {rank}: the strike delivers the coating"
+            );
+            approx(
+                combat.fighters[1].weakness_rating_against(DamageType::Frost, now),
+                12.76 * (1.0 + increase),
+            );
+            assert_eq!(
+                combat.fighters[0].loadout.poison_effect_multiplier, 0.0,
+                "the boost is scoped to the Venom Strikes hit"
+            );
+        }
+    }
+
+    /// Control for #818: a plain swing, and a different maneuver, deliver the coating
+    /// at its shipped value.
+    #[test]
+    fn report_818_a_plain_swing_delivers_the_coating_unboosted() {
+        let now = Instant::now();
+        let mut combat = super::tests::make_live_combat(now);
+        set_weapon(&mut combat.fighters[0], DamageType::Slashing, 40.0);
+        combat.fighters[0].equipped_consumable = Some(AVERSION_FROST_TIER3.to_string());
+        let _ = super::on_consume_consumable(&mut combat, 0, now);
+        let _ = land_weapon_hit(&mut combat, 0, 1, now);
+        approx(
+            combat.fighters[1].weakness_rating_against(DamageType::Frost, now),
+            12.76,
+        );
+    }
+
     /// `ChargeCount` 3 is three applications — the most retail ever shows for one
     /// coating (4 of 69) — and then the weapon is clean.
     #[test]
@@ -18513,7 +18648,7 @@ mod shipped_effects_tests {
 
         let mut warded = combat2(now);
         let hp0 = warded.fighters[1].health;
-        let _ = apply_ward(&mut warded, 1, 1, now);
+        let _ = apply_ward(&mut warded, 1, 1, now, 1.0);
         let out = apply_ability_impact(
             &mut warded,
             0,
@@ -19295,6 +19430,69 @@ mod shipped_effects_tests {
                 (c.fighters[1].stamina, c.fighters[1].magicka),
                 defender_before,
                 "the blocker's own pools are untouched"
+            );
+        }
+    }
+
+    /// Report #823 (recording 429): on every high block the player saw a "0" over
+    /// the opponent. It was the shield's Stamina retaliation ("of Exhaustion"), sent
+    /// as a Revenge op50 with no health component and SHOW_DAMAGE set; the client's
+    /// `ShowDamageText` prints any Revenge frame's rounded total. A pool-only frame
+    /// must still drain the pool but carry no SHOW bit; a health retaliation keeps it.
+    #[test]
+    fn report_823_a_pool_only_retaliation_shows_no_zero() {
+        let now = Instant::now();
+        let revenge_flags = |out: &[(usize, Vec<u8>)]| -> Vec<(i64, f32)> {
+            out.iter()
+                .filter(|(v, f)| *v == 1 && messages::user_message_gmid(f) == Some(50))
+                .filter_map(|(_, f)| {
+                    let nd = arena_proto::parse_netdata(&f[2..]);
+                    (nd.int(6) == Some(DamageSource::Revenge as i64)).then(|| {
+                        let total = match nd.props.get(&8) {
+                            Some(arena_proto::NetDataValue::Float(v)) => *v,
+                            _ => f32::NAN,
+                        };
+                        (nd.int(7).unwrap_or(-1), total)
+                    })
+                })
+                .collect()
+        };
+        for (ty, want_show) in [(DamageType::Stamina, false), (DamageType::Fire, true)] {
+            let mut c = combat2(now);
+            c.fighters[1].loadout.shield_enchant_damage = vec![(ty, 100.0)];
+            let hit = ResolvedDamage {
+                source: DamageSource::Attack,
+                active_side: ActiveSide::Right,
+                flags: flags::SHOW_DAMAGE | flags::HAS_ATTACKER | flags::WAS_OPTIMAL_BLOCKING,
+                pre_mitigation_components: vec![(DamageType::Slashing, 10.0)],
+                components: vec![(DamageType::Slashing, 10.0)],
+                raw_components: vec![(DamageType::Slashing, 10.0)],
+                total: 10.0,
+                most_resisted: DamageType::None,
+                negated: false,
+                heal: 0.0,
+                block_physical: 1.0,
+                blocked: true,
+                resistance_scale: 1.0,
+                replay: None,
+            };
+            let out = emit_damage(&mut c, 0, 1, &hit, now);
+            let frames = revenge_flags(&out);
+            assert_eq!(
+                frames.len(),
+                1,
+                "{ty:?}: one retaliation frame to the blocker"
+            );
+            let (fl, total) = frames[0];
+            assert_eq!(
+                fl & flags::SHOW_DAMAGE as i64 != 0,
+                want_show,
+                "{ty:?}: flags {fl}, total {total}"
+            );
+            assert_ne!(
+                fl & flags::HAS_ATTACKER as i64,
+                0,
+                "{ty:?}: still from the blocker"
             );
         }
     }
@@ -20427,6 +20625,84 @@ mod piercing_tests {
         }
     }
 
+    fn rank_of(editor: &str, level: u16) -> &'static super::super::gamedata::AbilityRank {
+        let uuid = super::super::gamedata::ABILITIES
+            .iter()
+            .find(|a| a.editor_name == editor)
+            .map(|a| a.uuid)
+            .expect(editor);
+        super::super::gamedata::ability_rank_clamped(uuid, level).expect(editor)
+    }
+
+    /// Report #711: a maneuver's piercing is `rank value × the maneuver's
+    /// effectiveness`, so Mettle at critical health raises it (see
+    /// [`apply_maneuver_piercing`] for the client addresses).
+    #[test]
+    fn maneuver_piercing_scales_with_mettle() {
+        let skull = rank_of("Skullcrusher", 15);
+        let ap = skull.armor_piercing_percent().expect("Skullcrusher armor piercing");
+        let bp = skull.block_piercing_percent().expect("Skullcrusher block piercing");
+        let mut lo = loadout::starter();
+        let base = (lo.armor_piercing_rating, lo.block_piercing_rating);
+        apply_maneuver_piercing(&mut lo, skull, 1.45);
+        assert!((lo.armor_piercing_rating - base.0 - ap * 1.45).abs() < 0.01);
+        assert!((lo.block_piercing_rating - base.1 - bp * 1.45).abs() < 0.01);
+
+        let strikes = rank_of("PiercingStrikes", 14);
+        let erp = strikes
+            .elemental_resistance_piercing()
+            .expect("Piercing Strikes resistance piercing");
+        let ebp = strikes
+            .elemental_block_piercing()
+            .expect("Piercing Strikes block piercing");
+        let mut lo = loadout::starter();
+        let base = (lo.elem_resist_piercing_rating, lo.elem_block_piercing_rating);
+        apply_maneuver_piercing(&mut lo, strikes, 1.45);
+        assert!((lo.elem_resist_piercing_rating - base.0 - erp * 1.45).abs() < 0.01);
+        assert!((lo.elem_block_piercing_rating - base.1 - ebp * 1.45).abs() < 0.01);
+
+        // Without Mettle (effectiveness 1) the shipped values apply unchanged.
+        let mut lo = loadout::starter();
+        let base = lo.armor_piercing_rating;
+        apply_maneuver_piercing(&mut lo, skull, 1.0);
+        assert!((lo.armor_piercing_rating - base - ap).abs() < 0.001);
+    }
+
+    /// End to end through the damage model: the same Skullcrusher hit against 1500
+    /// armour, with and without Mettle 0.45. The armour cut shrinks by
+    /// `0.1 × piercing × 0.45`; nothing else in the hit changes here.
+    #[test]
+    fn mettle_skullcrusher_cuts_less_armor() {
+        let now = Instant::now();
+        let skull = rank_of("Skullcrusher", 15);
+        let ap = skull.armor_piercing_percent().unwrap();
+        let hit = |effectiveness: f32| {
+            let mut lo = loadout::starter();
+            lo.weapon.base_by_type = vec![(super::super::state::DamageType::Bashing, 400.0)];
+            lo.enchants.clear();
+            apply_maneuver_piercing(&mut lo, skull, effectiveness);
+            let mut target = Fighter::new(1, 2, loadout::starter(), now);
+            target.loadout.armor_rating = 1500.0;
+            RetailDamageModel
+                .resolve_attack(
+                    &lo,
+                    &target,
+                    DamageSource::WeaponManeuver,
+                    ActiveSide::Middle,
+                    1.0,
+                    0,
+                    now,
+                )
+                .total
+        };
+        let extra = hit(1.45) - hit(1.0);
+        let want = 0.1 * ap * 0.45;
+        assert!(
+            (extra - want).abs() < 0.05,
+            "armour cut should shrink by {want:.2}, got {extra:.2}"
+        );
+    }
+
     /// The piercing lives on a per-cast CLONE, so a maneuver cannot leak it into the
     /// fighter's later auto-attacks.
     #[test]
@@ -21385,7 +21661,7 @@ mod report_31_high_block_stun {
         let frost = || vec![(DamageType::Frost, 20.0), (DamageType::Stamina, 20.0)];
 
         let mut c = combat(now, 2);
-        super::apply_absorb(&mut c, 1, 1, now);
+        super::apply_absorb(&mut c, 1, 1, now, 1.0);
         let full = pool_of(&c);
         assert!(
             (full - 30.83).abs() < 1e-2,
@@ -21413,7 +21689,7 @@ mod report_31_high_block_stun {
 
         // Ward ships the same gate.
         let mut c = combat(now, 2);
-        super::apply_ward(&mut c, 1, 1, now);
+        super::apply_ward(&mut c, 1, 1, now, 1.0);
         let full = pool_of(&c);
         assert!(full > 20.0, "Ward r1 pool, got {full}");
         let hp = c.fighters[1].health;
@@ -24098,7 +24374,7 @@ mod status_removals_tests {
     fn ward_is_removed_when_its_duration_ends() {
         let now = Instant::now();
         let mut c = combat2(now);
-        let out = apply_ward(&mut c, 0, 1, now);
+        let out = apply_ward(&mut c, 0, 1, now, 1.0);
         assert_eq!(op51(&out, StatusEffectType::Ward, true), 2);
         assert_removed_at(&mut c, now, StatusEffectType::Ward, 3.0);
     }
@@ -24110,7 +24386,7 @@ mod status_removals_tests {
     fn ward_is_removed_when_its_pool_breaks() {
         let now = Instant::now();
         let mut c = combat2(now);
-        apply_ward(&mut c, 0, 1, now);
+        apply_ward(&mut c, 0, 1, now, 1.0);
         assert!(emit_status_removals(&mut c, now).is_empty());
         let mut hit = vec![(DamageType::Fire, 10_000.0)];
         c.fighters[0].apply_negation_pools(&mut hit);
@@ -24172,7 +24448,7 @@ mod status_removals_tests {
         );
 
         // Rank 1: `_wardArmor` 67.2 -> 6.72 off the whole hit, split 1:3 by share.
-        apply_ward(&mut c, 0, 1, now);
+        apply_ward(&mut c, 0, 1, now, 1.0);
         let (slash1, bash1) = swing(&c, at(now, 0.1));
         let cut = (slash0 - slash1) + (bash0 - bash1);
         assert!(
@@ -24199,9 +24475,85 @@ mod status_removals_tests {
     fn absorb_is_removed_when_its_duration_ends() {
         let now = Instant::now();
         let mut c = combat2(now);
-        let out = apply_absorb(&mut c, 0, 1, now);
+        let out = apply_absorb(&mut c, 0, 1, now, 1.0);
         assert_eq!(op51(&out, StatusEffectType::Absorb, true), 2);
         assert_removed_at(&mut c, now, StatusEffectType::Absorb, 1.5);
+    }
+
+    /// Tracker #706: Maximum Power makes an Absorb cast on a full magicka bar negate,
+    /// and therefore heal back, more. `AbilityDoAbsorb$$BeginExecution@0x1e90f4c`
+    /// does `_remainingAbsorption *= effectivenessMultiplier` (`fmul s0, s0, s8` at
+    /// 0x1e90fb8) and touches nothing else, so the 1.5 s duration and the 100 %
+    /// restoration factor stay as shipped. The effectiveness is `1 + Maximum Power`
+    /// when the cast began with full magicka (`MaximumPowerPerk$$GetSpellBonus@0x1A22908`).
+    #[test]
+    fn report706_maximum_power_scales_the_absorb_pool_only() {
+        use super::super::state::{AbilityTag, DamageNegationSource};
+        let absorb = "4e760726-b012-4b25-bc92-0cd6312d6601";
+        let (amount, restoration, duration) = absorb_params(absorb, 1);
+        let now = Instant::now();
+        let pool = |full: bool| {
+            let mut c = combat2(now);
+            c.fighters[0].loadout.perks.max_power = 0.4;
+            let _ =
+                apply_ability_impact(&mut c, 0, 1, absorb, 1, AbilityTag::Absorb, full, now, true);
+            let p = c.fighters[0]
+                .negation_pools
+                .iter()
+                .find(|p| p.source == DamageNegationSource::Absorb)
+                .expect("an Absorb pool");
+            (p.remaining, p.restoration_factor, p.expires_at)
+        };
+        let (full, full_factor, full_expiry) = pool(true);
+        assert!(
+            (full - amount * 1.4).abs() < 1e-3,
+            "full magicka: pool {full} should be {amount} x 1.4"
+        );
+        assert_eq!(
+            full_factor, restoration,
+            "the restoration factor is not scaled"
+        );
+        assert_eq!(
+            full_expiry,
+            now + Duration::from_secs_f32(duration),
+            "the duration is not scaled"
+        );
+        let (partial, _, _) = pool(false);
+        assert!(
+            (partial - amount).abs() < 1e-3,
+            "magicka not full: pool {partial} stays {amount}"
+        );
+    }
+
+    /// Tracker #706, the same fold for Ward: `AbilityDoWard$$BeginExecution@0x1e9ac74`
+    /// multiplies `_duration`, `_health` and `_armor` by the effectiveness
+    /// (`fmul v0.2s` and `fmul s1` at 0x1e9ace0).
+    #[test]
+    fn report706_maximum_power_scales_ward_health_armor_and_duration() {
+        use super::super::state::{AbilityTag, DamageNegationSource};
+        let ward = super::super::gamedata::ids::WARD;
+        let (health, armor, duration) = ward_params(1);
+        let now = Instant::now();
+        let mut c = combat2(now);
+        c.fighters[0].loadout.perks.max_power = 0.4;
+        let out = apply_ability_impact(&mut c, 0, 1, ward, 1, AbilityTag::Ward, true, now, true);
+        let p = c.fighters[0]
+            .negation_pools
+            .iter()
+            .find(|p| p.source == DamageNegationSource::Ward)
+            .expect("a Ward pool");
+        assert!(
+            (p.remaining - health * 1.4).abs() < 1e-3,
+            "Ward pool {} should be {health} x 1.4",
+            p.remaining
+        );
+        let (a, _) = c.fighters[0].ward_armor[0];
+        assert!(
+            (a - armor * 1.4).abs() < 1e-3,
+            "Ward armor {a} should be {armor} x 1.4"
+        );
+        assert_eq!(op51(&out, StatusEffectType::Ward, true), 2);
+        assert_removed_at(&mut c, now, StatusEffectType::Ward, duration * 1.4);
     }
 
     /// Resist Elements rank 1: `_resistanceDuration` 10 s, one status per element
@@ -24855,7 +25207,7 @@ mod status_removals_tests {
         let now = Instant::now();
         let u = uuid_of("Blind");
         let mut shielded = combat2(now);
-        apply_absorb(&mut shielded, 1, 1, now);
+        apply_absorb(&mut shielded, 1, 1, now, 1.0);
         let absorbing = shielded.fighters[1].has_absorb(now);
         assert!(absorbing);
         let out = apply_shipped_effects(&mut shielded, 0, 1, u, 1, 9_999.0, false, absorbing, now);

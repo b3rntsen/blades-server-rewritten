@@ -80,10 +80,22 @@ pub struct ItemClone {
     /// champion, so the `Newblades:` prefix rule for content names does not
     /// apply: the name is the player's, and the item is ours by its uid.
     pub name: String,
+    /// Safety net while a new clone's asset packs roll out: when true, every OTHER
+    /// player's client (arena opponent profile, guild loadout view) is sent the
+    /// retail base instead of the clone, so a client whose pack lacks the clone
+    /// still builds the avatar. Default false: everyone sees the real clone. Turn
+    /// it on when a clone ships ahead of a platform's pack, off once every pack
+    /// teaches it. The owner always sees the clone; combat stats are the base's
+    /// either way. (2026-12-10, match 453b9faa: an Android client without the
+    /// Flappety cuirass never left Spawning.)
+    #[serde(default)]
+    pub show_to_others_as_base: bool,
 }
 
 static CLONE_BASES: OnceLock<HashMap<Uuid, Uuid>> = OnceLock::new();
 static CLONE_BASES_STR: OnceLock<HashMap<String, String>> = OnceLock::new();
+/// The clones flagged `showToOthersAsBase`, clone -> base, as uuid strings.
+static SHOWN_AS_BASE: OnceLock<HashMap<String, String>> = OnceLock::new();
 
 /// The retail template an item clone copies, or `template` itself. Every lookup
 /// of a per-template stat (durability, armour rating, sell value, enchant
@@ -101,6 +113,61 @@ pub fn base_template_str(template: &str) -> &str {
         Some(base) => base.as_str(),
         None => template,
     }
+}
+
+/// `json` (gear JSON) as ANOTHER player's client is sent it: the template id of
+/// every clone flagged `showToOthersAsBase` replaced by its retail base. With no
+/// flagged clone (the normal state) this borrows `json` unchanged.
+///
+/// String-level on purpose: the replacement is the same length and touches
+/// nothing else, so the frame stays byte-identical apart from the id (no key
+/// reordering from a `Value` round-trip). Ids are compared as whole quoted
+/// strings, so only a value that IS a flagged clone's template id changes.
+pub fn clones_as_base_in_json(json: &str) -> std::borrow::Cow<'_, str> {
+    match SHOWN_AS_BASE.get() {
+        Some(map) => clones_as_base_in_json_with(json, map),
+        None => std::borrow::Cow::Borrowed(json),
+    }
+}
+
+/// [`clones_as_base_in_json`] against an explicit clone -> base map.
+pub fn clones_as_base_in_json_with<'a>(
+    json: &'a str,
+    shown_as_base: &HashMap<String, String>,
+) -> std::borrow::Cow<'a, str> {
+    let mut out = std::borrow::Cow::Borrowed(json);
+    for (clone, base) in shown_as_base {
+        let needle = format!("\"{clone}\"");
+        if out.contains(&needle) {
+            out = std::borrow::Cow::Owned(out.replace(&needle, &format!("\"{base}\"")));
+        }
+    }
+    out
+}
+
+/// The template id ANOTHER player's client is sent for `template`: its base if it
+/// is a clone flagged `showToOthersAsBase`, else `template` itself.
+pub fn template_seen_by_others(template: Uuid) -> Uuid {
+    match SHOWN_AS_BASE.get() {
+        Some(map) => template_seen_by_others_with(template, map),
+        None => template,
+    }
+}
+
+/// [`template_seen_by_others`] against an explicit clone -> base map.
+pub fn template_seen_by_others_with(
+    template: Uuid,
+    shown_as_base: &HashMap<String, String>,
+) -> Uuid {
+    shown_as_base
+        .get(&template.to_string())
+        .and_then(|b| Uuid::parse_str(b).ok())
+        .unwrap_or(template)
+}
+
+/// Install the `showToOthersAsBase` map process-wide. First call wins.
+pub fn install_shown_as_base(map: HashMap<String, String>) -> bool {
+    SHOWN_AS_BASE.set(map).is_ok()
 }
 
 /// Install the clone map process-wide. First call wins; returns false if a map
@@ -231,6 +298,16 @@ impl NewbladesContent {
             .collect()
     }
 
+    /// The clones flagged `showToOthersAsBase`, clone uid -> base uid as strings.
+    pub fn shown_as_base(&self) -> HashMap<String, String> {
+        self.content
+            .iter()
+            .flat_map(|c| c.item_clones.iter())
+            .filter(|k| k.show_to_others_as_base)
+            .map(|k| (k.template_id.to_string(), k.base_template_id.to_string()))
+            .collect()
+    }
+
     /// Merge the added spawn groups and item clones into `game_data`. Validates
     /// first and changes nothing on failure. Returns how many groups and clones
     /// were added.
@@ -284,6 +361,7 @@ pub fn load(
         .apply(game_data)
         .map_err(|e| format!("{path:?} refused: {e}"))?;
     install_clone_bases(reg.clone_bases());
+    install_shown_as_base(reg.shown_as_base());
     Ok(Some((reg, added)))
 }
 

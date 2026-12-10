@@ -571,6 +571,9 @@ pub async fn get_social_loadout(
         }
     };
 
+    // Another player's gear: a clone flagged `showToOthersAsBase` (its packs still
+    // rolling out) goes out as its retail base, which every client knows.
+    let equipped_items = equipped_items.as_seen_by_others();
     Ok(Json(SocialLoadoutResponse {
         social: SocialLoadoutInner {
             loadout: SocialLoadoutWire { equipped_items },
@@ -963,6 +966,54 @@ mod wire {
                 name: String::new(),
             }
         );
+    }
+
+    /// A guildmate viewing Flappety's loadout: with the cuirass flagged
+    /// `showToOthersAsBase` they get the retail base; unflagged they get the clone.
+    /// The stored row keeps the clone either way.
+    #[test]
+    fn social_loadout_shows_a_flagged_clone_as_its_base() {
+        use blades_lib::user_data::{EquippedItems, Item, SingleEquippedItem};
+        const BASE: &str = "b0af182d-d15f-4fed-8be5-b09a3ee02eb2";
+        const CLONE: &str = "d63185ce-5616-4eec-aa56-e9be159ca82a";
+
+        let slot = Uuid::from_u128(1);
+        let mut equipped = std::collections::HashMap::new();
+        equipped.insert(
+            slot,
+            SingleEquippedItem {
+                id: Uuid::from_u128(2),
+                slot,
+                item: Item {
+                    item_template_id: Uuid::parse_str(CLONE).unwrap(),
+                    grade: None,
+                    tempering_level: 5,
+                    durability: 650.0,
+                    properties: blades_lib::user_data::ItemPropertiesAll::default(),
+                    arcane_tier: None,
+                },
+            },
+        );
+        let stored = EquippedItems(equipped);
+        let on = std::collections::HashMap::from([(CLONE.to_string(), BASE.to_string())]);
+        let seen = stored.as_seen_by_others_with(&on);
+        assert_eq!(seen.0[&slot].item.item_template_id.to_string(), BASE);
+        assert_eq!(seen.0[&slot].id, Uuid::from_u128(2), "same instance");
+        assert_eq!(seen.0[&slot].item.tempering_level, 5);
+        assert_eq!(stored.0[&slot].item.item_template_id.to_string(), CLONE);
+        let body = serde_json::to_string(&SocialLoadoutResponse {
+            social: SocialLoadoutInner {
+                loadout: SocialLoadoutWire {
+                    equipped_items: seen,
+                },
+            },
+        })
+        .unwrap();
+        assert!(!body.contains(CLONE));
+        assert!(body.contains(BASE));
+
+        let off = stored.as_seen_by_others_with(&std::collections::HashMap::new());
+        assert_eq!(off.0[&slot].item.item_template_id.to_string(), CLONE);
     }
 
     #[test]

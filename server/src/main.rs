@@ -36,6 +36,7 @@ mod analytics;
 mod analytics_events;
 mod announcements;
 mod arena;
+mod authored_announcements;
 mod authentification;
 mod challenge;
 mod character;
@@ -72,6 +73,7 @@ mod jewelry_roll;
 mod json_db;
 mod log_redact;
 pub mod models;
+mod player_activity;
 mod quest;
 mod repair;
 mod route_registration;
@@ -83,6 +85,7 @@ mod shop_gen;
 mod social;
 mod static_loader;
 mod status;
+mod supporter_agents;
 mod testchar;
 mod town;
 mod town_construction;
@@ -317,8 +320,12 @@ async fn main() -> Result<()> {
             // The developer lock table, in case the binary lands before the
             // hand-applied migration: every ranking query names it.
             dev_alt_lock::ensure_table(&db_pool).await;
+            // Website-authored announcement schedule; same reason.
+            authored_announcements::ensure_table(&db_pool).await;
             // Guild exchange requests are keyed by alt (#667); same reason.
             guild::ensure_exchange_alt_column(&db_pool).await;
+            // The durable per-day activity record (player-analysis dashboard).
+            player_activity::ensure_table(&db_pool).await;
 
             // Refuse to serve guilds against a schema without their tables: a
             // hand restart or an `arena.sh sync` must never run this binary
@@ -568,6 +575,10 @@ async fn main() -> Result<()> {
                 });
             }
 
+            // Supporter agents: the slow-sell queue visits the merchants every
+            // few minutes for characters whose game is closed.
+            supporter_agents::spawn_queue_worker(server_global.clone());
+
             // Live arena ENet host (real-client path) — needs the shared Arc.
             let enet_globals = server_global.clone();
             actix_web::rt::spawn(async move {
@@ -629,9 +640,28 @@ async fn main() -> Result<()> {
                         let arena_registry = req
                             .app_data::<actix_web::web::Data<Arc<ServerGlobal>>>()
                             .map(|g| g.arena.registry.clone());
+                        // Player-activity day record: classify the path now (no
+                        // allocation), write after the session resolves. At most
+                        // one spawned upsert per account per new area per day.
+                        let activity = player_activity::area_of(req.path());
+                        let activity_global = (activity != 0)
+                            .then(|| {
+                                req.app_data::<actix_web::web::Data<Arc<ServerGlobal>>>()
+                                    .cloned()
+                            })
+                            .flatten();
                         let res_fut = srv.call(req);
                         async move {
                             let maybe_session = session_fut.await?;
+                            if let (Ok(session), Some(global)) =
+                                (maybe_session.get_session_or_error(), &activity_global)
+                            {
+                                player_activity::note(
+                                    &global.db_pool,
+                                    session.session.user_id,
+                                    activity,
+                                );
+                            }
                             if let (Ok(session), Some(ip), Some(registry)) = (
                                 maybe_session.get_session_or_error(),
                                 client_ip,
@@ -641,6 +671,7 @@ async fn main() -> Result<()> {
                             }
                             let request_index =
                                 maybe_session.get_session_or_error().ok().map(|session| {
+                                    session.session.note_request();
                                     session
                                         .session
                                         .request_count
@@ -813,6 +844,8 @@ async fn main() -> Result<()> {
                     .service(guild::apply_to_guild)
                     .service(guild::get_guild)
                     .service(announcements::get_announcements)
+                    .service(authored_announcements::list_authored_announcements)
+                    .service(authored_announcements::replace_authored_announcements)
                     .service(arena::leaderboards::get_leaderboard)
                     .service(arena::presence::arena_presence)
                     .service(arena::avatar::set_avatar)
@@ -857,10 +890,22 @@ async fn main() -> Result<()> {
                     .service(arena::top100_boards::get_arena_guild_members)
                     .service(arena::top100_boards::get_arena_h2h_matches)
                     .service(arena::top100_renames::get_arena_recent_renames)
+                    .service(arena::player_analysis::get_player_analysis_accounts)
                     .service(arena::monthly_matches::get_arena_monthly_matches)
                     .service(arena::monthly_matches::get_arena_season_matches)
+                    .service(arena::fair_play::get_fair_play_matches)
                     .service(admin::rebuild_arena_h2h_ratings)
                     .service(admin::get_current_character)
+                    .service(supporter_agents::get_state)
+                    .service(supporter_agents::post_quote)
+                    .service(supporter_agents::post_sell)
+                    .service(supporter_agents::post_salvage)
+                    .service(supporter_agents::post_undo)
+                    .service(supporter_agents::post_queue)
+                    .service(supporter_agents::post_queue_cancel)
+                    .service(supporter_agents::get_guild_stock)
+                    .service(supporter_agents::post_guild_scout)
+                    .service(supporter_agents::post_guild_buy)
                     .service(admin::set_current_character_name)
                     .service(character_names::backfill_character_names)
                     .service(character_names::undo_character_name_backfill)
