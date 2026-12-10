@@ -59,6 +59,7 @@ pub struct EventDungeonEntryInfo {
     pub dungeon_id: Uuid,
     pub dungeon_state: Option<serde_json::Value>,
     pub initial_state: Option<serde_json::Value>,
+    pub entered_at: chrono::NaiveDateTime,
     pub entry_count: i32,
     pub expires_at: Option<chrono::NaiveDateTime>,
     pub max_entries: i32,
@@ -2258,6 +2259,10 @@ async fn handle_event_dungeon_entry(
     let max_completions = event_template.rewards.len();
     let event_finished = completion_count >= max_completions;
 
+    // When the window open now began. A kept attempt entered before it belongs to
+    // an earlier window of this event and is not resumed (tracker #782).
+    let window_start = event_window_start_at(sd, quest_id, now);
+
     let dungeon_id_clone = quest_id;
     // Same reason as `dungeon_id_clone`: inside `use event_dungeons::dsl::*` the bare
     // name `character_id` is the COLUMN, so the filter written against it compared
@@ -2310,7 +2315,25 @@ async fn handle_event_dungeon_entry(
             // A stored attempt that no longer parses is not a live one: it is treated
             // as finished and a fresh attempt starts below, rather than refusing the
             // player an event they can see (#334).
+            //
+            // A kept attempt from an EARLIER window of the event is not live either.
+            // Walking out of an unfinished run keeps it (as retail does), and nothing
+            // ended it when its window closed; the event's next window, weeks later,
+            // then resumed it, with that run's enemies still marked killed and their
+            // corpses already looted — every kill paid nothing (#782). `entered_at`
+            // moves only on a fresh attempt, so it dates the attempt.
             let live_attempt = existing_entry.as_ref().and_then(|e| {
+                if window_start.is_some_and(|start| e.entered_at < start) {
+                    if e.dungeon_state.is_some() {
+                        log::info!(
+                            "[event_dungeon] character {owner_id}: kept attempt {} of event quest \
+                             {dungeon_id_clone} dates from an earlier window ({}) — starting a fresh one",
+                            e.id,
+                            e.entered_at
+                        );
+                    }
+                    return None;
+                }
                 let parsed = e
                     .dungeon_state
                     .clone()
@@ -3233,6 +3256,72 @@ mod event_run_lifecycle_db {
             .expect("the resume after a restart");
         assert_eq!(resumed.seed, entered.seed, "it is the same run");
         assert_eq!(resumed.revive_count, 0);
+    }
+
+    /// Tracker #782 ("Golden Madness": enemies drop nothing). The player walked out
+    /// of an unfinished run on 2026-11-07; retail keeps that attempt, and so do we.
+    /// The event's next window opened four weeks later and his enter RESUMED the
+    /// November attempt: its `enemyStatus` still said those enemies were killed and
+    /// looted, so every kill of them paid no XP and every corpse paid nothing.
+    /// An attempt kept from a previous window of the event is over — the window it
+    /// belonged to is — and the enter starts a fresh run.
+    #[tokio::test]
+    async fn an_attempt_kept_from_a_previous_window_is_not_resumed() {
+        let mut conn = db!();
+        let p = seed(&mut conn).await;
+        let first = enter(&mut conn, &p, Some("INSTANCE"))
+            .await
+            .expect("fresh enter");
+        mid_run(&mut conn, &p, 1, ENEMY).await;
+        exit(&mut conn, &p, false).await;
+        assert!(attempt(&mut conn, &p).await.is_some(), "walking out keeps it");
+
+        // That attempt was entered before the window open at NOW began.
+        let window_start =
+            event_window_start_at(&world().sd, p.template, NOW).expect("an open window at NOW");
+        diesel::sql_query(
+            "UPDATE event_dungeons SET entered_at = $3 WHERE character_id = $1 AND dungeon_id = $2",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(p.character)
+        .bind::<diesel::sql_types::Uuid, _>(p.template)
+        .bind::<diesel::sql_types::Timestamp, _>(window_start - chrono::Duration::days(28))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        let entered = enter(&mut conn, &p, Some("INSTANCE"))
+            .await
+            .expect("the new window's enter");
+        assert!(
+            entered.enemy_status.is_empty(),
+            "no enemy of the old window's run is still dead: {:?}",
+            entered.enemy_status.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(entered.revive_count, 0);
+        assert_ne!(entered.seed, first.seed, "a new run, not the kept one");
+        let stored = attempt(&mut conn, &p).await.expect("a live attempt");
+        assert_eq!(
+            stored["dungeonStatus"]["enemyStatus"],
+            json!({}),
+            "what kills are credited against is the new run"
+        );
+    }
+
+    /// The control for the test above: inside the window, the kept attempt is still
+    /// what a resume finds.
+    #[tokio::test]
+    async fn an_attempt_kept_inside_the_window_is_still_resumed() {
+        let mut conn = db!();
+        let p = seed(&mut conn).await;
+        let first = enter(&mut conn, &p, Some("INSTANCE"))
+            .await
+            .expect("fresh enter");
+        mid_run(&mut conn, &p, 1, ENEMY).await;
+        exit(&mut conn, &p, false).await;
+
+        let resumed = enter(&mut conn, &p, None).await.expect("resumes");
+        assert_eq!(resumed.seed, first.seed, "the same run");
+        assert_eq!(resumed.enemy_status.len(), 1, "its kill is kept");
     }
 
     /// A resume that finds NO live attempt — rows the old exit stranded — starts the
