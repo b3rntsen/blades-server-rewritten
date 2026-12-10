@@ -58,11 +58,12 @@ exactly the old code path and produces exactly the old bytes.
 
 ## Added bundles may JOIN export groups
 
-The client registers prefab names (``ResourceManager.SetupResource``) only for
-bundles listed in an ``_ExtraData`` export group, and downloads a group's
-bundles up front (``ExportGroupBundleDownloadFilter``). A new prefab bundle in
-no group is never resolvable by name (docs/trophy-armour.md, measured with
-Frida). So an adding layer may append its added bundles' table slots to
+The client downloads a group's bundles up front
+(``ExportGroupBundleDownloadFilter``), and registers prefab names per package
+from ``gameplaymetadata``'s GlobalResourceList, each SceneResourceList naming
+its export group (measured with Frida, 2026-12-10; docs/custom-gear.md). A new
+prefab bundle needs both: its package listed there, and its bundle in the
+group. So an adding layer may append its added bundles' table slots to
 existing groups. Nothing else in the section may change: the group count, every
 group's Uid and download mask, and every stock member list (in order) stay
 byte-for-byte; a group may only GROW by added slots of the same layer, once

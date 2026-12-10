@@ -44,11 +44,15 @@ would renumber ~93,000 references and change most stock records.
 Export groups (`--export-group-like BUNDLE` = every group that stock BUNDLE
 is in; `--export-group UID` = one group by its Uid): the new bundle's table
 slot is appended to each chosen group, nothing else in the section changes.
-The client registers prefab NAMES only for bundles in an export group and
-downloads a group's bundles up front, so a bundle carrying
-`Assets/Export/Resources/...` prefabs must join one (the tool refuses
-otherwise) -- usually the group of the stock bundle it was cloned from. A bundle
-in an export group counts as requested, so it needs no `--needed-by`.
+The client downloads a group's bundles up front
+(`ExportGroupBundleDownloadFilter`; measured 2026-12-10: added bundles in the
+armour group were fetched at boot with no `--needed-by`), and its prefab NAMES
+are registered per package from `gameplaymetadata`'s GlobalResourceList, whose
+SceneResourceLists each name their export group (tools/custom-gear adds that
+list). So a bundle carrying `Assets/Export/Resources/...` prefabs must join a
+group (the tool refuses otherwise) -- usually the group of the stock bundle it
+was cloned from. A bundle in an export group counts as requested, so it needs
+no `--needed-by`.
 
 Why no asset dependencies: a pair says "asset X of this bundle needs path P
 from bundle B". That is per-asset bookkeeping the client uses on top of the
