@@ -3092,7 +3092,17 @@ pub(super) fn apply_ability_impact(
                 resolved.total,
             );
             target_blocked = resolved.blocked;
+            // VENOM STRIKES (report #818): while its execution runs, the caster's
+            // weapon poison lands `1 + _poisonEffectIncrease x Mettle` as effective
+            // (`AbilityDoVenomStrikes$$GetPoisonEffect@0x1e9abd0`, read by
+            // `PoisonAlchemy$$ApplyAlchemyEffect@0x1dd9070`). Scoped to this hit.
+            let venom = super::gamedata::ability_rank_clamped(ability_uuid, level as u16)
+                .and_then(|r| r.get(super::gamedata::AbilityField::PoisonEffectIncrease))
+                .unwrap_or(0.0)
+                * mettle;
+            combat.fighters[sender].loadout.poison_effect_multiplier = venom;
             let emitted = emit_damage_with_outcome(combat, sender, target_slot, &resolved, now);
+            combat.fighters[sender].loadout.poison_effect_multiplier = 0.0;
             last_hit_total = emitted.health_damage;
             last_hit_poison = emitted.poison_damage;
             out.extend(emitted.frames);
@@ -6796,12 +6806,21 @@ fn deliver_alchemy_poison(
         return Vec::new();
     }
 
+    // Venom Strikes makes the poison its hits deliver more effective (#818). Retail
+    // writes `1 + sum(EnhancePoisonEffect)` into the status' `_effectivenessMultiplier`;
+    // the status' magnitude is our `value`, so it is scaled here, once, at apply.
+    let effectiveness = 1.0
+        + combat.fighters[attacker_slot]
+            .loadout
+            .poison_effect_multiplier
+            .max(0.0);
+    let value = poison.value * effectiveness;
     combat.fighters[target_slot]
         .effects
         .push(super::state::ActiveEffect {
             effect: poison.effect,
             damage_type: poison.damage_type,
-            value: poison.value,
+            value,
             per_tick_damage: 0.0,
             expires_at: now + Duration::from_secs_f32(poison.duration),
             last_tick: now,
@@ -6811,7 +6830,7 @@ fn deliver_alchemy_poison(
     combat.fighters[attacker_slot].active_poison = (poison.charges_remaining > 0).then_some(poison);
     info!(
         "combat: slot {attacker_slot} delivered alchemy poison {:?} to slot {target_slot} \
-         ({:.2} for {:.1}s, {} charge(s) left)",
+         ({:.2} x{effectiveness:.2} for {:.1}s, {} charge(s) left)",
         poison.effect, poison.value, poison.duration, poison.charges_remaining
     );
     broadcast_alchemy_status_apply(
@@ -6819,7 +6838,7 @@ fn deliver_alchemy_poison(
         target_slot,
         poison.effect,
         poison.duration,
-        poison.value,
+        value,
         poison.charge_count,
         poison.damage_type,
     )
@@ -13155,6 +13174,64 @@ mod potion_tests {
                 .expect("one charge left")
                 .charges_remaining,
             1
+        );
+    }
+
+    /// Report #818: Venom Strikes ("poisons delivered with them are {2}% more
+    /// effective", `_poisonEffectIncrease` 0.08 at rank 1 … 0.40 at rank 13) boosts
+    /// the weapon poison its own hits deliver: `PoisonAlchemy$$ApplyAlchemyEffect`
+    /// writes `1 + sum(EnhancePoisonEffect)` into the status' effectiveness, and
+    /// `AbilityDoVenomStrikes` registers its source only while it executes. We never
+    /// set it, so the coating landed at its plain value.
+    #[test]
+    fn report_818_venom_strikes_makes_its_delivered_poison_more_effective() {
+        const VENOM_STRIKES: &str = "e14eedd5-cd50-404e-9697-a37fd1d2ce02";
+        for (rank, increase) in [(1u8, 0.08_f32), (13, 0.40)] {
+            let now = Instant::now();
+            let mut combat = super::tests::make_live_combat(now);
+            set_weapon(&mut combat.fighters[0], DamageType::Slashing, 40.0);
+            combat.fighters[0].equipped_consumable = Some(AVERSION_FROST_TIER3.to_string());
+            let _ = super::on_consume_consumable(&mut combat, 0, now);
+
+            let out = super::apply_ability_impact(
+                &mut combat,
+                0,
+                1,
+                VENOM_STRIKES,
+                rank,
+                super::super::state::AbilityTag::Maneuver,
+                false,
+                now,
+                false,
+            );
+            assert!(
+                !op51s(&out).is_empty(),
+                "rank {rank}: the strike delivers the coating"
+            );
+            approx(
+                combat.fighters[1].weakness_rating_against(DamageType::Frost, now),
+                12.76 * (1.0 + increase),
+            );
+            assert_eq!(
+                combat.fighters[0].loadout.poison_effect_multiplier, 0.0,
+                "the boost is scoped to the Venom Strikes hit"
+            );
+        }
+    }
+
+    /// Control for #818: a plain swing, and a different maneuver, deliver the coating
+    /// at its shipped value.
+    #[test]
+    fn report_818_a_plain_swing_delivers_the_coating_unboosted() {
+        let now = Instant::now();
+        let mut combat = super::tests::make_live_combat(now);
+        set_weapon(&mut combat.fighters[0], DamageType::Slashing, 40.0);
+        combat.fighters[0].equipped_consumable = Some(AVERSION_FROST_TIER3.to_string());
+        let _ = super::on_consume_consumable(&mut combat, 0, now);
+        let _ = land_weapon_hit(&mut combat, 0, 1, now);
+        approx(
+            combat.fighters[1].weakness_rating_against(DamageType::Frost, now),
+            12.76,
         );
     }
 
