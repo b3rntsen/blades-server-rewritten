@@ -556,7 +556,9 @@ impl RetailDamageModel {
     /// Resolve a flat generic damage event through the shared mitigation pipeline.
     ///
     /// Echo Weapon and Wall of Fire ship already-computed flat magnitudes; they still
-    /// need the same block/resistance/negation-facing shape as ordinary damage.
+    /// need the same block/resistance/negation-facing shape as ordinary damage. Both
+    /// are retail `ResolveGenericDamage` calls, so they also get the attacker's
+    /// situational bonuses (Opportunist, Adrenaline; see [`Situational::Generic`]).
     pub(super) fn resolve_flat(
         &self,
         attacker: &Loadout,
@@ -576,6 +578,7 @@ impl RetailDamageModel {
             &mut components,
             now,
             1.0,
+            Situational::Generic,
         )
     }
 
@@ -1019,6 +1022,7 @@ impl DamageModel for RetailDamageModel {
             &mut components,
             now,
             1.0,
+            Situational::AlreadyApplied,
         )
     }
 
@@ -1155,6 +1159,7 @@ impl DamageModel for RetailDamageModel {
             &mut components,
             now,
             resistance_scale_for(source, ability_uuid, ability_level),
+            Situational::AlreadyApplied,
         )
     }
 }
@@ -1333,12 +1338,32 @@ fn append_mirrored_drains(components: &mut Vec<(DamageType, f32)>) {
     *components = out;
 }
 
+/// Whether [`finish_resolved`] still owes the attacker's SITUATIONAL bonuses.
+///
+/// Retail runs `Actor$$ResolveDamageBonuses@0x1c55860` for every source that has an
+/// attacker: the permanent pass, then — whenever the target is non-null, with no
+/// damage-source test — `ResolveSituationalDamageBonuses@0x1c55984`, where
+/// Opportunist (PDOC/EDOC) and Adrenaline register. `CombatManager$$ResolveGenericDamage
+/// @0x1bd24a8` calls it with attack-type factor 0, and that is the entry for Revenge
+/// (`ElementalRevengeBonusInstance$$DoRevenge@0x1d4d3c4`, source 6), shield
+/// retaliation (`<ResolveDamageEvents>b__2@0x1fd05b8`, source 6), Echo Weapon
+/// (source 9) and Wall of Fire (source 2). Report #710: those used to skip both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Situational {
+    /// The swing and spell paths add Opportunist/Adrenaline while building their
+    /// components (PDOC must sit under the combo factor).
+    AlreadyApplied,
+    /// A caller-provided generic list: add them here, after the permanent pass.
+    Generic,
+}
+
 /// Apply the post-roll mitigation pipeline and assemble the [`ResolvedDamage`]:
 ///   block (a FLAT budget, per category) → resistance (a FLAT rating subtraction) →
 ///   weakness (a FLAT rating increase) → Σ health = total.
 ///
 /// Negation pools (Ward/Absorb/Dodge) are drained later by `resolve::emit_damage`
 /// (they mutate the defender).
+#[allow(clippy::too_many_arguments)]
 fn finish_resolved(
     attacker: &Loadout,
     target: &Fighter,
@@ -1350,6 +1375,7 @@ fn finish_resolved(
     // everywhere except a channelled-spell tick, which charges one PvP tick's worth
     // of the periodic resistance budget. See `resistance_scale_for`.
     resistance_scale: f32,
+    situational: Situational,
 ) -> ResolvedDamage {
     // A channelled spell IS continuous damage, so the shipped
     // CONTINUOUS_DAMAGE_RESISTANCE_EFFECTIVENESS (0.75) applies to it too. Only
@@ -1439,6 +1465,31 @@ fn finish_resolved(
         }
     }
 
+    // Situational additives (combat-spec 01 D3/D4) come AFTER the permanent pass and
+    // its racial factor. The swing and spell paths add them while building their
+    // components; a generic list arrives here without them (report #710).
+    if situational == Situational::Generic {
+        let periodic = matches!(
+            source,
+            DamageSource::StatusEffect
+                | DamageSource::ContinuousSpell
+                | DamageSource::ContinuousAttack
+                | DamageSource::AreaEffect
+        );
+        // The attack-type factor of a generic hit is 0, so the physical pass
+        // multiplies by 1 (`ResolveGenericDamage` passes `0, 0`).
+        apply_opportunist(
+            attacker.opportunist_physical,
+            attacker.opportunist_elemental,
+            target,
+            components,
+            1.0,
+            periodic,
+            now,
+        );
+        apply_adrenaline(attacker, components, 1.0, periodic);
+    }
+
     mitigate(
         attacker,
         target,
@@ -1462,7 +1513,16 @@ pub fn resolve_generic_components(
     components: &mut Vec<(DamageType, f32)>,
     now: Instant,
 ) -> ResolvedDamage {
-    finish_resolved(attacker, target, source, active_side, components, now, 1.0)
+    finish_resolved(
+        attacker,
+        target,
+        source,
+        active_side,
+        components,
+        now,
+        1.0,
+        Situational::Generic,
+    )
 }
 
 /// Steps 1-2 of [`finish_resolved`] — the DEFENDER's side of a hit: block →
@@ -2551,6 +2611,142 @@ mod tests {
         );
         let gain = comp(&bash(&basher(25.2)), DamageType::Fire) - comp(&without, DamageType::Fire);
         assert!((gain - 25.2).abs() < 0.05, "bash Fire +25.2, got {gain}");
+    }
+
+    // ---- Report #710: generic hits (Revenge, Echo Weapon) get the situational pass ----
+    //
+    // `ElementalRevengeBonusInstance$$DoRevenge@0x1d4d3c4` takes
+    // `Mathf.Min(suffered, GetXValue())` and hands it to
+    // `CombatManager$$ResolveGenericDamage@0x1bd24a8`, which runs the wearer's
+    // `ResolveDamageBonuses` with attack-type factor 0: Fortify / Augmented / racial %
+    // first, then — target non-null, no source test — Opportunist and Adrenaline.
+
+    /// The dealer of a Revenge hit: a Fire Revenge wearer with two T10 Fortify Fire
+    /// (2 x 11.45 x 1.25 at Synergy rank 7 = 28.625), Augmented Flames rank 11 (22.5),
+    /// two T10 EDIR (10.08) and, when asked, EDOC 25.2 and Elemental Adrenaline 10.08.
+    fn revenge_dealer(edoc: f32, adrenaline: f32, critical: bool) -> Loadout {
+        let mut lo = Loadout {
+            level: 100,
+            ..Default::default()
+        };
+        lo.element_fortify = vec![(DamageType::Fire, 28.625)];
+        lo.perks.element_damage.push((DamageType::Fire, 22.5));
+        lo.elem_resist_piercing_rating = 10.08;
+        lo.opportunist_elemental = edoc;
+        lo.adrenaline_elemental = adrenaline;
+        lo.attacker_at_critical_health = critical;
+        lo
+    }
+
+    fn revenge_fire(dealer: &Loadout, target: &Fighter, raw: f32) -> f32 {
+        let mut components = vec![(DamageType::Fire, raw)];
+        let rd = resolve_generic_components(
+            dealer,
+            target,
+            DamageSource::Revenge,
+            ActiveSide::None,
+            &mut components,
+            Instant::now(),
+        );
+        comp(&rd, DamageType::Fire)
+    }
+
+    /// The whole Revenge formula against a Resist Fire 67.2 defender:
+    /// (43.68 + 28.625 + 22.5) + 25.2 EDOC + 10.08 Adrenaline − (67.2 − 10.08) = 72.97.
+    /// Before #710 the EDOC and Adrenaline terms were missing: 37.69.
+    #[test]
+    fn report_710_revenge_formula_includes_edoc_and_adrenaline() {
+        let now = Instant::now();
+        let mut defender = conditioned_target(now);
+        defender.loadout.resistances = vec![(DamageType::Fire, 67.2)];
+        let full = revenge_fire(&revenge_dealer(25.2, 10.08, true), &defender, 43.68);
+        assert!(
+            (full - 72.965).abs() < 0.02,
+            "Revenge = 94.805 + 25.2 + 10.08 - 57.12 = 72.965, got {full}"
+        );
+        // Control: without the situational gear the permanent part alone is left.
+        let base = revenge_fire(&revenge_dealer(0.0, 0.0, true), &defender, 43.68);
+        assert!(
+            (base - 37.685).abs() < 0.02,
+            "permanent part 94.805 - 57.12 = 37.685, got {base}"
+        );
+    }
+
+    /// EDOC on Revenge needs a CONDITIONED target (the one being retaliated against).
+    #[test]
+    fn report_710_revenge_edoc_needs_a_conditioned_target() {
+        let now = Instant::now();
+        let gain = |t: &Fighter| {
+            revenge_fire(&revenge_dealer(25.2, 0.0, false), t, 43.68)
+                - revenge_fire(&revenge_dealer(0.0, 0.0, false), t, 43.68)
+        };
+        let conditioned = gain(&conditioned_target(now));
+        assert!(
+            (conditioned - 25.2).abs() < 0.02,
+            "EDOC +25.2 into a conditioned attacker, got {conditioned}"
+        );
+        let clean = gain(&target());
+        assert!(clean.abs() < 0.01, "no condition, no EDOC: got {clean}");
+    }
+
+    /// Elemental Adrenaline on Revenge needs the WEARER at critical health.
+    #[test]
+    fn report_710_revenge_adrenaline_needs_critical_health() {
+        let gain = |critical: bool| {
+            revenge_fire(&revenge_dealer(0.0, 10.08, critical), &target(), 43.68)
+                - revenge_fire(&revenge_dealer(0.0, 0.0, critical), &target(), 43.68)
+        };
+        assert!(
+            (gain(true) - 10.08).abs() < 0.02,
+            "critical: +10.08, got {}",
+            gain(true)
+        );
+        assert!(
+            gain(false).abs() < 0.01,
+            "not critical: +0, got {}",
+            gain(false)
+        );
+    }
+
+    /// Echo Weapon (source 9) is also `ResolveGenericDamage`: a Slashing echo gets
+    /// PDOC and Physical Adrenaline at face value — the generic attack-type factor is
+    /// 0, so nothing multiplies them — and EDOC does not touch a physical echo.
+    #[test]
+    fn report_710_echo_weapon_gets_pdoc_and_physical_adrenaline() {
+        let m = RetailDamageModel;
+        let now = Instant::now();
+        let echo = |pdoc: f32, adrenaline: f32| {
+            let lo = Loadout {
+                level: 100,
+                opportunist_physical: pdoc,
+                opportunist_elemental: 25.2,
+                adrenaline_physical: adrenaline,
+                attacker_at_critical_health: true,
+                ..Default::default()
+            };
+            comp(
+                &m.resolve_flat(
+                    &lo,
+                    &conditioned_target(now),
+                    DamageSource::EchoWeapon,
+                    ActiveSide::Middle,
+                    DamageType::Slashing,
+                    50.0,
+                    now,
+                ),
+                DamageType::Slashing,
+            )
+        };
+        let plain = echo(0.0, 0.0);
+        assert!(
+            (plain - 50.0).abs() < 0.01,
+            "control: the bare echo is 50, got {plain}"
+        );
+        let boosted = echo(25.2, 25.2);
+        assert!(
+            (boosted - 100.4).abs() < 0.02,
+            "50 + 25.2 PDOC + 25.2 Adrenaline = 100.4, got {boosted}"
+        );
     }
 
     /// Report #530: Mercy is flat resistance on the WEARER while it is at critical

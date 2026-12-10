@@ -3444,7 +3444,7 @@ fn land_due_echoes(combat: &mut MatchCombat, now: Instant) -> Vec<(usize, Vec<u8
         if now > e.expires_at {
             continue;
         }
-        let attacker = combat.fighters[e.sender].loadout.clone();
+        let attacker = generic_dealer_loadout(combat, e.sender);
         let resolved = RetailDamageModel.resolve_flat(
             &attacker,
             &combat.fighters[e.target],
@@ -4459,7 +4459,7 @@ fn apply_wall_of_fire_burns(
         {
             break;
         }
-        let attacker_loadout = combat.fighters[owner].loadout.clone();
+        let attacker_loadout = generic_dealer_loadout(combat, owner);
         // Spell (2), not the ability's `get_DamageSource` (7): the burn is
         // `AbilityDoFirewall.DamageActor@0x1e94904` → `ResolveGenericDamage(..., Fire,
         // damageSource: 2 (literal `mov w2, 2` @0x1e949c8), ...)`. The 7 only feeds the
@@ -5212,6 +5212,18 @@ fn emit_damage_with_outcome(
     }
 }
 
+/// The loadout a fighter brings to a GENERIC hit they deal outside their own swing
+/// (Revenge, shield retaliation, Echo Weapon, Wall of Fire): their gear, with
+/// Adrenaline armed from their health at this moment. Retail's
+/// `AdrenalineBonusInstance$$GetBonusDamage@0x1d49d20` reads the dealer's
+/// `IsAtCriticalHealth` on every call, generic ones included (report #710).
+fn generic_dealer_loadout(combat: &MatchCombat, slot: usize) -> super::state::Loadout {
+    let mut lo = combat.fighters[slot].loadout.clone();
+    lo.attacker_at_critical_health =
+        super::perks::fighter_health_is_critical(&combat.fighters[slot]);
+    lo
+}
+
 fn apply_shield_enchant_retaliation(
     combat: &mut MatchCombat,
     defender_slot: usize,
@@ -5245,8 +5257,9 @@ fn apply_shield_enchant_retaliation(
     if total <= 0.0 {
         return Vec::new();
     }
+    let dealer = generic_dealer_loadout(combat, defender_slot);
     let resolved = super::damage::resolve_generic_components(
-        &combat.fighters[defender_slot].loadout,
+        &dealer,
         &combat.fighters[attacker_slot],
         super::state::DamageSource::Revenge,
         ActiveSide::None,
@@ -5320,8 +5333,12 @@ fn apply_revenge(
             continue;
         }
         let mut components = vec![(ty, capped)];
+        // The cap is on the raw X (`Mathf.Min(suffered, GetXValue())` in `DoRevenge`);
+        // the dealer's bonuses — Fortify, Augmented, racial %, then Opportunist and
+        // Adrenaline — are added after it by `ResolveGenericDamage` (report #710).
+        let dealer = generic_dealer_loadout(combat, defender_slot);
         let resolved = super::damage::resolve_generic_components(
-            &combat.fighters[defender_slot].loadout,
+            &dealer,
             &combat.fighters[attacker_slot],
             super::state::DamageSource::Revenge,
             ActiveSide::None,
@@ -21806,6 +21823,61 @@ mod report_31_high_block_stun {
             hp - c.fighters[0].health,
             1,
             "generic resistance keeps the 5 percent floor: min(10, 100) vs 9 resist"
+        );
+    }
+
+    /// Report #710, through the retaliation path itself: `apply_revenge` must hand the
+    /// wearer's EDOC and Elemental Adrenaline to the generic resolve. Adrenaline reads
+    /// the WEARER's health as Revenge fires (the stored loadout's flag is only ever set
+    /// on swing clones), and EDOC the condition of the attacker being retaliated at.
+    /// Large magnitudes keep the whole-point health rounding out of the comparison.
+    #[test]
+    fn report_710_revenge_pays_the_wearers_edoc_and_adrenaline() {
+        use super::super::state::{ActiveEffect, DamageSource, DamageType, StatusEffectType};
+        let now = Instant::now();
+        let fire = DamageType::Fire;
+        let lost = |adrenaline: f32, edoc: f32, critical: bool, conditioned: bool| {
+            let mut c = combat(now, 2);
+            c.fighters[1].loadout.revenge = vec![(fire, 43.68)];
+            c.fighters[1].loadout.adrenaline_elemental = adrenaline;
+            c.fighters[1].loadout.opportunist_elemental = edoc;
+            if critical {
+                c.fighters[1].health = (c.fighters[1].max_health / 20).max(1);
+            }
+            if conditioned {
+                c.fighters[0].effects.push(ActiveEffect {
+                    effect: StatusEffectType::Burning,
+                    damage_type: fire,
+                    value: 0.0,
+                    per_tick_damage: 0.0,
+                    expires_at: now + Duration::from_secs(5),
+                    last_tick: now,
+                    is_transient_resist: false,
+                });
+            }
+            let hp = c.fighters[0].health;
+            let _ = super::apply_revenge(&mut c, 1, 0, DamageSource::Attack, &[(fire, 500.0)], now);
+            (hp - c.fighters[0].health) as i64
+        };
+        let base = lost(0.0, 0.0, false, false);
+        assert!(base > 0, "control: plain Revenge lands, lost {base}");
+        assert!(
+            (lost(100.0, 0.0, true, false) - base - 100).abs() <= 1,
+            "critical wearer: Elemental Adrenaline +100"
+        );
+        assert_eq!(
+            lost(100.0, 0.0, false, false),
+            base,
+            "healthy wearer: no Adrenaline"
+        );
+        assert!(
+            (lost(0.0, 100.0, false, true) - base - 100).abs() <= 1,
+            "conditioned attacker: EDOC +100"
+        );
+        assert_eq!(
+            lost(0.0, 100.0, false, false),
+            base,
+            "clean attacker: no EDOC"
         );
     }
 
