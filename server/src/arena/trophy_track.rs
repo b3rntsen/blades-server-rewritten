@@ -1,4 +1,4 @@
-//! The arena trophy track **above 2500, up to 10000** — a HauDrauf rule for the
+//! The arena trophy track **above 2500, up to 20000** — a HauDrauf rule for the
 //! common good (tracker #625, 2026-11-25), shipped under the owner's standing
 //! pre-approval for his reversible rules. NOT RETAIL: retail's ladder ends at
 //! arena 6 level 1 (2500 cups) and paid nothing beyond it.
@@ -11,9 +11,11 @@
 //!
 //! # The table
 //!
-//! For every 50-cup step `t` in `2550..=10000`:
+//! For every 50-cup step `t` in `2550..=20000` (raised from 10000 by HauDrauf,
+//! #625, 2026-12-10: "Bitte bis 20000 einrichten, da die 10000 diesen Monat
+//! wohl nicht reichen."):
 //!
-//! * `t` a multiple of 500 (3000, 3500, ... 10000): one **Legendary chest**
+//! * `t` a multiple of 500 (3000, 3500, ... 20000): one **Legendary chest**
 //!   (rarity 5, what 2500 pays), and a **town gift** of 3x the Heroic Enchanter
 //!   pack — the highest of the Enchanter's Thursday packs, ingredients only
 //!   ([`HEROIC_ENCHANTER_PACK`], contents from `global_shop_grants.json`). No
@@ -55,7 +57,7 @@ use super::arena_ladder::{ARENA_LADDER, ArenaTier};
 /// The track starts above this many cups (exclusive): retail's last rung.
 pub const TRACK_FLOOR: i64 = 2500;
 /// The last step paid (inclusive).
-pub const TRACK_CEILING: i64 = 10_000;
+pub const TRACK_CEILING: i64 = 20_000;
 /// A step every this many cups.
 pub const TRACK_STEP: i64 = 50;
 /// Every this many cups, the Legendary chest and the town gift.
@@ -302,21 +304,21 @@ mod tests {
         .expect("global_shop_grants.json parses")
     }
 
-    /// 2550..=10000 in steps of 50 is 150 steps; 15 are 500-cup steps
-    /// (3000..=10000); the 15 copies of the rung-less 2450 pay as 2400.
+    /// 2550..=20000 in steps of 50 is 350 steps; 35 are 500-cup steps
+    /// (3000..=20000); the 35 copies of the rung-less 2450 pay as 2400.
     #[test]
-    fn the_track_has_a_step_every_50_cups_to_10000() {
+    fn the_track_has_a_step_every_50_cups_to_20000() {
         let steps = steps_crossed(0, 1_000_000);
         assert_eq!(steps.first().map(|s| s.0), Some(2550));
-        assert_eq!(steps.last().map(|s| s.0), Some(10_000));
+        assert_eq!(steps.last().map(|s| s.0), Some(20_000));
         let gifts: Vec<i64> = steps
             .iter()
             .filter(|(_, r)| *r == StepReward::GiftStep)
             .map(|(t, _)| *t)
             .collect();
-        assert_eq!(gifts, (3000..=10_000).step_by(500).collect::<Vec<_>>());
-        assert_eq!(steps.len(), 150);
-        for t in (2950..=9950).step_by(500) {
+        assert_eq!(gifts, (3000..=20_000).step_by(500).collect::<Vec<_>>());
+        assert_eq!(steps.len(), 350);
+        for t in (2950..=19950).step_by(500) {
             let Some(StepReward::Copy(rung)) = step_reward(t) else {
                 panic!("{t} should pay");
             };
@@ -327,7 +329,8 @@ mod tests {
             arena_ladder::promotion_rewards(2390, 2410, 86).stackable_items,
             "2950 pays 2400's gemstones"
         );
-        assert_eq!(step_reward(10_050), None, "nothing past 10000");
+        assert_eq!(step_reward(20_050), None, "nothing past 20000");
+        assert!(step_reward(10_050).is_some(), "10000-20000 now pays");
         assert_eq!(step_reward(2500), None, "2500 stays retail's own rung");
         assert_eq!(step_reward(2525), None, "not a 50-cup step");
     }
@@ -364,7 +367,7 @@ mod tests {
         assert_eq!(at(2550, 2599), Vec::<i64>::new());
         assert_eq!(at(2990, 3010), vec![3000]);
         assert_eq!(at(2400, 2600), vec![2550, 2600], "2500 is the ladder's");
-        assert_eq!(at(9990, 12_000), vec![10_000]);
+        assert_eq!(at(19_990, 22_000), vec![20_000]);
         assert_eq!(at(3000, 2000), Vec::<i64>::new(), "a drop crosses nothing");
     }
 
@@ -484,13 +487,13 @@ mod tests {
         assert_eq!(across.items, retail.items);
         assert_eq!(across.loot_thresholds, vec![2500, 2600]);
 
-        // A long climb pays every step once: 2501 -> 10000 is 15 Legendary
+        // A long climb pays every step once: 2501 -> 20000 is 35 Legendary
         // chests and gifts, plus the copied Gold/Silver chests.
-        let all = arena_ladder::promotion_rewards_with_track(2501, 20_000, 86, true);
-        assert_eq!(all.town_gift_thresholds.len(), 15);
-        assert_eq!(all.chests.iter().filter(|c| c.0 == 5).count(), 15);
-        assert_eq!(all.chests.iter().filter(|c| c.0 == 3).count(), 15 * 4);
-        assert_eq!(all.chests.iter().filter(|c| c.0 == 2).count(), 15 * 3);
+        let all = arena_ladder::promotion_rewards_with_track(2501, 30_000, 86, true);
+        assert_eq!(all.town_gift_thresholds.len(), 35);
+        assert_eq!(all.chests.iter().filter(|c| c.0 == 5).count(), 35);
+        assert_eq!(all.chests.iter().filter(|c| c.0 == 3).count(), 35 * 4);
+        assert_eq!(all.chests.iter().filter(|c| c.0 == 2).count(), 35 * 3);
     }
 
     /// Off for the current season, on for the next; and nothing changes below
