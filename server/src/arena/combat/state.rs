@@ -5246,6 +5246,32 @@ impl MatchCombat {
         }
     }
 
+    /// Refill both fighters' pools at the START of the between-rounds walk (report
+    /// #702). Retail restored them about 4 s after the round-ending death — the
+    /// `ChooseLoadout` beat — not at `InRound`: s615 round 2 ends with op29 at
+    /// 21:01:44 and both actors' op65 read full pools at 21:01:48, 29 s before the
+    /// next round's first exchange. We refilled only at `InRound`, after the
+    /// pre-round card, so the loser's client drew its card at 0 health and its
+    /// critical-health resistances (Physical Mercy) showed as RESIST on the card.
+    ///
+    /// Only the pools and what feeds them; everything else stays with
+    /// [`Self::reset_fighters_for_next_round`] at `InRound`.
+    pub fn refill_pools_for_interround(&mut self) {
+        for f in &mut self.fighters {
+            f.ravaged_stamina = 0;
+            f.ravaged_magicka = 0;
+            f.ravaged_health = 0;
+            f.health_damage_carry = 0.0;
+            f.regen_carry_health = 0.0;
+            f.regen_carry_stamina = 0.0;
+            f.regen_carry_magicka = 0.0;
+            f.health = f.max_health;
+            f.stamina = f.max_stamina;
+            f.magicka = f.max_magicka;
+            f.stats_seq = f.stats_seq.wrapping_add(1);
+        }
+    }
+
     pub fn reset_fighters_for_next_round(&mut self, now: Instant) {
         for f in &mut self.fighters {
             // Ravage does not cross a round boundary: destroyed portions reset, then
