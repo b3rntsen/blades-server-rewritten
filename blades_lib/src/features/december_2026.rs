@@ -40,10 +40,16 @@
 //! Gear takes backpack slots, so the two armour gifts carry a backpack rule
 //! ([`crate::features::gift_capacity`], HauDrauf's rule): the claim grants only
 //! the pieces that leave at least 3 backpack slots free, whole sets first, and
-//! the rest is paid from 25 December 00:00 UTC once it fits — again only down
-//! to 3 free slots. (The rule was "95 % of the capacity" until HauDrauf
-//! replaced it on tracker #499, 2026-11-29: players did not understand 95 %.
-//! [`ARMOR_GEAR_LIMIT`] is the one switch.)
+//! the rest is paid as soon as it fits — again only down to 3 free slots.
+//! (The rule was "95 % of the capacity" until HauDrauf replaced it on tracker
+//! #499, 2026-11-29: players did not understand 95 %. [`ARMOR_GEAR_LIMIT`] is
+//! the one switch.)
+//!
+//! Until tracker #743 (HauDrauf, 2026-12-06) the held-back armour waited for
+//! 25 December 00:00 UTC however much room the player made. Now it is filed
+//! with no date gate ([`DEFERRED_ARMOR_FROM_SECS`]) and the deferred-gear
+//! gift is offered the moment it fits. Entries filed before that change keep
+//! the date stored with them; moving them is a one-off data change, not code.
 //!
 //! # The data
 //!
@@ -68,8 +74,12 @@ const SECS_PER_DAY: i64 = 86_400;
 /// 2026-12-01 00:00:00 UTC, when door 1 opens.
 pub const DECEMBER_1_SECS: i64 = 1_796_083_200;
 
-/// 2026-12-25 00:00:00 UTC, from when armour that did not fit is paid out.
-pub const DEFERRED_ARMOR_FROM_SECS: i64 = DECEMBER_1_SECS + 24 * SECS_PER_DAY;
+/// From when armour that did not fit may be paid out: always, i.e. as soon as
+/// there is room (tracker #743, HauDrauf 2026-12-06). It was 2026-12-25
+/// 00:00:00 UTC; an entry filed then still carries that date.
+///
+/// REVERT to the Christmas gate: `DECEMBER_1_SECS + 24 * SECS_PER_DAY`.
+pub const DEFERRED_ARMOR_FROM_SECS: i64 = 0;
 
 /// How long every door stays claimable: its own UTC day, no longer.
 pub const DOOR_WINDOW_SECS: i64 = SECS_PER_DAY;
@@ -586,7 +596,7 @@ mod tests {
             utc(18, 0)
         );
         assert_eq!(DECEMBER_1_SECS % SECS_PER_DAY, 0, "a UTC midnight");
-        assert_eq!(DEFERRED_ARMOR_FROM_SECS, utc(25, 0));
+        assert_eq!(DEFERRED_ARMOR_FROM_SECS, 0, "no date gate (tracker #743)");
         assert_eq!(DOOR_WINDOW_SECS, SECS_PER_DAY);
     }
 
@@ -1059,7 +1069,8 @@ mod tests {
     }
 
     /// Only the two armour gifts carry the backpack rule; it keeps 3 slots free and pays
-    /// out from 25 December 00:00 UTC. Registered with the gift machinery.
+    /// out as soon as there is room, with no date gate (tracker #743). Registered
+    /// with the gift machinery.
     #[test]
     fn only_the_armour_gifts_carry_the_backpack_rule() {
         for door in doors() {
@@ -1069,7 +1080,7 @@ mod tests {
                     rule,
                     Some(GearCapRule {
                         limit: GearLimit::KeepFree(3),
-                        payable_from_secs: utc(25, 0),
+                        payable_from_secs: 0,
                     }),
                     "{} December",
                     door.day
@@ -1093,11 +1104,11 @@ mod tests {
     /// has room for seven pieces while 3 slots stay free (117): the claim
     /// hands over one whole set and three pieces of the second, pays the
     /// decorations, the pack and the 1,200 Gems in full, and files five pieces.
-    /// Nothing is paid on the 24th however much room appears; from 25 December
-    /// 00:00 UTC it is paid as it fits — never past 3 free slots — and in the
-    /// end every one of the twelve arrived once.
+    /// They are paid as soon as they fit — the same evening, not on 25 December
+    /// (HauDrauf, tracker #743) — never past 3 free slots, and in the end every
+    /// one of the twelve arrived once.
     #[test]
-    fn the_24th_fills_to_3_free_slots_and_pays_the_rest_from_the_25th() {
+    fn the_24th_fills_to_3_free_slots_and_pays_the_rest_as_soon_as_it_fits() {
         let gift_id = door_gift_id(24);
         let ch = character(8);
         let mut inv = backpack_with(110);
@@ -1161,28 +1172,27 @@ mod tests {
             "exactly 3 slots free of 120"
         );
 
-        // The player sells twenty items on the evening of the 24th: still
-        // nothing is paid before the 25th.
-        let mut roomy = backpack_with(94);
-        let early =
-            gift_capacity::pay_deferred(&mut deferred, &ch, &roomy, utc(25, 0) - 1, &repair());
-        assert!(early.is_empty());
-        assert!(gift_capacity::payout_gift_def(&deferred, &ch, &roomy, utc(25, 0) - 1).is_none());
-
-        // 25 December, backpack still full: nothing fits, nothing is lost.
-        let full = gift_capacity::pay_deferred(&mut deferred, &ch, &inv, utc(25, 0), &repair());
+        // Later on the 24th, backpack still full: nothing fits, nothing is
+        // advertised, nothing is lost.
+        assert!(gift_capacity::payout_gift_def(&deferred, &ch, &inv, utc(24, 18)).is_none());
+        let full = gift_capacity::pay_deferred(&mut deferred, &ch, &inv, utc(24, 18), &repair());
         assert!(full.is_empty());
         assert_eq!(gift_capacity::owed(&deferred), 5);
 
-        // Room for three: three arrive, two stay on file.
+        // The player sells three items that evening: the payout is offered at
+        // once, for exactly the three that fit, and three arrive.
         let mut three = backpack_with(114);
-        let first = gift_capacity::pay_deferred(&mut deferred, &ch, &three, utc(25, 9), &repair());
+        let offered = gift_capacity::payout_gift_def(&deferred, &ch, &three, utc(24, 20))
+            .expect("offered on the 24th, not on the 25th (tracker #743)");
+        assert_eq!(offered.items.iter().map(|l| l.quantity).sum::<u64>(), 3);
+        let first = gift_capacity::pay_deferred(&mut deferred, &ch, &three, utc(24, 20), &repair());
         assert_eq!(first.items.len(), 3);
         take(&first.items, &mut three);
         assert_eq!(gift_capacity::backpack_used(&three), 117);
         assert_eq!(gift_capacity::owed(&deferred), 2);
 
         // Weeks later, with room: the last two, and the file is closed.
+        let mut roomy = backpack_with(94);
         let last = gift_capacity::pay_deferred(
             &mut deferred,
             &ch,
@@ -1238,5 +1248,85 @@ mod tests {
         );
         assert_eq!(gift_capacity::owed(&deferred), 4);
         assert!(deferred.iter().all(|d| d.gift_id == gift_id));
+    }
+
+    /// Tracker #743 (HauDrauf, 2026-12-06), end to end on 6 December's real
+    /// gift: a door opened with a full backpack files the whole set; while the
+    /// backpack stays full the payout is not offered; the moment slots are
+    /// freed it is offered — on the 6th, weeks before 25 December — and only
+    /// as far as 3 slots stay free.
+    #[test]
+    fn a_full_backpack_defers_the_6th_and_the_payout_is_offered_as_soon_as_slots_free() {
+        let gift_id = door_gift_id(6);
+        let ch = character(0); // capacity 40, so armour may fill to 37
+        let mut deferred = Vec::new();
+
+        let mut reward = reward_of(6);
+        let held = gift_capacity::cap_gift_gear(
+            &mut reward,
+            gift_capacity::rule_for(gift_id).unwrap(),
+            gift_id,
+            &ch,
+            &backpack_with(40),
+            &mut deferred,
+        );
+        assert_eq!((held, reward.items.len()), (4, 0), "the whole set is held");
+        assert_eq!(gift_capacity::owed(&deferred), 4);
+
+        // Still full an hour later: no banner, nothing paid, nothing lost.
+        assert!(
+            gift_capacity::payout_gift_def(&deferred, &ch, &backpack_with(40), utc(6, 11))
+                .is_none()
+        );
+
+        // Two slots freed (38 of 40): still nothing, 3 must stay free.
+        assert!(
+            gift_capacity::payout_gift_def(&deferred, &ch, &backpack_with(38), utc(6, 12))
+                .is_none()
+        );
+
+        // Five slots freed (35 of 40): two pieces offered at once, on the 6th.
+        let offered =
+            gift_capacity::payout_gift_def(&deferred, &ch, &backpack_with(35), utc(6, 12))
+                .expect("offered as soon as there is room, not on 25 December");
+        assert_eq!(offered.global_gift_id, gift_capacity::DEFERRED_GEAR_GIFT_ID);
+        assert_eq!(offered.items.iter().map(|l| l.quantity).sum::<u64>(), 2);
+
+        // Seven freed (33 of 40): all four.
+        let paid = gift_capacity::pay_deferred(
+            &mut deferred,
+            &ch,
+            &backpack_with(33),
+            utc(6, 13),
+            &repair(),
+        );
+        assert_eq!(paid.items.len(), 4);
+        assert!(deferred.is_empty());
+    }
+
+    /// CONTROL for #743: an entry filed before the change carries its own
+    /// stored date (25 December) and still waits for it. The code does not
+    /// migrate filed entries; that is a separate one-off data change.
+    #[test]
+    fn an_entry_filed_for_the_25th_before_743_still_waits_for_it() {
+        let gift_id = door_gift_id(6);
+        let ch = character(8);
+        let mut legacy = Vec::new();
+        let mut reward = reward_of(6);
+        gift_capacity::cap_gift_gear(
+            &mut reward,
+            GearCapRule {
+                limit: ARMOR_GEAR_LIMIT,
+                payable_from_secs: utc(25, 0),
+            },
+            gift_id,
+            &ch,
+            &backpack_with(300),
+            &mut legacy,
+        );
+        assert_eq!(gift_capacity::owed(&legacy), 4);
+        let roomy = backpack_with(10);
+        assert!(gift_capacity::payout_gift_def(&legacy, &ch, &roomy, utc(24, 23)).is_none());
+        assert!(gift_capacity::payout_gift_def(&legacy, &ch, &roomy, utc(25, 0)).is_some());
     }
 }

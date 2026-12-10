@@ -161,7 +161,25 @@ pub fn cast_gate_refusal(
     let human_mid_maneuver = tag == AbilityTag::Maneuver
         && caster.maneuver_active(now)
         && !interrupts::is_quick(ability_uuid);
-    if sender >= combat.expected_peers || tag != AbilityTag::Maneuver || human_mid_maneuver {
+    // Nor the Blocking state (report #819): a non-Quick maneuver (Power Attack,
+    // Guardbreaker, every shield bash…) cast while the player's own guard is up is
+    // refused, as `Actor$$CanCast@0x1c58f54` refuses it — the client greys the
+    // buttons, but in PvP `PvpPlayerActor$$CanTryCast@0x1a32ae4` still sends the tap,
+    // and the arena client can only leave Blocking for Idle
+    // (`PvpPlayerBlockingState$$CanTransitionTo@0x1965bc8`). Accepting it landed the
+    // hit while the caster's screen still showed the guard, then a low and a high
+    // block. In 160 retail matches no non-Quick request arrived with the guard still
+    // held (37 arrived 26–166 ms after a release). Quick abilities (dodges, Quick
+    // Strikes) still go through from a guard, as retail accepted them.
+    let human_from_guard = tag == AbilityTag::Maneuver
+        && caster.actor_state() == ActorStateType::Blocking
+        && !caster.is_ability_guard()
+        && !interrupts::is_quick(ability_uuid);
+    if sender >= combat.expected_peers
+        || tag != AbilityTag::Maneuver
+        || human_mid_maneuver
+        || human_from_guard
+    {
         if let Some(refusal) = interrupts::cast_refusal(caster, ability_uuid, now) {
             return Some(CastRefusalReason::CanCast {
                 refusal,

@@ -89,6 +89,8 @@ pub async fn get_inventory(
     // on a full fetch so the response which removes the bad stack also delivers
     // the new item instance.
     let full_fetch = !query.consumable_stackable_items_only && !query.equipped_items_only;
+    // #797: sent at match end; include the chests the card just granted.
+    crate::arena::arena_economy::await_pending_writes(character_id).await;
     let mut conn = app_state.db_pool.get().await.unwrap();
 
     let inventory = conn
