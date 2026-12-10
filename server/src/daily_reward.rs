@@ -284,7 +284,7 @@ pub async fn collect_daily_reward(
                     &globals.static_data.chest_loots,
                     def.reward_uid,
                     &roll_key,
-                    &entry.inventory.0.item_templates(),
+                    &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
                     i64::from(entry.character.0.level),
                 );
                 // A chest's soul gems: the three best at 45-48 (owner-approved
