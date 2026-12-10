@@ -101,7 +101,7 @@ pub async fn collect_chest(
                 chest_tier,
                 chest_level,
                 &loot_key,
-                &entry.inventory.0.item_templates(),
+                &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
                 i64::from(entry.character.0.level),
             )
             .unwrap_or_default();
