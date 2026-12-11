@@ -270,6 +270,58 @@ pub fn window_key(start_ms: i64) -> u64 {
     start_ms.max(0) as u64
 }
 
+/// NOT RETAIL -- HauDrauf's rule, tracker #843 (2026-12-11), shipped under the
+/// owner's standing approval for his reversible common-good economy rules.
+/// HauDrauf (German, translated): "Since we now have stacks of 30 ingredients
+/// everywhere, it would make sense to align that in the town too."
+///
+/// The 30-stacks he means are the seven effect ingredients
+/// ([`blades_lib::util::dungeon::EFFECT_INGREDIENTS`]: Frost, Fire and Void Salts,
+/// Glow Dust, Imp Stool, Honeycomb, Deathbell): retail's Sigil shop sold them 30
+/// for 1 Sigil, and #438 pays them in stacks of 30 from level 45. A town merchant
+/// sells them one per bundle (the APK's gold bundles, 250 gold each), and its
+/// stock of a listed one was rolled from retail's measured band (1..33,
+/// building-level dependent). From #843 every listed effect ingredient is
+/// stocked at exactly [`EFFECT_INGREDIENT_STACK`] units in every Alchemist and
+/// Enchanter window, at every building level. WHICH bundles a window lists is
+/// unchanged, and so is the price: each unit still costs the bundle's own
+/// price, so the whole stack of 30 costs 30x that (7,500 gold).
+///
+/// Revert: set this to `None` (stock goes back to the rolled retail band).
+///
+/// [`EFFECT_INGREDIENT_STACK`]: blades_lib::features::high_level_materials::EFFECT_INGREDIENT_STACK
+pub const TOWN_EFFECT_INGREDIENT_STOCK: Option<u64> =
+    Some(blades_lib::features::high_level_materials::EFFECT_INGREDIENT_STACK);
+
+/// Whether `def` is a town merchant's single effect ingredient: one unit of one
+/// of the seven, nothing else, sold for gold.
+fn is_town_effect_ingredient(def: &blades_lib::static_data::ShopBundle) -> bool {
+    let grant = &def.grant;
+    def.currency_id.unwrap_or(blades_lib::economy::GOLD) == blades_lib::economy::GOLD
+        && grant.items.is_empty()
+        && grant.stackable_items.len() == 1
+        && grant.stackable_items.iter().all(|(id, n)| {
+            *n == 1 && blades_lib::util::dungeon::EFFECT_INGREDIENTS.contains(&id.as_u128())
+        })
+}
+
+/// Apply [`TOWN_EFFECT_INGREDIENT_STOCK`] to a freshly rolled window's stock
+/// (#843): every effect-ingredient bundle it lists is stocked at the stack size.
+/// Every other bundle keeps its rolled quantity.
+pub fn stock_effect_ingredients_by_the_stack(
+    bundles: &mut [(Uuid, u64)],
+    defs: &HashMap<Uuid, blades_lib::static_data::ShopBundle>,
+) {
+    let Some(stack) = TOWN_EFFECT_INGREDIENT_STOCK else {
+        return;
+    };
+    for (id, qty) in bundles.iter_mut() {
+        if defs.get(id).is_some_and(is_town_effect_ingredient) {
+            *qty = stack;
+        }
+    }
+}
+
 /// The tier of a potion or poison template name:
 /// `Items.Name.Poison.ElementalWeakness.Frost.Tier9` → 9.
 #[cfg(test)]
@@ -1428,6 +1480,96 @@ mod tests {
             serde_json::Value::String(s) => s == merchant,
             serde_json::Value::Array(list) => list.iter().any(|x| x.as_str() == Some(merchant)),
             _ => false,
+        }
+    }
+
+    // ── #843: town effect ingredients in stacks of 30 (NOT RETAIL) ────────────
+
+    fn deploy_bundles() -> HashMap<Uuid, blades_lib::static_data::ShopBundle> {
+        crate::static_loader::load(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/static"),
+        )
+        .shop_bundles
+    }
+
+    /// The seven town bundles the rule touches: one effect ingredient for 250
+    /// gold each, so a stack of 30 costs 7,500 -- the per-unit price is kept. The
+    /// Sigil shop's 30-for-1-Sigil bundles and every other ingredient are not
+    /// touched (negative controls).
+    #[test]
+    fn report843_only_the_seven_gold_effect_ingredient_bundles_match() {
+        let defs = deploy_bundles();
+        let matched: Vec<(&Uuid, &blades_lib::static_data::ShopBundle)> = defs
+            .iter()
+            .filter(|(_, d)| is_town_effect_ingredient(d))
+            .collect();
+        assert_eq!(matched.len(), 7, "one town bundle per effect ingredient");
+        let mut kinds = std::collections::HashSet::new();
+        for (id, d) in &matched {
+            assert_eq!(d.price, 250, "{id}: per-unit gold price unchanged");
+            assert_eq!(d.currency_id, Some(blades_lib::economy::GOLD), "{id}");
+            let (tpl, n) = d.grant.stackable_items.iter().next().unwrap();
+            assert_eq!(*n, 1, "{id}: a bundle is one unit; the stack is the stock");
+            kinds.insert(*tpl);
+        }
+        assert_eq!(kinds.len(), 7, "all seven effect ingredients covered");
+        for (id, why) in [
+            (
+                "c2437cca-091a-461a-9cff-48943079cc47",
+                "Sigil shop Frost Salts x30",
+            ),
+            ("3059daf9", "Blue Dartwing (alchemy, not effect)"),
+            ("bc606a47", "Iron Bar"),
+        ] {
+            let hit = defs
+                .iter()
+                .find(|(k, _)| k.to_string().starts_with(id))
+                .unwrap_or_else(|| panic!("{why} missing from shop_bundles"));
+            assert!(!is_town_effect_ingredient(hit.1), "{why} must not match");
+        }
+    }
+
+    /// Every Alchemist and Enchanter window, at every building level, stocks each
+    /// effect ingredient it lists at exactly 30, and every other bundle at what
+    /// retail's band rolled. The control (the same rolls without the rule) shows
+    /// the retail stock is not already 30, so the test cannot pass vacuously.
+    #[test]
+    fn report843_town_effect_ingredients_are_stocked_by_the_stack() {
+        let cfg = load_committed();
+        let defs = deploy_bundles();
+        let shop = Uuid::from_u128(0x843);
+        for building in [ALCHEMIST, ENCHANTER, FORGE, WORKSHOP] {
+            let (mut listed, mut not_30_before) = (0, 0);
+            for level in 0..=9u64 {
+                for key in 0..60u64 {
+                    let rolled =
+                        generate_catalog(&cfg, &ty(building), level, &shop, key * 36_000_000);
+                    let before: Vec<(Uuid, u64)> =
+                        rolled.iter().map(|b| (b.id, b.quantity)).collect();
+                    let mut after = before.clone();
+                    stock_effect_ingredients_by_the_stack(&mut after, &defs);
+                    for ((id, was), (id2, now)) in before.iter().zip(&after) {
+                        assert_eq!(id, id2, "the listed bundles do not change");
+                        if is_town_effect_ingredient(&defs[id]) {
+                            listed += 1;
+                            not_30_before += usize::from(*was != 30);
+                            assert_eq!(*now, 30, "{building} L{level}: {id} stocked {now}");
+                        } else {
+                            assert_eq!(now, was, "{building} L{level}: {id} must keep its roll");
+                        }
+                    }
+                }
+            }
+            match building {
+                ALCHEMIST | ENCHANTER => {
+                    assert!(listed > 0, "{building} lists effect ingredients");
+                    assert!(
+                        not_30_before > 0,
+                        "control: retail rolls are not already 30"
+                    );
+                }
+                _ => assert_eq!(listed, 0, "{building} sells no effect ingredient"),
+            }
         }
     }
 }
