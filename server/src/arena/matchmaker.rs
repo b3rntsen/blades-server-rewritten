@@ -816,6 +816,18 @@ async fn load_loadout(
                  a weapon milestone this match becomes a claimable gift"
             ),
         }
+        // #660: only a fight due the weapon reads the account's weapon use, so
+        // the card's weapon follows its most-used class. A failed read leaves it
+        // unknown and the card counts this fight's weapon alone.
+        if crate::arena::arena_fight_gift::weapon_due_on_card(lo.account_arena_fights) {
+            match crate::arena::arena_fight_gift::weapon_history(&mut conn, user_id).await {
+                Ok(h) => lo.arena_weapon_history = Some(h),
+                Err(e) => warn!(
+                    "matchmaker: weapon history for user {user_id} unreadable ({e}); \
+                     the card's weapon follows this fight's weapon alone"
+                ),
+            }
+        }
     }
     lo
 }

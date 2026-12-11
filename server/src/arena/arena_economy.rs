@@ -113,6 +113,10 @@ pub struct MatchEconomyOutcome {
     /// reward, as retail's backend did from the game server's
     /// `MatchDetails…ConsumablesUsed`. Empty when nothing was drunk.
     pub consumables_used: Vec<(Uuid, u64)>,
+    /// The weapon template this side fought with (the loadout's resolved weapon
+    /// at match end), recorded on the audit row so the weapon gift can draw from
+    /// the class the account uses most (#660). `None` for a fallback weapon.
+    pub weapon_template_id: Option<Uuid>,
 }
 
 /// The queue endpoint. `None` until [`install`] runs — which is the normal state
@@ -681,6 +685,7 @@ async fn persist(pool: &DbPool, outcome: &MatchEconomyOutcome) -> Result<(), any
                 let fight_tally = if o.finished_fight {
                     let now = o.completed_at_secs;
                     let card_weapon = o.card_weapon.clone();
+                    let fight_weapon = o.weapon_template_id;
                     let counted = conn
                         .transaction::<_, anyhow::Error, _>(|conn| {
                             async move {
@@ -692,6 +697,7 @@ async fn persist(pool: &DbPool, outcome: &MatchEconomyOutcome) -> Result<(), any
                                     alt,
                                     now,
                                     card_weapon.as_ref(),
+                                    fight_weapon,
                                 )
                                 .await
                             }
@@ -1005,10 +1011,10 @@ async fn insert_match_audit(
          (id, character_id, opponent_character_id, game_session_id, win, \
           rounds_won, rounds_lost, gold, character_xp, trophy_delta, \
           trophies_after, matchmaking_trophies_after, arena, arena_level, chest_meter, \
-          recorded_at, is_h2h, source_alt_uuid, classic_trophy_delta) \
+          recorded_at, is_h2h, source_alt_uuid, classic_trophy_delta, weapon_template_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
                  to_timestamp($16), $17, \
-                 (SELECT source_alt_uuid FROM characters WHERE id = $2), $18)",
+                 (SELECT source_alt_uuid FROM characters WHERE id = $2), $18, $19)",
     )
     .bind::<diesel::sql_types::Uuid, _>(Uuid::new_v4())
     .bind::<diesel::sql_types::Uuid, _>(a.character_id)
@@ -1028,6 +1034,7 @@ async fn insert_match_audit(
     .bind::<diesel::sql_types::BigInt, _>(outcome.completed_at_secs)
     .bind::<diesel::sql_types::Bool, _>(outcome.h2h)
     .bind::<diesel::sql_types::BigInt, _>(outcome.classic_trophy_delta)
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(outcome.weapon_template_id)
     .execute(conn)
     .await?;
     Ok(())
@@ -1408,6 +1415,7 @@ mod tests {
             h2h: false,
             hide_helmet: None,
             consumables_used: Vec::new(),
+            weapon_template_id: None,
         });
     }
 
@@ -1617,7 +1625,11 @@ mod tests {
             backpack_version: 7,
             treasury_version: 3,
         };
-        let weapon = crate::arena::arena_fight_gift::weapon_instance(Uuid::from_u128(25), 0);
+        let weapon = crate::arena::arena_fight_gift::weapon_instance(
+            Uuid::from_u128(25),
+            0,
+            &Default::default(),
+        );
         let mut tracker = InventoryChangeTracker::default();
         deliver_card_weapon(&mut inv, &weapon, &mut tracker);
 
@@ -1690,6 +1702,7 @@ mod tests {
             h2h: false,
             hide_helmet: None,
             consumables_used: Vec::new(),
+            weapon_template_id: None,
         }
     }
 
@@ -1842,7 +1855,7 @@ mod tests {
                  classic_trophy_delta BIGINT, trophies_after BIGINT NOT NULL DEFAULT 0, matchmaking_trophies_after BIGINT NOT NULL DEFAULT 0, \
                  arena INTEGER NOT NULL DEFAULT 1, arena_level INTEGER NOT NULL DEFAULT 1, \
                  chest_meter BIGINT NOT NULL DEFAULT 0, recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
-                 is_h2h BOOLEAN NOT NULL DEFAULT false, source_alt_uuid UUID)",
+                 is_h2h BOOLEAN NOT NULL DEFAULT false, source_alt_uuid UUID, weapon_template_id UUID)",
             // Only what the audit insert reads: the alt the match is stamped with.
             "CREATE TABLE characters (id UUID PRIMARY KEY, source_alt_uuid UUID)",
             "CREATE TABLE arena_h2h_ratings ( \
@@ -1925,6 +1938,7 @@ mod tests {
             h2h: true,
             hide_helmet: None,
             consumables_used: Vec::new(),
+            weapon_template_id: None,
         }
     }
 

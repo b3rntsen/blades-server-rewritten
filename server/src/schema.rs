@@ -75,6 +75,8 @@ diesel::table! {
         source_alt_uuid -> Nullable<Uuid>,
         /// d54: what the classic rule paid. NULL = `trophy_delta` is classic.
         classic_trophy_delta -> Nullable<Int8>,
+        /// #660: the weapon template this side fought with. NULL = unknown.
+        weapon_template_id -> Nullable<Uuid>,
     }
 }
 

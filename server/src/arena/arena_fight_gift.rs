@@ -3,9 +3,15 @@
 //! players to the arena).
 //!
 //! After every [`FIGHTS_PER_WEAPON_GIFT`]th finished arena fight, won or lost, the
-//! player is gifted one of the nine weapon types of the month's material, chosen
-//! uniformly, as a BLANK Arcane II weapon ([`WEAPON_GIFT_ARCANE_TIER`], no
-//! enchantments).
+//! player is gifted one of the nine weapon types of the month's material as a
+//! BLANK Arcane II weapon ([`WEAPON_GIFT_ARCANE_TIER`], no enchantments).
+//!
+//! The type follows the weapon class the account fights with most (HauDrauf
+//! rule #660, agreed on tracker #828, 2026-12-10): the game's own Light /
+//! Versatile / Heavy (two-handed) class ([`SET_SLOT_CLASSES`]), counted over
+//! the fights since the previous gift, else all recorded fights
+//! ([`weapon_history`], [`WeaponHistory::gift_classes`]); the pick is uniform
+//! among that class's three types, or among all nine with no recorded weapon.
 //!
 //! The material follows the calendar month, UTC (owner-approved #391, decision
 //! d23, 2026-10-25): Stalhrim through October 2026 (#539), then Madness, Ancient
@@ -78,6 +84,8 @@ use anyhow::Result;
 use blades_lib::economy::RewardItem;
 use blades_lib::static_data::{GiftDef, GiftItem};
 use blades_lib::user_data::{Item, ItemPropertiesAll};
+
+use crate::arena::combat::gamedata::WeaponClass;
 use diesel::OptionalExtension;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
@@ -669,13 +677,121 @@ pub fn milestone_reached(fights: i64) -> bool {
     fights > 0 && fights % FIGHTS_PER_WEAPON_GIFT == 0
 }
 
+/// The game's own weapon class of each slot of a [`MONTHLY_WEAPON_SETS`] set, in
+/// the sets' type order (Battleaxe, Dagger, Greatsword, Hand Axe, Light Hammer,
+/// Longsword, Mace, War Axe, Warhammer). From `WeaponTemplateList`'s
+/// `weaponClass` (`UI.Item.WeaponClass.{Light,Balanced,Heavy}`, the client's
+/// "Light" / "Versatile" / "Heavy" — Heavy is the two-handed class), as the
+/// arena's [`gamedata`](crate::arena::combat::gamedata) table carries it; every
+/// gift template is checked against that table in the tests.
+pub const SET_SLOT_CLASSES: [WeaponClass; 9] = [
+    WeaponClass::Heavy,
+    WeaponClass::Light,
+    WeaponClass::Heavy,
+    WeaponClass::Light,
+    WeaponClass::Light,
+    WeaponClass::Versatile,
+    WeaponClass::Versatile,
+    WeaponClass::Versatile,
+    WeaponClass::Heavy,
+];
+
+/// Arena fights per weapon class: Light, Versatile, Heavy (two-handed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClassCounts(pub [i64; 3]);
+
+impl ClassCounts {
+    fn slot(class: WeaponClass) -> usize {
+        match class {
+            WeaponClass::Light => 0,
+            WeaponClass::Versatile => 1,
+            WeaponClass::Heavy => 2,
+        }
+    }
+
+    /// Add `n` fights with `class`.
+    pub fn add(&mut self, class: WeaponClass, n: i64) {
+        self.0[Self::slot(class)] += n;
+    }
+
+    /// The fights recorded with `class`.
+    pub fn get(&self, class: WeaponClass) -> i64 {
+        self.0[Self::slot(class)]
+    }
+
+    /// The most-used classes: one, or several on a tie; empty with no fights.
+    pub fn most_used(&self) -> Vec<WeaponClass> {
+        let top = self.0.iter().copied().max().unwrap_or(0);
+        if top <= 0 {
+            return Vec::new();
+        }
+        [
+            WeaponClass::Light,
+            WeaponClass::Versatile,
+            WeaponClass::Heavy,
+        ]
+        .into_iter()
+        .filter(|c| self.get(*c) == top)
+        .collect()
+    }
+}
+
+/// Which weapon classes an account fought with in the arena (#660): in the
+/// fights since its previous weapon gift, and in all its recorded fights.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WeaponHistory {
+    /// Fights after the account's previous every-25th-fight gift (all of them
+    /// when it has had none), including the milestone fight itself.
+    pub since_last_gift: ClassCounts,
+    /// Every recorded fight of the account.
+    pub all_time: ClassCounts,
+}
+
+impl WeaponHistory {
+    /// This history plus the milestone fight itself, fought with `weapon` (a
+    /// weapon template id). The milestone fight's own audit row is written only
+    /// after the gift, so it is added here. An unknown template adds nothing.
+    pub fn with_fight(mut self, weapon: Option<Uuid>) -> Self {
+        if let Some(class) = weapon.and_then(weapon_class_of) {
+            self.since_last_gift.add(class, 1);
+            self.all_time.add(class, 1);
+        }
+        self
+    }
+
+    /// The classes the gift draws from (#660): the most-used class of the fights
+    /// since the previous gift; with no recorded weapon there, the most-used of
+    /// all recorded fights; with none at all, empty (every type, as before). A
+    /// tie keeps every tied class.
+    pub fn gift_classes(&self) -> Vec<WeaponClass> {
+        let recent = self.since_last_gift.most_used();
+        if recent.is_empty() {
+            self.all_time.most_used()
+        } else {
+            recent
+        }
+    }
+}
+
+/// The game's weapon class of a weapon template (`None` for a template the
+/// arena's weapon table does not know: not a weapon, or a bot's fallback).
+pub fn weapon_class_of(template: Uuid) -> Option<WeaponClass> {
+    crate::arena::combat::gamedata::weapon(&template.to_string()).map(|w| w.weapon_class)
+}
+
 /// The weapon a gift minted at `unix_secs` pays: the material of that calendar
-/// month (UTC, [`weapon_set_at`]), and a uniform pick of its nine weapon types
-/// drawn from the gift's own id, blank at Arcane II.
-pub fn roll_weapon(gift_id: Uuid, unix_secs: i64) -> GiftItem {
+/// month (UTC, [`weapon_set_at`]), and a uniform pick, drawn from the gift's own
+/// id, among the set's weapon types of the class the account fought with most
+/// ([`WeaponHistory::gift_classes`], #660) — or among all nine when it has no
+/// recorded weapon — blank at Arcane II.
+pub fn roll_weapon(gift_id: Uuid, unix_secs: i64, history: &WeaponHistory) -> GiftItem {
     let seed = crate::jewelry_roll::seed(&[gift_id.as_bytes(), b"arena-fight-gift"], 0);
     let (_, set) = weapon_set_at(unix_secs);
-    let (template, twin, name) = set[(seed % set.len() as u64) as usize];
+    let classes = history.gift_classes();
+    let pool: Vec<usize> = (0..set.len())
+        .filter(|&i| classes.is_empty() || classes.contains(&SET_SLOT_CLASSES[i]))
+        .collect();
+    let (template, twin, name) = set[pool[(seed % pool.len() as u64) as usize]];
     let enchanting = blades_lib::features::legendary_gear::roll_enchanting_for(
         &twin,
         WEAPON_GIFT_ENCHANTMENTS,
@@ -737,9 +853,10 @@ pub fn weapon_due_on_card(fights_before: Option<i64>) -> bool {
 /// The weapon instance a milestone fight finished at `unix_secs` pays, with
 /// `item_id` as both the instance id and the roll seed: new (temper 0, full
 /// durability), blank, Arcane II — the same instance [`FightGiftRow::gift_def`] +
-/// `build_gift_reward` produce for a claimed gift.
-pub fn weapon_instance(item_id: Uuid, unix_secs: i64) -> RewardItem {
-    let roll = roll_weapon(item_id, unix_secs);
+/// `build_gift_reward` produce for a claimed gift. `history` is the account's
+/// weapon use, the milestone fight included ([`WeaponHistory::with_fight`]).
+pub fn weapon_instance(item_id: Uuid, unix_secs: i64, history: &WeaponHistory) -> RewardItem {
+    let roll = roll_weapon(item_id, unix_secs, history);
     RewardItem {
         id: item_id,
         item: Item {
@@ -781,6 +898,68 @@ pub async fn account_fights(conn: &mut AsyncPgConnection, user_id: Uuid) -> Resu
             .await
             .optional()?;
     Ok(row.map(|r| r.fights).unwrap_or(0))
+}
+
+/// The account's arena weapon use (#660), read from the weapon each of its
+/// fights recorded (`arena_match_results.weapon_template_id`, across all its
+/// characters and alts, like the fight count): the fights after its previous
+/// every-25th-fight gift (`arena_fight_gifts`, milestone > 0) and all of them.
+/// Fights recorded before the column existed carry no weapon and count for
+/// nothing. Does NOT include the fight being finished — see
+/// [`WeaponHistory::with_fight`].
+pub async fn weapon_history(conn: &mut AsyncPgConnection, user_id: Uuid) -> Result<WeaponHistory> {
+    #[derive(diesel::QueryableByName)]
+    struct Used {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        template: Uuid,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        fights: i64,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        since_gift: i64,
+    }
+    let rows: Vec<Used> = diesel::sql_query(
+        "SELECT r.weapon_template_id AS template, count(*) AS fights, \
+                count(*) FILTER (WHERE r.recorded_at > to_timestamp(COALESCE( \
+                    (SELECT max(g.created_at) FROM arena_fight_gifts g \
+                     WHERE g.user_id = $1 AND g.milestone > 0), 0))) AS since_gift \
+         FROM arena_match_results r JOIN characters c ON c.id = r.character_id \
+         WHERE c.user_id = $1 AND r.weapon_template_id IS NOT NULL \
+         GROUP BY r.weapon_template_id",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(user_id)
+    .load(conn)
+    .await?;
+    let mut history = WeaponHistory::default();
+    for r in rows {
+        if let Some(class) = weapon_class_of(r.template) {
+            history.all_time.add(class, r.fights);
+            history.since_last_gift.add(class, r.since_gift);
+        }
+    }
+    Ok(history)
+}
+
+/// [`weapon_history`] in its own savepoint, so a failed read (the column not
+/// yet migrated, say) cannot poison the match-reward transaction around it: it
+/// logs and reads as no history, and the gift falls back to every type.
+async fn weapon_history_or_none(conn: &mut AsyncPgConnection, user_id: Uuid) -> WeaponHistory {
+    use diesel_async::AsyncConnection;
+    use diesel_async::scoped_futures::ScopedFutureExt;
+    match conn
+        .transaction::<_, anyhow::Error, _>(|c| {
+            async move { weapon_history(c, user_id).await }.scope_boxed()
+        })
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            log::warn!(
+                "arena fight gift: weapon history for account {user_id} unreadable ({e}); \
+                 the gift draws from every weapon type"
+            );
+            WeaponHistory::default()
+        }
+    }
 }
 
 /// One `arena_fight_gifts` row.
@@ -852,6 +1031,10 @@ pub struct FightTally {
 /// Count one finished fight for `user_id` and, on a milestone, mint its weapon
 /// for the character and alt that fought it.
 ///
+/// `fight_weapon` is the weapon template this fight was fought with: a minted
+/// gift draws its type from the class the account used most (#660,
+/// [`weapon_history`] plus this fight).
+///
 /// `card_weapon` is the instance the op49 card showed, if it showed one. On a
 /// milestone it is recorded as granted and returned in
 /// [`FightTally::delivered`] for the caller to put in the backpack; without one,
@@ -867,6 +1050,7 @@ pub async fn record_finished_fight(
     alt: Option<Uuid>,
     now_secs: i64,
     card_weapon: Option<&RewardItem>,
+    fight_weapon: Option<Uuid>,
 ) -> Result<FightTally> {
     #[derive(diesel::QueryableByName)]
     struct Count {
@@ -899,7 +1083,10 @@ pub async fn record_finished_fight(
         Some(w) => (w.id, gift_item_of(w), Some(now_secs)),
         None => {
             let id = Uuid::new_v4();
-            (id, roll_weapon(id, now_secs), None)
+            let history = weapon_history_or_none(conn, user_id)
+                .await
+                .with_fight(fight_weapon);
+            (id, roll_weapon(id, now_secs, &history), None)
         }
     };
     let inserted = diesel::sql_query(
@@ -1221,7 +1408,8 @@ mod tests {
             let (material, set) = weapon_set_at(at);
             let mut seen = std::collections::BTreeSet::new();
             for n in 0..400u128 {
-                let item = roll_weapon(Uuid::from_u128(n * 7919 + 1), at);
+                let item =
+                    roll_weapon(Uuid::from_u128(n * 7919 + 1), at, &WeaponHistory::default());
                 assert!(
                     set.iter().any(|w| w.0 == item.item_template_id),
                     "{material}"
@@ -1241,7 +1429,7 @@ mod tests {
             );
         }
         // October 2026 pays Divine Stalhrim, exactly as #539.
-        let item = roll_weapon(Uuid::from_u128(5), OCT_2026);
+        let item = roll_weapon(Uuid::from_u128(5), OCT_2026, &WeaponHistory::default());
         assert!(
             DIVINE_STALHRIM_WEAPONS
                 .iter()
@@ -1250,9 +1438,222 @@ mod tests {
         // The pick is a function of the gift id and month: GET and claim agree.
         let id = Uuid::from_u128(42);
         assert_eq!(
-            roll_weapon(id, OCT_2026).item_template_id,
-            roll_weapon(id, OCT_2026).item_template_id
+            roll_weapon(id, OCT_2026, &WeaponHistory::default()).item_template_id,
+            roll_weapon(id, OCT_2026, &WeaponHistory::default()).item_template_id
         );
+    }
+
+    /// The class of each set slot is the game's own (`WeaponTemplateList`
+    /// `weaponClass`): every one of the 81 gift templates resolves in the arena's
+    /// weapon table to its slot's class, and each class has exactly three slots —
+    /// Light: Dagger, Hand Axe, Light Hammer; Versatile: Longsword, Mace, War Axe;
+    /// Heavy (two-handed): Battleaxe, Greatsword, Warhammer.
+    #[test]
+    fn gift_slot_classes_are_the_games_own() {
+        for (material, set) in MONTHLY_WEAPON_SETS {
+            for (i, (template, _, name)) in set.iter().enumerate() {
+                assert_eq!(
+                    weapon_class_of(*template),
+                    Some(SET_SLOT_CLASSES[i]),
+                    "{material}: {name}"
+                );
+            }
+        }
+        for class in [
+            WeaponClass::Light,
+            WeaponClass::Versatile,
+            WeaponClass::Heavy,
+        ] {
+            assert_eq!(SET_SLOT_CLASSES.iter().filter(|c| **c == class).count(), 3);
+        }
+        let names = |class| {
+            DIVINE_STALHRIM_WEAPONS
+                .iter()
+                .zip(SET_SLOT_CLASSES)
+                .filter(|(_, c)| *c == class)
+                .map(|(w, _)| w.2.trim_start_matches("Divine Stalhrim "))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(WeaponClass::Light),
+            ["Dagger", "Hand Axe", "Light Hammer"]
+        );
+        assert_eq!(
+            names(WeaponClass::Versatile),
+            ["Longsword", "Mace", "War Axe"]
+        );
+        assert_eq!(
+            names(WeaponClass::Heavy),
+            ["Battleaxe", "Greatsword", "Warhammer"]
+        );
+    }
+
+    fn counts(light: i64, versatile: i64, heavy: i64) -> ClassCounts {
+        ClassCounts([light, versatile, heavy])
+    }
+
+    /// The templates `roll_weapon` reaches over 400 gift ids at `at`.
+    fn reached(at: i64, history: &WeaponHistory) -> std::collections::BTreeSet<Uuid> {
+        (0..400u128)
+            .map(|n| roll_weapon(Uuid::from_u128(n * 7919 + 1), at, history).item_template_id)
+            .collect()
+    }
+
+    fn templates_of(at: i64, classes: &[WeaponClass]) -> std::collections::BTreeSet<Uuid> {
+        weapon_set_at(at)
+            .1
+            .iter()
+            .zip(SET_SLOT_CLASSES)
+            .filter(|(_, c)| classes.contains(c))
+            .map(|(w, _)| w.0)
+            .collect()
+    }
+
+    /// #660: the gift is a weapon of the class the account fought with most in
+    /// the fights since its previous gift, drawn uniformly among that class's
+    /// three types — a two-handed player gets a two-handed weapon.
+    #[test]
+    fn the_gift_follows_the_most_used_class() {
+        for (class, recent) in [
+            (WeaponClass::Light, counts(9, 3, 1)),
+            (WeaponClass::Versatile, counts(2, 7, 6)),
+            (WeaponClass::Heavy, counts(0, 1, 24)),
+        ] {
+            let h = WeaponHistory {
+                since_last_gift: recent,
+                all_time: counts(100, 100, 100),
+            };
+            assert_eq!(h.gift_classes(), vec![class]);
+            assert_eq!(
+                reached(OCT_2026, &h),
+                templates_of(OCT_2026, &[class]),
+                "{class:?}: exactly its three types, all of them"
+            );
+        }
+    }
+
+    /// The fights since the previous gift decide; all recorded fights only when
+    /// none of those carries a weapon; nothing recorded at all is the old uniform
+    /// pick over all nine.
+    #[test]
+    fn the_window_falls_back_to_all_time_then_to_every_type() {
+        let recent_wins = WeaponHistory {
+            since_last_gift: counts(0, 0, 3),
+            all_time: counts(50, 0, 3),
+        };
+        assert_eq!(recent_wins.gift_classes(), vec![WeaponClass::Heavy]);
+        let all_time = WeaponHistory {
+            since_last_gift: counts(0, 0, 0),
+            all_time: counts(50, 0, 3),
+        };
+        assert_eq!(all_time.gift_classes(), vec![WeaponClass::Light]);
+        assert!(WeaponHistory::default().gift_classes().is_empty());
+        assert_eq!(
+            reached(OCT_2026, &WeaponHistory::default()).len(),
+            9,
+            "no data: every type"
+        );
+    }
+
+    /// With no recorded weapon the pick is exactly the pre-#660 one,
+    /// `set[seed % 9]`, so gifts minted without history are unchanged.
+    #[test]
+    fn no_history_is_the_old_uniform_pick() {
+        for n in 0..200u128 {
+            let id = Uuid::from_u128(n * 104_729 + 3);
+            let seed = crate::jewelry_roll::seed(&[id.as_bytes(), b"arena-fight-gift"], 0);
+            let set = weapon_set_at(OCT_2026).1;
+            assert_eq!(
+                roll_weapon(id, OCT_2026, &WeaponHistory::default()).item_template_id,
+                set[(seed % 9) as usize].0
+            );
+        }
+    }
+
+    /// A tie keeps every tied class: the pick is uniform over their six types.
+    #[test]
+    fn a_tie_draws_from_every_tied_class() {
+        let h = WeaponHistory {
+            since_last_gift: counts(5, 2, 5),
+            all_time: counts(5, 2, 5),
+        };
+        assert_eq!(
+            h.gift_classes(),
+            vec![WeaponClass::Light, WeaponClass::Heavy]
+        );
+        assert_eq!(
+            reached(OCT_2026, &h),
+            templates_of(OCT_2026, &[WeaponClass::Light, WeaponClass::Heavy])
+        );
+        let three = WeaponHistory {
+            since_last_gift: counts(4, 4, 4),
+            all_time: counts(4, 4, 4),
+        };
+        assert_eq!(reached(OCT_2026, &three).len(), 9);
+    }
+
+    /// The milestone fight itself counts (its audit row is written after the
+    /// gift): with nothing recorded, its weapon alone decides. A fight with no
+    /// resolved weapon, or a template that is not a weapon, adds nothing.
+    #[test]
+    fn the_milestone_fight_counts_toward_the_class() {
+        let greatsword = DIVINE_STALHRIM_WEAPONS[2].0;
+        let h = WeaponHistory::default().with_fight(Some(greatsword));
+        assert_eq!(h.since_last_gift, counts(0, 0, 1));
+        assert_eq!(h.all_time, counts(0, 0, 1));
+        assert_eq!(h.gift_classes(), vec![WeaponClass::Heavy]);
+        // It breaks a tie in the window.
+        let tied = WeaponHistory {
+            since_last_gift: counts(3, 3, 0),
+            all_time: counts(3, 3, 0),
+        };
+        let dagger = DIVINE_STALHRIM_WEAPONS[1].0;
+        assert_eq!(
+            tied.with_fight(Some(dagger)).gift_classes(),
+            vec![WeaponClass::Light]
+        );
+        assert_eq!(tied.with_fight(None), tied);
+        assert_eq!(tied.with_fight(Some(Uuid::from_u128(7))), tied);
+    }
+
+    /// The pick is a function of the gift id, month and history (GET and claim
+    /// agree), and the class never moves the material: every class, every month,
+    /// pays that month's material.
+    #[test]
+    fn the_class_pick_is_deterministic_and_keeps_the_months_material() {
+        let heavy = WeaponHistory {
+            since_last_gift: counts(0, 0, 2),
+            all_time: counts(0, 0, 2),
+        };
+        let id = Uuid::from_u128(42);
+        assert_eq!(
+            roll_weapon(id, OCT_2026, &heavy).item_template_id,
+            roll_weapon(id, OCT_2026, &heavy).item_template_id
+        );
+        for k in 0..10 {
+            let at = month_start(2026 + (10 + k) / 12, ((10 + k) % 12 + 1) as u32) + 86_400 * 9;
+            let (material, set) = weapon_set_at(at);
+            for recent in [
+                counts(1, 0, 0),
+                counts(0, 1, 0),
+                counts(0, 0, 1),
+                counts(1, 1, 1),
+            ] {
+                let h = WeaponHistory {
+                    since_last_gift: recent,
+                    all_time: recent,
+                };
+                for n in 0..50u128 {
+                    let item = roll_weapon(Uuid::from_u128(n), at, &h);
+                    assert!(
+                        set.iter().any(|w| w.0 == item.item_template_id),
+                        "{material}"
+                    );
+                    assert_eq!(item.arcane_tier, Some(WEAPON_GIFT_ARCANE_TIER));
+                    assert!(item.enchanting.is_empty());
+                }
+            }
+        }
     }
 
     /// Every material's nine ids resolve in the shipped game data: a durability
@@ -1502,8 +1903,16 @@ mod tests {
         let counted = conn
             .transaction::<_, anyhow::Error, _>(|c| {
                 async move {
-                    record_finished_fight(c, Uuid::from_u128(9), Uuid::from_u128(1), None, 1, None)
-                        .await
+                    record_finished_fight(
+                        c,
+                        Uuid::from_u128(9),
+                        Uuid::from_u128(1),
+                        None,
+                        1,
+                        None,
+                        None,
+                    )
+                    .await
                 }
                 .scope_boxed()
             })
@@ -1515,6 +1924,138 @@ mod tests {
         // The enclosing transaction still works — the reward write would commit.
         let alt = live_alt(&mut conn, Uuid::from_u128(1)).await;
         assert!(alt.is_ok(), "outer transaction poisoned: {alt:?}");
+    }
+
+    /// `arena_match_results` as the weapon read needs it, with the real #660
+    /// migration applied on top.
+    async fn add_match_results(conn: &mut AsyncPgConnection) {
+        diesel::sql_query(
+            "CREATE TABLE arena_match_results (id UUID PRIMARY KEY, character_id UUID NOT NULL, \
+             recorded_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        )
+        .execute(conn)
+        .await
+        .unwrap();
+        const UP: &str = include_str!(
+            "../../../migrations/2026-12-11-000000-0000_arena_match_results_weapon/up.sql"
+        );
+        let sql: String = UP
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for stmt in sql.split(';').filter(|s| !s.trim().is_empty()) {
+            diesel::sql_query(stmt).execute(conn).await.unwrap();
+        }
+    }
+
+    async fn record_weapon(
+        conn: &mut AsyncPgConnection,
+        character_id: Uuid,
+        at: i64,
+        weapon: Option<Uuid>,
+    ) {
+        diesel::sql_query(
+            "INSERT INTO arena_match_results (id, character_id, recorded_at, weapon_template_id) \
+             VALUES ($1, $2, to_timestamp($3), $4)",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(Uuid::new_v4())
+        .bind::<diesel::sql_types::Uuid, _>(character_id)
+        .bind::<diesel::sql_types::BigInt, _>(at)
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(weapon)
+        .execute(conn)
+        .await
+        .unwrap();
+    }
+
+    /// #660 end to end: the weapon read counts the account's recorded fights by
+    /// the game's class, across its characters and never another account's;
+    /// the 25th fight's gift is of the most-used class; and after that gift the
+    /// window restarts while all-time keeps counting.
+    #[tokio::test]
+    async fn the_gift_class_comes_from_the_accounts_recorded_fights() {
+        let Some(mut conn) = fixture().await else {
+            eprintln!("SKIP: TEST_DATABASE_URL unset — #660 weapon history SQL not verified");
+            return;
+        };
+        add_match_results(&mut conn).await;
+        let (user, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (cid, cid2, other_cid) = (
+            Uuid::from_u128(10),
+            Uuid::from_u128(11),
+            Uuid::from_u128(20),
+        );
+        for (u, c) in [(user, cid), (user, cid2), (other, other_cid)] {
+            diesel::sql_query("INSERT INTO users VALUES ($1) ON CONFLICT DO NOTHING")
+                .bind::<diesel::sql_types::Uuid, _>(u)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            diesel::sql_query("INSERT INTO characters VALUES ($1, $2, NULL)")
+                .bind::<diesel::sql_types::Uuid, _>(c)
+                .bind::<diesel::sql_types::Uuid, _>(u)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let set = DIVINE_STALHRIM_WEAPONS;
+        let (battleaxe, dagger, greatsword, longsword) = (set[0].0, set[1].0, set[2].0, set[5].0);
+        // A Dragonbone (non-gift) dagger counts as Light too: any weapon template.
+        let dragonbone_dagger = set[1].1;
+        assert_eq!(
+            weapon_history(&mut conn, user).await.unwrap(),
+            WeaponHistory::default()
+        );
+
+        // 24 fights: 14 two-handed over two characters, 6 Light, 3 Versatile, one
+        // with no resolved weapon. Another account fights Light all the way.
+        for n in 1..=24i64 {
+            let (c, w) = match n {
+                1..=10 => (cid, Some(if n % 2 == 0 { battleaxe } else { greatsword })),
+                11..=14 => (cid2, Some(greatsword)),
+                15..=17 => (cid, Some(dagger)),
+                18..=20 => (cid2, Some(dragonbone_dagger)),
+                21..=23 => (cid, Some(longsword)),
+                _ => (cid, None),
+            };
+            record_weapon(&mut conn, c, n, w).await;
+            record_weapon(&mut conn, other_cid, n, Some(dagger)).await;
+            let t = record_finished_fight(&mut conn, user, c, None, n, None, w)
+                .await
+                .unwrap();
+            assert!(t.gift.is_none());
+        }
+        let h = weapon_history(&mut conn, user).await.unwrap();
+        assert_eq!(h.all_time, counts(6, 3, 14));
+        assert_eq!(
+            h.since_last_gift,
+            counts(6, 3, 14),
+            "no gift yet: every fight"
+        );
+
+        // The 25th, fought with a dagger: still two-handed by far.
+        let t = record_finished_fight(&mut conn, user, cid, None, 25, None, Some(dagger))
+            .await
+            .unwrap();
+        let (_, item) = t.gift.expect("the 25th fight mints the gift");
+        assert!(
+            templates_of(25, &[WeaponClass::Heavy]).contains(&item.item_template_id),
+            "a two-handed player gets a two-handed weapon"
+        );
+        record_weapon(&mut conn, cid, 25, Some(dagger)).await;
+
+        // After the gift the window restarts: two Versatile fights decide the
+        // next gift although all-time stays two-handed.
+        for n in [30, 31] {
+            record_weapon(&mut conn, cid2, n, Some(longsword)).await;
+        }
+        let h = weapon_history(&mut conn, user).await.unwrap();
+        assert_eq!(h.since_last_gift, counts(0, 2, 0));
+        assert_eq!(h.all_time, counts(7, 5, 14));
+        assert_eq!(h.gift_classes(), vec![WeaponClass::Versatile]);
+        // The other account's own history is its own.
+        let o = weapon_history(&mut conn, other).await.unwrap();
+        assert_eq!(o.all_time, counts(24, 0, 0));
     }
 
     /// The 25th fight on an account mints exactly one blank Arcane II Divine
@@ -1549,12 +2090,12 @@ mod tests {
         // 20 fights as alt A, interleaved with another account's 24.
         for n in 1..=24 {
             if n <= 20 {
-                let t = record_finished_fight(&mut conn, user, cid, Some(alt_a), n, None)
+                let t = record_finished_fight(&mut conn, user, cid, Some(alt_a), n, None, None)
                     .await
                     .unwrap();
                 assert_eq!((t.fights, t.gift.is_some()), (n, false));
             }
-            let t = record_finished_fight(&mut conn, other, other_cid, None, n, None)
+            let t = record_finished_fight(&mut conn, other, other_cid, None, n, None, None)
                 .await
                 .unwrap();
             assert!(t.gift.is_none());
@@ -1567,7 +2108,7 @@ mod tests {
             .await
             .unwrap();
         for n in 21..=24 {
-            let t = record_finished_fight(&mut conn, user, cid, Some(alt_b), n, None)
+            let t = record_finished_fight(&mut conn, user, cid, Some(alt_b), n, None, None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1581,7 +2122,7 @@ mod tests {
             "nothing before the 25th fight"
         );
 
-        let t = record_finished_fight(&mut conn, user, cid, Some(alt_b), 25, None)
+        let t = record_finished_fight(&mut conn, user, cid, Some(alt_b), 25, None, None)
             .await
             .unwrap();
         assert_eq!(t.fights, 25, "alts share the account's count");
@@ -1614,7 +2155,7 @@ mod tests {
         );
 
         // The 26th fight mints nothing more; the other account is still at 24.
-        let t = record_finished_fight(&mut conn, user, cid, Some(alt_b), 26, None)
+        let t = record_finished_fight(&mut conn, user, cid, Some(alt_b), 26, None, None)
             .await
             .unwrap();
         assert!(t.gift.is_none());
@@ -1701,7 +2242,7 @@ mod tests {
             "no row yet"
         );
         for n in 1..=24 {
-            record_finished_fight(&mut conn, user, cid, None, n, None)
+            record_finished_fight(&mut conn, user, cid, None, n, None, None)
                 .await
                 .unwrap();
         }
@@ -1713,7 +2254,7 @@ mod tests {
             !weapon_due_on_card(None),
             "an unknown count never promises one"
         );
-        let legacy = record_finished_fight(&mut conn, user, cid, None, 25, None)
+        let legacy = record_finished_fight(&mut conn, user, cid, None, 25, None, None)
             .await
             .unwrap();
         let (legacy_id, _) = legacy.gift.expect("the legacy claimable gift");
@@ -1722,8 +2263,12 @@ mod tests {
         // Fights 26..=49 with a (stale) card weapon each time: none is a
         // milestone, so nothing is granted or recorded.
         for n in 26..=49 {
-            let w = weapon_instance(Uuid::from_u128(1000 + n as u128), OCT_2026);
-            let t = record_finished_fight(&mut conn, user, cid, None, n, Some(&w))
+            let w = weapon_instance(
+                Uuid::from_u128(1000 + n as u128),
+                OCT_2026,
+                &WeaponHistory::default(),
+            );
+            let t = record_finished_fight(&mut conn, user, cid, None, n, Some(&w), None)
                 .await
                 .unwrap();
             assert!(
@@ -1733,8 +2278,8 @@ mod tests {
         }
 
         // Fight 50 with the card's weapon: delivered, recorded as granted.
-        let shown = weapon_instance(Uuid::from_u128(50_000), OCT_2026);
-        let t = record_finished_fight(&mut conn, user, cid, None, 50, Some(&shown))
+        let shown = weapon_instance(Uuid::from_u128(50_000), OCT_2026, &WeaponHistory::default());
+        let t = record_finished_fight(&mut conn, user, cid, None, 50, Some(&shown), None)
             .await
             .unwrap();
         assert_eq!(t.fights, 50);

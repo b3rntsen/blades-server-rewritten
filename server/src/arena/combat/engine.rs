@@ -400,6 +400,14 @@ const MATCH_STATE_INTERROUND_PROGRESSION: &[(MatchState, Duration, f32)] = &[
     ),
 ];
 
+/// The weapon template a fighter fought with (#660): the loadout's resolved
+/// weapon, or `None` for the fallback weapon surface (a bot, no inventory).
+fn fight_weapon_template(loadout: &crate::arena::combat::Loadout) -> Option<uuid::Uuid> {
+    loadout
+        .weapon_template
+        .and_then(|w| uuid::Uuid::parse_str(w.uuid).ok())
+}
+
 /// The cups a fight moves: none at all when a developer's device-locked alt
 /// (" (TST)") is in it, for EITHER side (owner, 2026-11-24). The single gate
 /// both the card preview and the persisted payout go through.
@@ -2390,9 +2398,17 @@ impl MatchInstance {
                     f.loadout.account_arena_fights,
                 ))
             .then(|| {
+                // #660: the type follows the class the account fought with most,
+                // read at queue time, plus this very fight.
+                let history = f
+                    .loadout
+                    .arena_weapon_history
+                    .unwrap_or_default()
+                    .with_fight(fight_weapon_template(&f.loadout));
                 crate::arena::arena_fight_gift::weapon_instance(
                     uuid::Uuid::new_v4(),
                     crate::arena::arena_fight_gift::unix_now(),
+                    &history,
                 )
             });
             // One backpack mutation, one version bump — whether it carried promotion
@@ -2642,6 +2658,7 @@ impl MatchInstance {
                                 .map(|id| (id, u64::from(*n)))
                         })
                         .collect(),
+                    weapon_template_id: fight_weapon_template(&f.loadout),
                 });
             }
         }

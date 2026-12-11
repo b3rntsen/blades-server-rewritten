@@ -1315,6 +1315,12 @@ pub struct Loadout {
     /// show the every-25th-fight weapon (#390/#391, #401). `None` when unknown —
     /// bots, the starter loadout, or a failed read — and then the card shows none.
     pub account_arena_fights: Option<i64>,
+    /// The account's arena weapon use before this fight (#660), read at queue
+    /// time with [`Self::account_arena_fights`] when this fight is due a weapon
+    /// gift on the card, so the card's weapon follows the class the account
+    /// fights with most. `None` when not read; the card then counts this fight
+    /// alone.
+    pub arena_weapon_history: Option<crate::arena::arena_fight_gift::WeaponHistory>,
     /// The fighter is a developer's device-locked alt (`crate::dev_alt_lock`):
     /// its account is a lock child. Set only by `matchmaker::mark_loadout_as_test`
     /// from the ACCOUNT, never from the name; read through
@@ -2598,6 +2604,7 @@ impl Fighter {
         next.hide_helmet = self.loadout.hide_helmet;
         // Read at queue time, not off the character row: the rebuilt loadout has none.
         next.account_arena_fights = self.loadout.account_arena_fights;
+        next.arena_weapon_history = self.loadout.arena_weapon_history;
         // A developer's (TST) fighter stays one for the whole match.
         if self.loadout.dev_test {
             crate::arena::matchmaker::mark_loadout_as_test(&mut next);
