@@ -29,6 +29,7 @@ pub mod player_analysis;
 pub mod presence;
 pub mod promotion_gem_backfill;
 pub mod pvp_tuning;
+pub mod quick_ai;
 pub mod ranking;
 pub mod season_rewards;
 pub mod season_store;
