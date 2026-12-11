@@ -728,7 +728,7 @@ pub(crate) struct SigilPool {
     /// `LTUltimate` (levels 25-55), then `Ultimate` (35-100). Each lane cycles on
     /// its own, as retail's 05:00 slot always ran one of each side by side.
     pub highlight_lanes: Vec<Vec<String>>,
-    /// Every other Sigil offer, by (level gate, category, name).
+    /// Every other Sigil offer, by (level gate, [`variety_group`], name).
     pub regular: Vec<String>,
 }
 
@@ -790,12 +790,48 @@ fn sigil_category(editor_name: &str) -> &str {
     rest.split('_').next().unwrap_or(rest)
 }
 
+/// The item group an offer is dealt by: weapon class, armour slot or shield for
+/// gear (read from the item template), else its [`sigil_category`] (`Jewelry`,
+/// `SoulGem`, `Jewel`, `TownMaterials`, ...).
+///
+/// NOT RETAIL (the order, not the pool). Tracker #841 (HauDrauf, 2026-12-11):
+/// "Can we make the shop offer more varied? Today there are many light weapons
+/// and two-handers." Dealt by `sigil_category`, every weapon was one `Weapon`
+/// group and every Divine item one `Divine` group, sorted by name, so `i mod 7`
+/// fell on weapon classes and armour slots unevenly: a level-60 character got
+/// 9 light weapons, 8 two-handers and 3 versatile weapons one day, 2 light and
+/// 1 two-hander another, and 9 shields with 1 helmet on a third. Dealt by this
+/// group, each (level gate, group) stratum is contiguous in the pool, so every
+/// day holds its even share of it, give or take one. Same offers, same prices,
+/// same once-a-week cycle; only which day each offer falls on moves.
+/// Shipped under the owner's standing rule for HauDrauf's reversible
+/// common-good economy requests. To revert, deal by `sigil_category(name)`
+/// again in [`sigil_pool`].
+pub(crate) fn variety_group(contents: &OfferContents) -> String {
+    use crate::arena::combat::gamedata::{ARMORS, SHIELDS, WEAPONS};
+    // UFCS: diesel's `RunQueryDsl::first` is in scope and shadows the slice method.
+    if let Some(entry) = <[_]>::first(&contents.contents) {
+        // The three tables are sorted by their lowercase uuid strings.
+        let t = entry.item_template_id.to_string();
+        if let Ok(i) = WEAPONS.binary_search_by(|w| w.uuid.cmp(t.as_str())) {
+            return format!("Weapon{:?}", WEAPONS[i].weapon_class);
+        }
+        if let Ok(i) = ARMORS.binary_search_by(|a| a.uuid.cmp(t.as_str())) {
+            return format!("ArmorSlot{}", ARMORS[i].equipment_slot);
+        }
+        if SHIELDS.binary_search_by(|s| s.uuid.cmp(t.as_str())).is_ok() {
+            return "Shield".to_string();
+        }
+    }
+    sigil_category(&contents.editor_name).to_string()
+}
+
 /// Every offer retail ever priced in Sigils whose contents are known (it has a
 /// `global_shop_offer_contents` entry, so its purchase can be delivered). Nothing
 /// outside retail's own calendar enters, so nothing new is given away.
 pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> SigilPool {
     let mut highlights: Vec<((u64, u64), &str, String)> = Vec::new();
-    let mut regular: Vec<((u64, u64), &str, &str, String)> = Vec::new();
+    let mut regular: Vec<((u64, u64), String, &str, String)> = Vec::new();
     let Some(calendar) = static_data
         .global_shop_windows
         .get("globalShopWindows")
@@ -829,7 +865,7 @@ pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> S
         if name.contains("Ultimate") {
             highlights.push((gate, name, id.clone()));
         } else {
-            regular.push((gate, sigil_category(name), name, id.clone()));
+            regular.push((gate, variety_group(contents), name, id.clone()));
         }
     }
     highlights.sort();
@@ -855,10 +891,11 @@ pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> S
 /// The offers on sale on rotation day `day` (days since [`SIGIL_ROTATION_EPOCH`]),
 /// highlights first.
 ///
-/// Regular offers are dealt round-robin in the pool's (level gate, category,
-/// name) order: offer `i` is on day `i mod 7` of every cycle, so the day sizes
-/// differ by at most one, and so do the days of every level bracket (#746), each
-/// with a mix of categories. Highlights take two consecutive places of their
+/// Regular offers are dealt round-robin in the pool's (level gate,
+/// [`variety_group`], name) order: offer `i` is on day `i mod 7` of every cycle,
+/// so the day sizes differ by at most one, and so do the days of every level
+/// bracket (#746) and of every item group within a bracket (#841: weapon class,
+/// armour slot, shields, jewellery, each material kind). Highlights take two consecutive places of their
 /// own lane per day, wrapping: day `d` shows places `2d` and `2d+1` of each
 /// lane. The 14 `LTUltimate` offers so come round once a week, and each of the 27
 /// `Ultimate` offers twice in 27 days; none is ever shown two days running.
@@ -7998,6 +8035,115 @@ mod report700_sigil_rotation {
         }
         assert!(most.0 <= 66, "{most:?}");
         assert_eq!(most.0, 48, "{most:?}");
+    }
+
+    // ---- #841: no item group crowds a day -----------------------------------
+
+    fn group_of(sd: &blades_lib::static_data::StaticData, id: &str) -> String {
+        variety_group(&sd.global_shop_offer_contents[&Uuid::parse_str(id).unwrap()])
+    }
+
+    /// Per rotation day, how many regular offers of each group `level` is shown.
+    fn groups_per_day(
+        sd: &blades_lib::static_data::StaticData,
+        pool: &SigilPool,
+        level: u64,
+    ) -> HashMap<String, Vec<usize>> {
+        let regular: HashSet<&str> = pool.regular.iter().map(String::as_str).collect();
+        let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+        for id in &pool.regular {
+            out.entry(group_of(sd, id))
+                .or_insert_with(|| vec![0; SIGIL_ROTATION_DAYS as usize]);
+        }
+        for d in 0..SIGIL_ROTATION_DAYS {
+            for id in shown(pool, d, level) {
+                if regular.contains(id) {
+                    out.get_mut(&group_of(sd, id)).unwrap()[d as usize] += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn is_gear(group: &str) -> bool {
+        group.starts_with("Weapon") || group.starts_with("ArmorSlot") || group == "Shield"
+    }
+
+    /// The group comes from the item template, not the name: every weapon,
+    /// armour and shield offer (named `Weapon_`, `Armor_`, `Shield_` or
+    /// `Divine...`) resolves to a weapon class, an armour slot or `Shield`.
+    #[test]
+    fn every_gear_offer_is_grouped_by_weapon_class_or_armour_slot() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let mut groups: HashMap<String, usize> = HashMap::new();
+        for id in &pool.regular {
+            let name = &sd.global_shop_offer_contents[&Uuid::parse_str(id).unwrap()].editor_name;
+            let g = group_of(&sd, id);
+            if matches!(
+                sigil_category(name),
+                "Weapon" | "Armor" | "Shield" | "Divine"
+            ) {
+                assert!(is_gear(&g), "{name} grouped as {g}");
+            }
+            *groups.entry(g).or_default() += 1;
+        }
+        for g in [
+            "WeaponLight",
+            "WeaponVersatile",
+            "WeaponHeavy",
+            "Shield",
+            "ArmorSlot1",
+            "ArmorSlot3",
+            "ArmorSlot4",
+            "ArmorSlot7",
+        ] {
+            assert!(groups.get(g).is_some_and(|&n| n >= 35), "{g}: {groups:?}");
+        }
+    }
+
+    /// The structural guarantee: within one level bracket, every group is spread
+    /// over the seven days as evenly as it can be (counts differ by at most one).
+    #[test]
+    fn every_group_of_every_bracket_is_spread_evenly_over_the_week() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let mut per: HashMap<((u64, u64), String), Vec<usize>> = HashMap::new();
+        for (i, id) in pool.regular.iter().enumerate() {
+            per.entry((offer_level_gate(id), group_of(&sd, id)))
+                .or_insert_with(|| vec![0; SIGIL_ROTATION_DAYS as usize])
+                [i % SIGIL_ROTATION_DAYS as usize] += 1;
+        }
+        for (k, days) in &per {
+            let (lo, hi) = (days.iter().min().unwrap(), days.iter().max().unwrap());
+            assert!(hi - lo <= 1, "{k:?}: {days:?}");
+        }
+    }
+
+    /// Fails on the (gate, category, name) deal, where a level-60 character got
+    /// 9 light weapons and 8 two-handers on one day and 2 and 1 on others (gear
+    /// spread 7). What a character is shown overlaps several brackets, so their
+    /// +1s can meet on one day; measured worst is 3 at any level, 2 from 50.
+    #[test]
+    fn no_weapon_class_or_armour_slot_crowds_a_day_841() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        for level in 1..=100 {
+            for (g, days) in groups_per_day(&sd, &pool, level) {
+                if !is_gear(&g) {
+                    continue;
+                }
+                let (lo, hi) = (days.iter().min().unwrap(), days.iter().max().unwrap());
+                let allowed = if level >= 50 { 2 } else { 3 };
+                assert!(hi - lo <= allowed, "level {level}, {g}: {days:?}");
+            }
+        }
+        // HauDrauf's day, at his level band: every weapon class 4-6, every day.
+        let at_60 = groups_per_day(&sd, &pool, 60);
+        for g in ["WeaponLight", "WeaponVersatile", "WeaponHeavy"] {
+            let days = &at_60[g];
+            assert!(days.iter().all(|n| (4..=6).contains(n)), "{g}: {days:?}");
+        }
     }
 
     /// On the served catalogue (not only the deal): over a week, a level-35
