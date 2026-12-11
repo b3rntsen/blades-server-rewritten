@@ -2393,6 +2393,8 @@ impl MatchInstance {
                 crate::arena::arena_fight_gift::weapon_instance(
                     uuid::Uuid::new_v4(),
                     crate::arena::arena_fight_gift::unix_now(),
+                    // #660: the classes the player ticked, read at queue time.
+                    f.loadout.weapon_gift_classes,
                 )
             });
             // One backpack mutation, one version bump — whether it carried promotion

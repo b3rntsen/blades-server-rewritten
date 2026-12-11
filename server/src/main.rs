@@ -867,6 +867,8 @@ async fn main() -> Result<()> {
                     .service(arena::fight_ai::set_fight_ai_route)
                     .service(arena::hide_guffaw::get_hide_guffaw_route)
                     .service(arena::hide_guffaw::set_hide_guffaw_route)
+                    .service(arena::weapon_gift_classes::get_weapon_gift_classes_route)
+                    .service(arena::weapon_gift_classes::set_weapon_gift_classes_route)
                     .service(arena::gear_calc::gear_calc_catalogue)
                     .service(arena::gear_calc::gear_calc_calculate)
                     .service(arena::gear_calc::gear_calc_loadouts)

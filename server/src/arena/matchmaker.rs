@@ -816,6 +816,17 @@ async fn load_loadout(
                  a weapon milestone this match becomes a claimable gift"
             ),
         }
+        // #660: only a fight due the weapon reads the classes the player ticked
+        // for it. A failed read leaves all three (the default).
+        if crate::arena::arena_fight_gift::weapon_due_on_card(lo.account_arena_fights) {
+            match crate::arena::weapon_gift_classes::get_classes(&mut conn, user_id).await {
+                Ok(c) => lo.weapon_gift_classes = c,
+                Err(e) => warn!(
+                    "matchmaker: weapon-gift classes for user {user_id} unreadable ({e}); \
+                     the card's weapon draws from every class"
+                ),
+            }
+        }
     }
     lo
 }
