@@ -5,9 +5,13 @@
 //! > werden können. Es muss möglich sein, alle drei oder nur zwei zu wählen.
 //! > Nicht jeder spielt nur mit einer Klasse."
 //!
+//! Changed the same day: "bitte so ändern, dass auch nur ein Haken anbleiben
+//! kann." So any one or two may be unticked, never all three.
+//!
 //! Three ticks — the game's Light, Versatile and Heavy (two-handed) weapon
 //! classes ([`crate::arena::combat::gamedata::WeaponClass`]) — all ticked by
-//! default. A player may untick ONE, never two: at least two stay ticked. The
+//! default. A player may untick any one or two, never all three: at least one
+//! stays ticked. The
 //! gift is then drawn uniformly from the month's weapon types of the ticked
 //! classes ([`crate::arena::arena_fight_gift::roll_weapon`]); with all three
 //! ticked that is exactly the old uniform pick over all nine. The month's
@@ -50,8 +54,9 @@ use crate::{
     error::BladeApiError,
 };
 
-/// The fewest classes a player may leave ticked (#660: "alle drei oder nur zwei").
-pub const MIN_TICKED_CLASSES: usize = 2;
+/// The fewest classes a player may leave ticked (#660: "dass auch nur ein Haken
+/// anbleiben kann").
+pub const MIN_TICKED_CLASSES: usize = 1;
 
 /// The weapon classes the gift may pay. [`Default`] is all three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +104,7 @@ impl WeaponGiftClasses {
     }
 
     /// This choice if it is valid, else all three — what the roll uses, so a
-    /// stored value can never empty or over-narrow the pool.
+    /// stored value can never empty the pool.
     pub fn or_all(self) -> Self {
         if self.is_valid() { self } else { Self::ALL }
     }
@@ -153,7 +158,7 @@ pub async fn get_classes(
 }
 
 /// Store `user_id`'s choice. The caller validates; the table's CHECK refuses
-/// fewer than two classes regardless.
+/// a choice with no class ticked regardless.
 pub async fn set_classes(
     conn: &mut AsyncPgConnection,
     user_id: Uuid,
@@ -251,7 +256,7 @@ pub struct SetWeaponGiftClassesRequest {
 }
 
 impl SetWeaponGiftClassesRequest {
-    /// The classes to store, or `None` when fewer than two are ticked.
+    /// The classes to store, or `None` when none is ticked.
     pub fn classes(&self) -> Option<WeaponGiftClasses> {
         let c = WeaponGiftClasses {
             light: self.light,
@@ -263,7 +268,7 @@ impl SetWeaponGiftClassesRequest {
 }
 
 /// `POST /…/dev/v1/arena/weapon-gift-classes {userId, light, versatile, heavy}`
-/// — scoped to `userId`. 400 when fewer than two classes are ticked.
+/// — scoped to `userId`. 400 when no class is ticked.
 #[post("/blades.bgs.services/api/dev/v1/arena/weapon-gift-classes")]
 pub async fn set_weapon_gift_classes_route(
     req: HttpRequest,
@@ -337,17 +342,17 @@ mod tests {
         }
     }
 
-    /// All three or any two are allowed; one or none is not (#660).
+    /// All three, any two or any one are allowed; none is not (#660).
     #[test]
-    fn at_least_two_classes_stay_ticked() {
+    fn at_least_one_class_stays_ticked() {
         for (classes, ok) in [
             (c(true, true, true), true),
             (c(false, true, true), true),
             (c(true, false, true), true),
             (c(true, true, false), true),
-            (c(true, false, false), false),
-            (c(false, true, false), false),
-            (c(false, false, true), false),
+            (c(true, false, false), true),
+            (c(false, true, false), true),
+            (c(false, false, true), true),
             (c(false, false, false), false),
         ] {
             assert_eq!(classes.is_valid(), ok, "{classes:?}");
@@ -359,9 +364,9 @@ mod tests {
         assert_eq!(WeaponGiftClasses::default(), WeaponGiftClasses::ALL);
     }
 
-    /// A write must name all three ticks and keep two; one tick is refused.
+    /// A write must name all three ticks and keep one; none is refused.
     #[test]
-    fn a_write_refuses_fewer_than_two_classes() {
+    fn a_write_refuses_no_class() {
         let parse = |v: serde_json::Value| {
             serde_json::from_value::<SetWeaponGiftClassesRequest>(v)
                 .ok()
@@ -378,7 +383,15 @@ mod tests {
             parse(
                 serde_json::json!({ "userId": user, "light": true, "versatile": false, "heavy": false })
             ),
-            None
+            Some(c(true, false, false)),
+            "a single class is allowed"
+        );
+        assert_eq!(
+            parse(
+                serde_json::json!({ "userId": user, "light": false, "versatile": false, "heavy": false })
+            ),
+            None,
+            "no class is refused"
         );
         assert_eq!(
             parse(serde_json::json!({ "userId": user, "light": true, "versatile": true })),
@@ -401,9 +414,9 @@ mod tests {
     }
 
     /// No row = all three; a choice round-trips, can be changed back, and is
-    /// per account; the table itself refuses a single class.
+    /// per account; a single class is stored; the table itself refuses none.
     #[tokio::test]
-    async fn the_choice_round_trips_per_account_and_the_table_keeps_two() {
+    async fn the_choice_round_trips_per_account_and_the_table_keeps_one() {
         let Some(mut conn) = fixture().await else {
             eprintln!("SKIP: TEST_DATABASE_URL unset — weapon-gift classes DB test NOT verified");
             return;
@@ -425,6 +438,14 @@ mod tests {
             get_classes(&mut conn, other).await.unwrap(),
             WeaponGiftClasses::ALL
         );
+        set_classes(&mut conn, me, c(false, false, true))
+            .await
+            .unwrap();
+        assert_eq!(
+            get_classes(&mut conn, me).await.unwrap(),
+            c(false, false, true),
+            "a single class is kept"
+        );
         set_classes(&mut conn, me, WeaponGiftClasses::ALL)
             .await
             .unwrap();
@@ -433,8 +454,8 @@ mod tests {
             Some(WeaponGiftClasses::ALL)
         );
         // The CHECK constraint, in a savepoint so the test transaction survives.
-        let refused = classes_write_in_savepoint(&mut conn, me, c(true, false, false)).await;
-        assert!(refused.is_err(), "the table refuses a single class");
+        let refused = classes_write_in_savepoint(&mut conn, me, c(false, false, false)).await;
+        assert!(refused.is_err(), "the table refuses no class");
         assert_eq!(
             get_classes(&mut conn, me).await.unwrap(),
             WeaponGiftClasses::ALL

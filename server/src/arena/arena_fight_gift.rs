@@ -8,7 +8,7 @@
 //!
 //! The type is drawn uniformly from the weapon classes the player ticked on the
 //! website (HauDrauf rule #660, tracker #828, 2026-12-11): the game's Light /
-//! Versatile / Heavy ([`SET_SLOT_CLASSES`]), all three by default, at least two
+//! Versatile / Heavy ([`SET_SLOT_CLASSES`]), all three by default, at least one
 //! always ([`super::weapon_gift_classes`]). All three is the uniform pick over
 //! all nine, as before.
 //!
@@ -697,8 +697,8 @@ pub const SET_SLOT_CLASSES: [WeaponClass; 9] = [
 ];
 
 /// The set slots a gift may pay for `classes` (#660): those of the ticked
-/// classes, in set order. Fewer than two ticked (never stored, but defended)
-/// reads as all three, so the pool is never empty.
+/// classes, in set order. None ticked (never stored, but defended) reads as
+/// all three, so the pool is never empty.
 pub fn gift_pool(classes: WeaponGiftClasses) -> Vec<usize> {
     let classes = classes.or_all();
     (0..SET_SLOT_CLASSES.len())
@@ -1569,19 +1569,31 @@ mod tests {
         assert_eq!(reached(OCT_2026, WeaponGiftClasses::ALL).len(), 9);
     }
 
-    /// Fewer than two ticks is never stored (the website, the route and the
-    /// table refuse it), and the roll defends anyway: it reads as all three,
-    /// so the pool is never one class and never empty.
+    /// #660 as changed ("dass auch nur ein Haken anbleiben kann"): with a single
+    /// class ticked, the gift is drawn from exactly that class's three types.
     #[test]
-    fn fewer_than_two_ticks_reads_as_all_three() {
-        for one in [
-            ticks(true, false, false),
-            ticks(false, true, false),
-            ticks(false, false, true),
-            ticks(false, false, false),
+    fn a_single_class_pools_its_three_types() {
+        use WeaponClass::{Heavy, Light, Versatile};
+        for (classes, kept) in [
+            (ticks(true, false, false), Light),
+            (ticks(false, true, false), Versatile),
+            (ticks(false, false, true), Heavy),
         ] {
-            assert_eq!(gift_pool(one).len(), 9, "{one:?}");
+            assert_eq!(gift_pool(classes).len(), 3, "{classes:?}");
+            assert_eq!(
+                reached(OCT_2026, classes),
+                templates_of(OCT_2026, &[kept]),
+                "{classes:?}: exactly its three types, all of them"
+            );
         }
+    }
+
+    /// No tick is never stored (the website, the route and the table refuse
+    /// it), and the roll defends anyway: it reads as all three, so the pool is
+    /// never empty.
+    #[test]
+    fn no_tick_reads_as_all_three() {
+        assert_eq!(gift_pool(ticks(false, false, false)).len(), 9);
     }
 
     /// No preference (all three) is exactly the pre-#660 pick, `set[seed % 9]`,
@@ -2044,14 +2056,15 @@ mod tests {
             .await
             .unwrap();
         // Four milestones (100 fights), each minted gift checked against the
-        // classes stored when it was minted; Heavy is unticked after the second.
+        // classes stored when it was minted; only Heavy stays ticked after the
+        // second (a single class, #660 as changed).
         let mut minted = 0;
         for n in 1..=100i64 {
             if n == 51 {
                 crate::arena::weapon_gift_classes::set_classes(
                     &mut conn,
                     user,
-                    ticks(true, true, false),
+                    ticks(false, false, true),
                 )
                 .await
                 .unwrap();
@@ -2061,14 +2074,14 @@ mod tests {
                 .unwrap();
             if let Some((_, item)) = t.gift {
                 minted += 1;
-                let unticked = if n <= 50 {
-                    WeaponClass::Light
+                let allowed: &[WeaponClass] = if n <= 50 {
+                    &[WeaponClass::Versatile, WeaponClass::Heavy]
                 } else {
-                    WeaponClass::Heavy
+                    &[WeaponClass::Heavy]
                 };
                 assert!(
-                    !templates_of(OCT_2026, &[unticked]).contains(&item.item_template_id),
-                    "fight {n}: no {unticked:?} weapon"
+                    templates_of(OCT_2026, allowed).contains(&item.item_template_id),
+                    "fight {n}: a {allowed:?} weapon"
                 );
                 assert!(
                     weapon_set_at(OCT_2026)
