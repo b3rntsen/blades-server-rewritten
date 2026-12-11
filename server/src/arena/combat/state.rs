@@ -1315,6 +1315,11 @@ pub struct Loadout {
     /// show the every-25th-fight weapon (#390/#391, #401). `None` when unknown —
     /// bots, the starter loadout, or a failed read — and then the card shows none.
     pub account_arena_fights: Option<i64>,
+    /// The weapon classes the account ticked for the every-25th-fight weapon
+    /// (#660, [`crate::arena::weapon_gift_classes`]), read at queue time when
+    /// this fight is due the weapon on the card. Default all three: bots, the
+    /// starter loadout, a failed read, or a player who never changed it.
+    pub weapon_gift_classes: crate::arena::weapon_gift_classes::WeaponGiftClasses,
     /// The fighter is a developer's device-locked alt (`crate::dev_alt_lock`):
     /// its account is a lock child. Set only by `matchmaker::mark_loadout_as_test`
     /// from the ACCOUNT, never from the name; read through
@@ -2592,12 +2597,14 @@ impl Fighter {
     /// match-start loadout. Three fields are match state rather than character state and
     /// are carried over: the RMS request index the match-end card echoes, the
     /// hide-helmet flag the client set in this match (op61), and the account's
-    /// pre-match fight count the card's weapon gift is decided on.
+    /// pre-match fight count the card's weapon gift is decided on (with the weapon
+    /// classes it draws from, #660).
     pub fn adopt_between_rounds_loadout(&mut self, mut next: Loadout) {
         next.current_request_index = self.loadout.current_request_index;
         next.hide_helmet = self.loadout.hide_helmet;
         // Read at queue time, not off the character row: the rebuilt loadout has none.
         next.account_arena_fights = self.loadout.account_arena_fights;
+        next.weapon_gift_classes = self.loadout.weapon_gift_classes;
         // A developer's (TST) fighter stays one for the whole match.
         if self.loadout.dev_test {
             crate::arena::matchmaker::mark_loadout_as_test(&mut next);
