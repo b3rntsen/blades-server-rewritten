@@ -11789,11 +11789,23 @@ pub async fn switch_alt(
             BladeApiError::new(StatusCode::SERVICE_UNAVAILABLE, IMPORT_SERVICE_ID, 5)
         })?;
 
-    conn.transaction(move |mut conn| {
-        async move { apply_switch_alt(&mut conn, &body).await }.scope_boxed()
-    })
-    .await
-    .map(Json)
+    let user_id = body.user_id;
+    let out = conn
+        .transaction(move |mut conn| {
+            async move { apply_switch_alt(&mut conn, &body).await }.scope_boxed()
+        })
+        .await?;
+    // After the commit, never before: a client that reloads must find the new
+    // alt on the row. A no-op moved nothing, so a running game is not disturbed.
+    if !out.noop {
+        crate::session::release_account_after_alt_switch(
+            &app_state.session_store,
+            &app_state.db_pool,
+            user_id,
+        )
+        .await;
+    }
+    Ok(Json(out))
 }
 
 /// The swap itself, separated from the handler so it can be tested against a
