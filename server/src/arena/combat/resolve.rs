@@ -3319,11 +3319,16 @@ pub(super) fn apply_ability_impact(
 /// second, striking phase begins. Applying both at button-down is what stunned the
 /// opponent while the caster was visibly still in the initial block.
 ///
-/// **Projectile travel is deliberately NOT added.** Ranks also ship a
-/// `projectileSpeed` (Ice Spike 10, Fireball 15), but travel time needs a distance
-/// between the two fighters and the arena has no positional model here. Inventing
-/// a distance would be inventing a number; the cast time is the part the data
-/// actually gives us.
+/// **Projectile travel is added** (report #863). The ranks that ship
+/// `projectileSpeed` (Fireball 15, Ice Spike 10, Blind 10, Paralyze 30 at rank 1 and
+/// 10 above) build an `AbilityProjectile` step after the channel. The PvP server twin,
+/// `AbilityProjectile.ProjectileServerImplementation$$.ctor@0x1e9e82c`, times it as
+/// `PvpParameters._opponentSpawnDistance / projectileSpeed` (2.4 m, shipped), and the
+/// client's own projectile reports Running until the visual arrives, so its damage
+/// step waits for the flight too (combat-spec 06 §1.3). Ice Spike: 1.12 + 0.24 =
+/// 1.36 s. We landed every projectile one flight early, so the spell hit before it
+/// visibly reached the target and a dodge, Ward or potion timed to the projectile
+/// came too late. The flight is not part of the interruptible channel.
 fn ability_impact_delay(ability_uuid: &str, level: u8) -> Duration {
     let secs = super::gamedata::ability_rank_clamped(ability_uuid, level as u16)
         .map(|r| {
@@ -3335,7 +3340,12 @@ fn ability_impact_delay(ability_uuid: &str, level: u8) -> Duration {
             let channel = r.channel_duration().unwrap_or(0.0)
                 + r.get(super::gamedata::AbilityField::DelayDuration)
                     .unwrap_or(0.0);
-            channel.max(r.block_duration().unwrap_or(0.0))
+            let travel = r
+                .projectile_speed()
+                .filter(|v| *v > 0.0)
+                .map(|speed| super::gamedata::combat_params::OPPONENT_SPAWN_DISTANCE / speed)
+                .unwrap_or(0.0);
+            channel.max(r.block_duration().unwrap_or(0.0)) + travel
         })
         .unwrap_or(0.0);
     if secs.is_finite() && secs > 0.0 {
@@ -10603,8 +10613,9 @@ mod tests {
     #[test]
     fn the_shipped_cast_times_are_what_we_defer_by() {
         for (uuid, name, want_ms) in [
-            (ICE_SPIKE, "Ice Spike", 1120u64),
-            (PARALYZE, "Paralyze", 1500),
+            // Channel + projectile flight (2.4 m / projectileSpeed), report #863.
+            (ICE_SPIKE, "Ice Spike", 1360u64),
+            (PARALYZE, "Paralyze", 1580),
             (FROSTBITE, "Frostbite", 0),
             (STAGGERING_BASH, "Staggering Bash", 500),
         ] {
@@ -11280,15 +11291,15 @@ mod tests {
             "target health must be untouched during the wind-up",
         );
 
-        // Just before the wind-up completes: still nothing.
-        let early = super::land_due_impacts(&mut combat, now + Duration::from_millis(1100));
+        // Just before the wind-up and the 0.24 s flight complete: still nothing (#863).
+        let early = super::land_due_impacts(&mut combat, now + Duration::from_millis(1340));
         assert!(early.is_empty(), "impact landed early: {:?}", gmids(&early));
 
         // After it: the damage arrives.
-        let late = super::land_due_impacts(&mut combat, now + Duration::from_millis(1130));
+        let late = super::land_due_impacts(&mut combat, now + Duration::from_millis(1370));
         assert!(
             gmids(&late).contains(&50),
-            "Ice Spike must land once its 1.12 s wind-up elapses, got {:?}",
+            "Ice Spike must land once its 1.12 s wind-up and 0.24 s flight elapse, got {:?}",
             gmids(&late),
         );
         assert!(
@@ -11330,7 +11341,7 @@ mod tests {
         cast(&mut combat, ICE_SPIKE, AbilityTag::Damage, now);
         assert_eq!(combat.pending_impacts.len(), 1);
 
-        let first = super::land_due_impacts(&mut combat, now + Duration::from_millis(1200));
+        let first = super::land_due_impacts(&mut combat, now + Duration::from_millis(1400));
         assert!(gmids(&first).contains(&50));
         assert!(
             combat.pending_impacts.is_empty(),
@@ -19890,7 +19901,7 @@ mod shipped_effects_tests {
             let frame = messages::request_execute_ability(c.fighters[0].net_object_id, u);
             let ea = input::parse_execute_ability(&frame).expect("synthetic cast parses");
             let mut out = resolve_ability_cast(&mut c, 0, 1, &frame, &ea, now);
-            let impact_at = now + Duration::from_millis(1200);
+            let impact_at = now + Duration::from_millis(1400);
             out.extend(land_due_impacts(&mut c, impact_at));
             (c, out, impact_at)
         }
@@ -20963,7 +20974,7 @@ mod report_31_high_block_stun {
         // Ice Spike ships `ChannelDuration 1.12`, so the impact is SCHEDULED, not
         // inline — the cast frame carries no op50 and the hit arrives on a later tick.
         assert_eq!(op50_count(&cast), 0, "the wind-up defers the hit");
-        let landed = super::land_due_impacts(&mut c, now + Duration::from_millis(1200));
+        let landed = super::land_due_impacts(&mut c, now + Duration::from_millis(1400));
         assert!(
             op50_count(&landed) > 0,
             "Ice Spike ships `_damage` — it must still land a hit once its wind-up ends"
