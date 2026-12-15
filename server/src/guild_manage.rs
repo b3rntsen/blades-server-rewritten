@@ -793,6 +793,11 @@ pub struct ApplicationView {
     pub level: i32,
     #[diesel(sql_type = BigInt)]
     pub creation_time: i64,
+    /// The alt that asked (#832): one account's alts share a character id, so
+    /// this tells their requests apart. `None` for a request from before alt
+    /// keys.
+    #[diesel(sql_type = diesel::sql_types::Nullable<SqlUuid>)]
+    pub alt_key: Option<Uuid>,
 }
 
 #[derive(Serialize, Debug, QueryableByName)]
@@ -818,12 +823,23 @@ async fn applications_of_guild(
     gid: &str,
 ) -> Result<Vec<ApplicationView>, diesel::result::Error> {
     sql_query(
+        // Named and levelled as the alt that asked (#832): the live row while
+        // it is played, else its registered name and newest kept version.
         r#"SELECT a.character_id, a.user_id,
-                  COALESCE(c."character" ->> 'name', '') AS name,
-                  COALESCE((c."character" ->> 'level')::int, 0) AS level,
-                  a.creation_time
+                  CASE WHEN a.alt_key IS NULL OR a.alt_key = COALESCE(c.source_alt_uuid, c.id)
+                       THEN COALESCE(c."character" ->> 'name', '')
+                       ELSE COALESCE(n.name, v.name, '') END AS name,
+                  CASE WHEN a.alt_key IS NULL OR a.alt_key = COALESCE(c.source_alt_uuid, c.id)
+                       THEN COALESCE((c."character" ->> 'level')::int, 0)
+                       ELSE COALESCE(v.level, 0) END AS level,
+                  a.creation_time, a.alt_key
              FROM guild_applications a
-             LEFT JOIN characters c ON c.id = a.character_id
+             LEFT JOIN characters c ON c.user_id = a.user_id
+             LEFT JOIN character_names n ON n.user_id = a.user_id AND n.alt_key = a.alt_key
+             LEFT JOIN LATERAL (
+                  SELECT x.name, x.level FROM character_versions x
+                   WHERE x.user_id = a.user_id AND x.source_alt_uuid = a.alt_key
+                   ORDER BY x.saved_at DESC, x.id DESC LIMIT 1) v ON true
             WHERE a.guild_id = $1
             ORDER BY a.creation_time ASC, a.user_id ASC"#,
     )
@@ -1451,6 +1467,10 @@ pub(crate) async fn kick(
 pub struct DecideRequest {
     /// The applicant's character (what the roster's `applications` lists).
     pub character_id: Uuid,
+    /// The applicant's alt, as the roster lists it (#832). Optional: absent
+    /// matches the first request with this character id.
+    #[serde(default)]
+    pub alt_key: Option<Uuid>,
     /// The PUBLIC arena user id of the Grand Master or co-guild master deciding.
     /// Required: a join request is decided by a member, never by an operator.
     pub actor_user_id: Uuid,
@@ -1516,7 +1536,10 @@ pub(crate) async fn decide_application(
     let application = applications_of_guild(conn, gid)
         .await?
         .into_iter()
-        .find(|a| a.character_id == body.character_id)
+        .find(|a| {
+            a.character_id == body.character_id
+                && (body.alt_key.is_none() || a.alt_key == body.alt_key)
+        })
         .ok_or_else(|| err(StatusCode::NOT_FOUND, 49))?;
 
     let ts = now_unix();
@@ -1529,10 +1552,11 @@ pub(crate) async fn decide_application(
     );
     let log_actor = body.actor_user_id;
     let approve = body.approve;
-    let (applicant_user, applicant_character, applicant_name) = (
+    let (applicant_user, applicant_character, applicant_name, applicant_alt) = (
         application.user_id,
         application.character_id,
         application.name.clone(),
+        application.alt_key,
     );
     conn.transaction::<_, BladeApiError, _>(move |conn| {
         async move {
@@ -1542,6 +1566,7 @@ pub(crate) async fn decide_application(
                 actor_user,
                 actor_character,
                 applicant_user,
+                applicant_alt,
                 approve,
             )
             .await?;
@@ -2612,6 +2637,7 @@ mod tests {
         fn decide(character_id: Uuid, actor: Uuid, approve: bool) -> DecideRequest {
             DecideRequest {
                 character_id,
+                alt_key: None,
                 actor_user_id: actor,
                 approve,
             }
