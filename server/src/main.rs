@@ -83,6 +83,7 @@ mod session;
 mod shop;
 mod shop_gen;
 mod social;
+mod starter_pack;
 mod static_loader;
 mod status;
 mod supporter_agents;

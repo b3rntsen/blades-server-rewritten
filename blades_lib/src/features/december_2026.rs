@@ -190,6 +190,7 @@ fn line(item_template_id: Uuid, quantity: u64) -> GiftItem {
         quantity,
         arcane_tier: None,
         enchanting: Vec::new(),
+        jewel_grade: None,
     }
 }
 
