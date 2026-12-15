@@ -630,7 +630,7 @@ pub const MADNESS_SET: usize = 6;
 ///
 /// REVERT SWITCH: once the app fix ships, put [`AMBER_SET`] back (e.g.
 /// `&[AMBER_SET, 1, 2, 3, 4, 5, MADNESS_SET, 7, STALHRIM_SET]`, the d23 order).
-pub const MONTHLY_CYCLE: &[usize] = &[MADNESS_SET, 1, 2, 3, 4, 5, 7, STALHRIM_SET];
+pub const MONTHLY_CYCLE: &[usize] = &[MADNESS_SET, 1, 2, 3, 4, 5, STALHRIM_SET];
 
 /// The first month of the monthly cycle: November 2026 (year, month 1-12).
 /// Every earlier month pays Stalhrim.
@@ -1054,6 +1054,8 @@ async fn pending_rows(
                 g.created_at, g.granted_at \
          FROM arena_fight_gifts g \
          WHERE g.character_id = $1 AND g.granted_at IS NULL \
+           AND (g.available_from IS NULL \
+                OR g.available_from <= EXTRACT(EPOCH FROM now())::BIGINT) \
            AND (g.source_alt_uuid IS NULL OR g.source_alt_uuid IS NOT DISTINCT FROM \
                 (SELECT live.source_alt_uuid FROM characters live WHERE live.id = g.character_id)) \
          ORDER BY g.milestone, g.id{}",
@@ -1202,9 +1204,10 @@ mod tests {
         }
     }
 
-    /// #391 (decision d23, amended by d32/#459): the material follows the UTC
-    /// calendar month. October 2026 and before is Stalhrim; November 2026 starts
-    /// the cycle at Madness, June 2027 ends it at Stalhrim, July 2027 wraps.
+    /// #391 (decision d23, amended by d32/#459 and HauDrauf #857): the material
+    /// follows the UTC calendar month. October 2026 and before is Stalhrim;
+    /// November 2026 starts the cycle at Madness, May 2027 ends it at Stalhrim
+    /// (Nordic Steel is event-only), June 2027 wraps.
     #[test]
     fn the_material_follows_the_calendar_month() {
         let name = |y: i32, m: u32| MONTHLY_WEAPON_SETS[material_index_for_month(y, m)].0;
@@ -1218,12 +1221,11 @@ mod tests {
             ((2027, 2), "Dark Seducer"),
             ((2027, 3), "Forsworn"),
             ((2027, 4), "Golden Saint"),
-            ((2027, 5), "Nordic Steel"),
-            ((2027, 6), "Stalhrim"),
-            ((2027, 7), "Madness"),
-            ((2027, 8), "Ancient Nordic"),
-            ((2028, 2), "Stalhrim"),
-            ((2028, 3), "Madness"),
+            ((2027, 5), "Stalhrim"),
+            ((2027, 6), "Madness"),
+            ((2027, 7), "Ancient Nordic"),
+            ((2027, 12), "Stalhrim"),
+            ((2028, 1), "Madness"),
         ];
         for ((y, m), material) in cycle {
             assert_eq!(name(y, m), material, "{y}-{m:02}");
@@ -1235,6 +1237,35 @@ mod tests {
         assert_eq!(weapon_set_at(month_start(2027, 1)).0, "Chaurus");
         assert_eq!(weapon_set_at(OCT_2026).0, "Stalhrim");
         assert_eq!(weapon_set_at(0).0, "Stalhrim");
+    }
+
+    /// HauDrauf #857: the Free for All's participation weapons (the Divine
+    /// Nordic Steel set of the 28 November Happy Hour) are event-only — no
+    /// month pays them as the every-25th-fight weapon any more, while one
+    /// already gifted stays a gift weapon.
+    #[test]
+    fn nordic_steel_is_event_only() {
+        let nordic = crate::arena::arena_event::NORDIC_STEEL_SET;
+        assert_eq!(MONTHLY_WEAPON_SETS[nordic].0, "Nordic Steel");
+        assert!(!MONTHLY_CYCLE.contains(&nordic));
+        for y in 2026..2037 {
+            for m in 1..=12 {
+                assert_ne!(material_index_for_month(y, m), nordic, "{y}-{m:02}");
+            }
+        }
+        for w in MONTHLY_WEAPON_SETS[nordic].1 {
+            assert!(is_gift_weapon(w.0), "{}", w.2);
+            for classes in [
+                WeaponGiftClasses::default(),
+                WeaponGiftClasses::default().or_all(),
+            ] {
+                for day in 0..400 {
+                    let at = OCT_2026 + day * 86_400;
+                    let roll = roll_weapon(Uuid::from_u128(day as u128), at, classes);
+                    assert_ne!(roll.item_template_id, w.0, "{} paid on day {day}", w.2);
+                }
+            }
+        }
     }
 
     /// #459 (decision d32): Amber is parked — no month of the next decade pays
@@ -1253,7 +1284,8 @@ mod tests {
         }
         // Every non-parked material still comes up.
         let used: std::collections::BTreeSet<usize> = MONTHLY_CYCLE.iter().copied().collect();
-        assert_eq!(used.len(), MONTHLY_WEAPON_SETS.len() - 1);
+        // Amber is parked and Nordic Steel event-only (#857).
+        assert_eq!(used.len(), MONTHLY_WEAPON_SETS.len() - 2);
     }
 
     /// Every gift is one of the month's nine, blank (no ENCHANTING) at Arcane II,
@@ -1691,8 +1723,11 @@ mod tests {
             diesel::sql_query(stmt).execute(&mut conn).await.unwrap();
         }
         // The real migration, as production applies it.
-        const UP: &str =
-            include_str!("../../../migrations/2026-10-16-000000-0000_add_arena_fight_gifts/up.sql");
+        const UP: &str = concat!(
+            include_str!("../../../migrations/2026-10-16-000000-0000_add_arena_fight_gifts/up.sql"),
+            // #731: when a gift becomes claimable.
+            "\nALTER TABLE arena_fight_gifts ADD COLUMN IF NOT EXISTS available_from BIGINT;\n"
+        );
         let sql: String = UP
             .lines()
             .filter(|l| !l.trim_start().starts_with("--"))

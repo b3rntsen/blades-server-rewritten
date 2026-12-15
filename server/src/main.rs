@@ -331,6 +331,9 @@ async fn main() -> Result<()> {
             guild::ensure_applications_by_alt(&db_pool).await;
             // The durable per-day activity record (player-analysis dashboard).
             player_activity::ensure_table(&db_pool).await;
+            // The Saturday Free for All (#731): every arena gift query names
+            // `arena_fight_gifts.available_from`; same reason.
+            arena::arena_event_prizes::ensure_tables(&db_pool).await;
 
             // Refuse to serve guilds against a schema without their tables: a
             // hand restart or an `arena.sh sync` must never run this binary
@@ -536,6 +539,8 @@ async fn main() -> Result<()> {
             // so it reads the nine weapons' durability from here, not the AppState.
             arena::arena_fight_gift::install_durability(&repair_data);
             arena::ranking::spawn_h2h_reconcile_task(db_pool.clone());
+            // Finalise each Free for All and mint its held prizes (#731).
+            arena::arena_event_prizes::spawn_tick_task(db_pool.clone());
 
             let arena_import_token = std::env::var("ARENA_IMPORT_TOKEN").ok();
             // DEBUG: dedicated token for the arena packet-injection routes;
@@ -937,6 +942,12 @@ async fn main() -> Result<()> {
                     .service(free_for_all::publish_gifts)
                     .service(free_for_all::free_for_all_open)
                     .service(free_for_all::free_for_all_close)
+                    .service(arena::arena_event_prizes::happy_hour_events)
+                    .service(arena::arena_event_prizes::happy_hour_choices)
+                    .service(arena::arena_event_prizes::happy_hour_choose)
+                    .service(arena::arena_event_prizes::happy_hour_pending_results)
+                    .service(arena::arena_event_prizes::happy_hour_results_posted)
+                    .service(arena::arena_event_prizes::happy_hour_leaderboard)
                     // Guild support console (dev-token gated; the web /guilds
                     // page is its only intended caller).
                     .service(guild_admin::list_guilds)

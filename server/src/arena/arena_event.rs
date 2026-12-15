@@ -73,8 +73,23 @@ pub struct ArenaEvent {
     pub armor_sets: u64,
     /// Decoration lines of the participation gift: (template, quantity).
     pub decorations: &'static [(Uuid, u64)],
-    /// The share of the backpack gifted gear may fill, in percent.
-    pub gear_fill_percent: u64,
+    /// How far gifted gear may fill the backpack.
+    pub gear_limit: GearLimit,
+    /// The counted fight from which the Sigil is paid (the backlog of the fights
+    /// before it is paid with it): 5 for HauDrauf's Happy Hour, 1 for the Free
+    /// for All ("every fight pays 1 Sigil").
+    pub sigils_from_fight: i64,
+    /// Most weapons one account can earn in the event (`None`: no limit).
+    pub max_weapons: Option<i64>,
+    /// Gems in the participation gift.
+    pub participation_gems: u64,
+    /// Whether the event's gifts wait for the end of the window, so everything
+    /// earned in it arrives together as one pack (the Free for All), instead of
+    /// one banner per milestone mid-fight.
+    pub gifts_after_close: bool,
+    /// Whether the event has a leaderboard with prizes for the top three
+    /// ([`super::arena_event_prizes`]).
+    pub prizes: bool,
 }
 
 /// [`MONTHLY_WEAPON_SETS`] index of Divine Nordic Steel (May's monthly material).
@@ -118,11 +133,73 @@ pub const HAPPY_HOUR_2026_11_28: ArenaEvent = ArenaEvent {
     weapon_set: NORDIC_STEEL_SET,
     armor_sets: 2,
     decorations: &[(BEACON_DECORATION, 2)],
-    gear_fill_percent: 95,
+    gear_limit: GearLimit::FillPercent(95),
+    sigils_from_fight: 5,
+    max_weapons: None,
+    participation_gems: 0,
+    gifts_after_close: false,
+    prizes: false,
 };
 
+/// Arwald's Saturday Free for All (tracker #731; approved by HauDrauf, prizes by
+/// the owner, d206/d221): every Saturday 20:00–22:00 UTC from 19 December 2026.
+pub const FREE_FOR_ALL_FIRST_OPEN_SECS: i64 = 1_797_710_400;
+/// The Free for All's window: two hours.
+pub const FREE_FOR_ALL_WINDOW_SECS: i64 = 2 * 3_600;
+/// Weekly windows compiled in: two years of Saturdays.
+pub const FREE_FOR_ALL_WEEKS: i64 = 104;
+const WEEK_SECS: i64 = 7 * 86_400;
+
+/// The Free for All opening at `opens_at_secs` (a Saturday 20:00 UTC).
+///
+/// HauDrauf's conditions carry over (#731, 2026-12-10): no AI opponents in the
+/// window, at most [`MAX_COUNTED_FIGHTS_PER_OPPONENT`] counted fights per
+/// opponent account, gear keeps 3 backpack slots free. Arwald's rules
+/// (2026-12-15 19:38): 1 Sigil per counted fight; 1 weapon per 5 counted
+/// fights, at most 3; 500 Gems for taking part. The weapons are HauDrauf's
+/// "weapons from the last event" (#857): the Divine Nordic Steel set of the
+/// 28 November Happy Hour, which is event-only from now on.
+pub fn free_for_all(opens_at_secs: i64) -> ArenaEvent {
+    let date = chrono::DateTime::from_timestamp(opens_at_secs, 0)
+        .map(|t| t.date_naive())
+        .unwrap_or_default();
+    let ymd: i64 = date.format("%Y%m%d").to_string().parse().unwrap_or(0);
+    ArenaEvent {
+        id: Box::leak(format!("free-for-all-{}", date.format("%Y-%m-%d")).into_boxed_str()),
+        ordinal: ymd,
+        opens_at_secs,
+        closes_at_secs: opens_at_secs + FREE_FOR_ALL_WINDOW_SECS,
+        fights_per_weapon: 5,
+        min_fights: 5,
+        weapon_set: NORDIC_STEEL_SET,
+        armor_sets: 0,
+        decorations: &[],
+        gear_limit: GearLimit::KeepFree(3),
+        sigils_from_fight: 1,
+        max_weapons: Some(3),
+        participation_gems: 500,
+        gifts_after_close: true,
+        prizes: true,
+    }
+}
+
+static EVENTS: std::sync::LazyLock<Vec<ArenaEvent>> = std::sync::LazyLock::new(|| {
+    let mut all = vec![HAPPY_HOUR_2026_11_28];
+    all.extend(
+        (0..FREE_FOR_ALL_WEEKS).map(|w| free_for_all(FREE_FOR_ALL_FIRST_OPEN_SECS + w * WEEK_SECS)),
+    );
+    all
+});
+
 /// Every event, in time order.
-pub const EVENTS: &[ArenaEvent] = &[HAPPY_HOUR_2026_11_28];
+pub fn events() -> &'static [ArenaEvent] {
+    &EVENTS
+}
+
+/// The event with this id.
+pub fn event_by_id(id: &str) -> Option<&'static ArenaEvent> {
+    events().iter().find(|e| e.id == id)
+}
 
 /// Anti-farming (#526 review): at most this many fights against the same
 /// opponent ACCOUNT count toward one event per account, so two accounts of one
@@ -150,7 +227,7 @@ pub fn now_secs() -> i64 {
 
 /// The event whose window contains `unix_secs`.
 pub fn event_at(unix_secs: i64) -> Option<&'static ArenaEvent> {
-    EVENTS
+    events()
         .iter()
         .find(|e| (e.opens_at_secs..e.closes_at_secs).contains(&unix_secs))
 }
@@ -163,7 +240,7 @@ pub fn ai_off_at(unix_secs: i64) -> bool {
 /// Whether an event window is open or close enough (an hour either side) that
 /// a queueing player's event count is worth reading for the result card.
 pub fn event_near(unix_secs: i64) -> Option<&'static ArenaEvent> {
-    EVENTS
+    events()
         .iter()
         .find(|e| (e.opens_at_secs - 3_600..e.closes_at_secs + 3_600).contains(&unix_secs))
 }
@@ -189,7 +266,7 @@ pub fn event_of_milestone(milestone: i64) -> Option<(&'static ArenaEvent, i64)> 
     }
     let m = milestone.checked_neg()?;
     let (ordinal, seq) = (m / MILESTONE_STRIDE, m % MILESTONE_STRIDE);
-    EVENTS
+    events()
         .iter()
         .find(|e| e.ordinal == ordinal)
         .map(|e| (e, seq))
@@ -209,10 +286,11 @@ impl ArenaEvent {
     /// before the minimum, the backlog of every fight so far on the fight that
     /// reaches it, then one a fight.
     pub fn sigils_for_fight(&self, n: i64) -> u64 {
-        if n < self.min_fights {
+        let from = self.sigils_from_fight.max(1);
+        if n < from {
             0
-        } else if n == self.min_fights {
-            self.min_fights as u64
+        } else if n == from {
+            from as u64
         } else {
             1
         }
@@ -222,6 +300,7 @@ impl ArenaEvent {
     pub fn weapon_due(&self, n: i64) -> Option<i64> {
         (n >= self.min_fights && n > 0 && n % self.fights_per_weapon == 0)
             .then(|| n / self.fights_per_weapon)
+            .filter(|k| self.max_weapons.is_none_or(|max| *k <= max))
     }
 
     /// Whether the `n`th counted fight earns the participation gift.
@@ -273,14 +352,24 @@ impl ArenaEvent {
             enchanting: Vec::new(),
             jewel_grade: None,
         });
-        let armour = PARTICIPATION_ARMOR_SET.iter().map(|(t, _)| GiftItem {
-            item_template_id: *t,
-            quantity: self.armor_sets,
-            arcane_tier: Some(WEAPON_GIFT_ARCANE_TIER),
+        let armour = PARTICIPATION_ARMOR_SET
+            .iter()
+            .filter(|_| self.armor_sets > 0)
+            .map(|(t, _)| GiftItem {
+                item_template_id: *t,
+                quantity: self.armor_sets,
+                arcane_tier: Some(WEAPON_GIFT_ARCANE_TIER),
+                enchanting: Vec::new(),
+                jewel_grade: None,
+            });
+        let gems = (self.participation_gems > 0).then(|| GiftItem {
+            item_template_id: blades_lib::economy::GEMS,
+            quantity: self.participation_gems,
+            arcane_tier: None,
             enchanting: Vec::new(),
             jewel_grade: None,
         });
-        decorations.chain(armour).collect()
+        decorations.chain(armour).chain(gems).collect()
     }
 
     /// The gift milestone of sequence number `seq` (0 = the participation gift,
@@ -294,17 +383,28 @@ impl ArenaEvent {
     /// the window.
     pub fn gear_rule(&self) -> GearCapRule {
         GearCapRule {
-            limit: GearLimit::FillPercent(self.gear_fill_percent),
+            limit: self.gear_limit,
             payable_from_secs: self.closes_at_secs,
         }
     }
 
+    /// When a gift minted in this event becomes claimable: the end of the
+    /// window for an event that delivers after close, else at once (`None`).
+    pub fn gift_available_from(&self) -> Option<i64> {
+        self.gifts_after_close.then_some(self.closes_at_secs)
+    }
+
     /// The server-side description of the gift at `seq`.
     pub fn gift_description(&self, seq: i64) -> String {
-        if seq == 0 {
-            format!("Arena event {}: participation gift", self.id)
-        } else {
-            format!("Arena event {}: weapon {seq}", self.id)
+        match seq {
+            0 => format!("Arena event {}: participation gift", self.id),
+            super::arena_event_prizes::PRIZE_SIGIL_SEQ => {
+                format!("Arena event {}: prize Sigils", self.id)
+            }
+            super::arena_event_prizes::PRIZE_HERO_SEQ => {
+                format!("Arena event {}: prize items", self.id)
+            }
+            _ => format!("Arena event {}: weapon {seq}", self.id),
         }
     }
 }
@@ -342,7 +442,26 @@ pub async fn account_event_fights(
     Ok(rows.into_iter().next().map_or(0, |r| r.fights))
 }
 
-/// Count one fight toward `event` for `user_id` and mint what it earned.
+/// One fight to count toward an event, as the match-reward writer knows it.
+#[derive(Debug, Clone, Default)]
+pub struct CountedFight {
+    pub user_id: Uuid,
+    pub character_id: Uuid,
+    /// The alt that fought it (claims the gifts it earns).
+    pub alt: Option<Uuid>,
+    pub opponent_character_id: Option<Uuid>,
+    pub game_session_id: Option<Uuid>,
+    pub now_secs: i64,
+    /// Whether this side won (the leaderboard's win %).
+    pub won: bool,
+    /// The fighter's weapon class (1 Light, 2 Versatile, 3 Heavy), for the
+    /// Free for All's default weapon of choice.
+    pub weapon_class: Option<i16>,
+    /// The character's name, for the leaderboard.
+    pub name: String,
+}
+
+/// Count one fight toward `event` and mint what it earned.
 ///
 /// Idempotent per fight: the fight is logged under its `gameSessionId`, and a
 /// fight already logged counts nothing and pays nothing (`None`). A match with
@@ -350,16 +469,10 @@ pub async fn account_event_fights(
 /// opponent account is unknown, or against an opponent account already met
 /// [`MAX_COUNTED_FIGHTS_PER_OPPONENT`] times in this event, counts nothing
 /// either. Run it inside the match-reward transaction, as a savepoint.
-#[allow(clippy::too_many_arguments)]
 pub async fn record_event_fight(
     conn: &mut AsyncPgConnection,
     event: &ArenaEvent,
-    user_id: Uuid,
-    character_id: Uuid,
-    alt: Option<Uuid>,
-    opponent_character_id: Option<Uuid>,
-    game_session_id: Option<Uuid>,
-    now_secs: i64,
+    fight: &CountedFight,
 ) -> Result<Option<EventTally>> {
     #[derive(diesel::QueryableByName)]
     struct Count {
@@ -371,6 +484,15 @@ pub async fn record_event_fight(
         #[diesel(sql_type = diesel::sql_types::Uuid)]
         user_id: Uuid,
     }
+    let CountedFight {
+        user_id,
+        character_id,
+        alt,
+        opponent_character_id,
+        game_session_id,
+        now_secs,
+        ..
+    } = fight.clone();
     let Some(opponent_character_id) = opponent_character_id else {
         return Ok(None);
     };
@@ -396,18 +518,23 @@ pub async fn record_event_fight(
     if met >= MAX_COUNTED_FIGHTS_PER_OPPONENT {
         return Ok(None);
     }
-    let fight = game_session_id.unwrap_or_else(Uuid::new_v4);
+    let session = game_session_id.unwrap_or_else(Uuid::new_v4);
     let logged = diesel::sql_query(
         "INSERT INTO arena_event_fights \
-         (event_id, user_id, game_session_id, character_id, opponent_user_id, recorded_at) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+         (event_id, user_id, game_session_id, character_id, opponent_user_id, recorded_at, \
+          won, weapon_class, character_name, source_alt_uuid) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
     )
     .bind::<diesel::sql_types::Text, _>(event.id)
     .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .bind::<diesel::sql_types::Uuid, _>(fight)
+    .bind::<diesel::sql_types::Uuid, _>(session)
     .bind::<diesel::sql_types::Uuid, _>(character_id)
     .bind::<diesel::sql_types::Uuid, _>(opponent_user_id)
     .bind::<diesel::sql_types::BigInt, _>(now_secs)
+    .bind::<diesel::sql_types::Bool, _>(fight.won)
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::SmallInt>, _>(fight.weapon_class)
+    .bind::<diesel::sql_types::Text, _>(&fight.name)
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(alt)
     .execute(conn)
     .await?;
     if logged != 1 {
@@ -439,8 +566,9 @@ pub async fn record_event_fight(
         let milestone = event.milestone(seq);
         let inserted = diesel::sql_query(
             "INSERT INTO arena_fight_gifts \
-             (id, user_id, character_id, source_alt_uuid, milestone, item, created_at, granted_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL) \
+             (id, user_id, character_id, source_alt_uuid, milestone, item, created_at, granted_at, \
+              available_from) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8) \
              ON CONFLICT (user_id, milestone) DO NOTHING",
         )
         .bind::<diesel::sql_types::Uuid, _>(id)
@@ -450,6 +578,9 @@ pub async fn record_event_fight(
         .bind::<diesel::sql_types::BigInt, _>(milestone)
         .bind::<diesel::sql_types::Jsonb, _>(item)
         .bind::<diesel::sql_types::BigInt, _>(now_secs)
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>, _>(
+            event.gift_available_from(),
+        )
         .execute(conn)
         .await?;
         if inserted == 1 {
@@ -477,7 +608,7 @@ pub fn gift_lines(item: &serde_json::Value) -> Option<Vec<GiftItem>> {
 
 /// Whether `template` is one of the weapons any event can gift.
 pub fn is_event_weapon(template: Uuid) -> bool {
-    EVENTS.iter().any(|e| {
+    events().iter().any(|e| {
         MONTHLY_WEAPON_SETS[e.weapon_set]
             .1
             .iter()
@@ -501,6 +632,30 @@ mod tests {
     }
 
     const E: &ArenaEvent = &HAPPY_HOUR_2026_11_28;
+
+    /// The pre-#731 call shape, for the Happy Hour tests.
+    #[allow(clippy::too_many_arguments)]
+    async fn rec(
+        conn: &mut AsyncPgConnection,
+        event: &ArenaEvent,
+        user_id: Uuid,
+        character_id: Uuid,
+        alt: Option<Uuid>,
+        opponent_character_id: Option<Uuid>,
+        game_session_id: Option<Uuid>,
+        now_secs: i64,
+    ) -> Result<Option<EventTally>> {
+        let fight = CountedFight {
+            user_id,
+            character_id,
+            alt,
+            opponent_character_id,
+            game_session_id,
+            now_secs,
+            ..CountedFight::default()
+        };
+        record_event_fight(conn, event, &fight).await
+    }
 
     /// Saturday 28.11.2026, 20:00 German time (CET, UTC+1) = 19:00 UTC, one hour.
     #[test]
@@ -694,10 +849,11 @@ mod tests {
             "CREATE TEMP TABLE arena_fight_gifts (id UUID PRIMARY KEY, user_id UUID NOT NULL, \
              character_id UUID NOT NULL, source_alt_uuid UUID, milestone BIGINT NOT NULL, \
              item JSONB NOT NULL, created_at BIGINT NOT NULL, granted_at BIGINT, \
-             UNIQUE (user_id, milestone))",
+             available_from BIGINT, UNIQUE (user_id, milestone))",
             "CREATE TEMP TABLE arena_event_fights (event_id TEXT NOT NULL, user_id UUID NOT NULL, \
              game_session_id UUID NOT NULL, character_id UUID NOT NULL, \
              opponent_user_id UUID NOT NULL, recorded_at BIGINT NOT NULL, \
+             won BOOLEAN, weapon_class SMALLINT, character_name TEXT, source_alt_uuid UUID, \
              PRIMARY KEY (event_id, user_id, game_session_id))",
             "CREATE TEMP TABLE arena_event_counts (event_id TEXT NOT NULL, user_id UUID NOT NULL, \
              fights BIGINT NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL, \
@@ -721,7 +877,7 @@ mod tests {
         let mut gifts = Vec::new();
         for n in 1..=12u128 {
             let session = Some(Uuid::from_u128(1000 + n));
-            let t = record_event_fight(&mut conn, E, user, character, None, foe(n), session, now)
+            let t = rec(&mut conn, E, user, character, None, foe(n), session, now)
                 .await
                 .unwrap()
                 .unwrap();
@@ -730,7 +886,7 @@ mod tests {
             gifts.extend(t.gifts.iter().map(|(_, m)| *m));
             // The same fight again counts nothing and pays nothing.
             assert_eq!(
-                record_event_fight(&mut conn, E, user, character, None, foe(n), session, now)
+                rec(&mut conn, E, user, character, None, foe(n), session, now)
                     .await
                     .unwrap(),
                 None
@@ -742,7 +898,7 @@ mod tests {
 
         let stopper = Uuid::from_u128(3);
         for n in 1..=4u128 {
-            let t = record_event_fight(
+            let t = rec(
                 &mut conn,
                 E,
                 stopper,
@@ -775,7 +931,7 @@ mod tests {
             } else {
                 Some(Uuid::from_u128(150))
             };
-            let t = record_event_fight(
+            let t = rec(
                 &mut conn,
                 E,
                 farmer,
@@ -793,7 +949,7 @@ mod tests {
         assert_eq!(account_event_fights(&mut conn, E, farmer).await.unwrap(), 3);
         // A new opponent still counts; an unknown or own-account opponent never.
         assert!(
-            record_event_fight(
+            rec(
                 &mut conn,
                 E,
                 farmer,
@@ -808,7 +964,7 @@ mod tests {
             .is_some()
         );
         assert!(
-            record_event_fight(
+            rec(
                 &mut conn,
                 E,
                 farmer,
@@ -823,7 +979,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            record_event_fight(
+            rec(
                 &mut conn,
                 E,
                 Uuid::from_u128(230),
@@ -854,5 +1010,115 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(gift_lines(&row.item).unwrap().len(), 5);
+    }
+
+    fn ffa() -> &'static ArenaEvent {
+        event_by_id("free-for-all-2026-12-19").unwrap()
+    }
+
+    /// #731: every Saturday 20:00–22:00 UTC from 19 December 2026, weekly; the
+    /// Happy Hour of 28 November is still known; ids and ordinals unique.
+    #[test]
+    fn the_free_for_all_is_every_saturday_20_to_22_utc() {
+        use chrono::{Datelike, Timelike};
+        let e = ffa();
+        assert_eq!(e.opens_at_secs, utc(2026, 12, 19, 20, 0));
+        assert_eq!(e.closes_at_secs, utc(2026, 12, 19, 22, 0));
+        let all: Vec<_> = events().iter().filter(|e| e.prizes).collect();
+        assert_eq!(all.len() as i64, FREE_FOR_ALL_WEEKS);
+        for (i, e) in all.iter().enumerate() {
+            let open = chrono::DateTime::from_timestamp(e.opens_at_secs, 0).unwrap();
+            assert_eq!(open.weekday(), chrono::Weekday::Sat, "{}", e.id);
+            assert_eq!((open.hour(), open.minute()), (20, 0), "{}", e.id);
+            assert_eq!(e.closes_at_secs - e.opens_at_secs, 7_200);
+            assert_eq!(e.id, format!("free-for-all-{}", open.format("%Y-%m-%d")));
+            if i > 0 {
+                assert_eq!(e.opens_at_secs - all[i - 1].opens_at_secs, 7 * 86_400);
+            }
+        }
+        assert_eq!(
+            event_by_id("free-for-all-2026-12-26")
+                .unwrap()
+                .opens_at_secs,
+            utc(2026, 12, 26, 20, 0)
+        );
+        assert_eq!(event_by_id(E.id), Some(&events()[0]));
+        let ids: BTreeSet<_> = events().iter().map(|e| e.id).collect();
+        let ordinals: BTreeSet<_> = events().iter().map(|e| e.ordinal).collect();
+        assert_eq!(ids.len(), events().len());
+        assert_eq!(ordinals.len(), events().len());
+    }
+
+    /// Window edges: a fight paired at 20:00:00 counts, at 22:00:00 not; one
+    /// against the AI never; AI is switched off exactly inside the window.
+    #[test]
+    fn free_for_all_window_edges_and_no_ai() {
+        let e = ffa();
+        assert_eq!(counted_event(e.opens_at_secs - 1, true, true), None);
+        assert_eq!(counted_event(e.opens_at_secs, true, true), Some(e));
+        assert_eq!(counted_event(e.closes_at_secs - 1, true, true), Some(e));
+        assert_eq!(counted_event(e.closes_at_secs, true, true), None);
+        assert_eq!(
+            counted_event(e.opens_at_secs + 60, true, false),
+            None,
+            "AI never counts"
+        );
+        assert_eq!(
+            counted_event(e.opens_at_secs + 60, false, true),
+            None,
+            "unfinished"
+        );
+        assert!(!ai_off_at(e.opens_at_secs - 1));
+        assert!(ai_off_at(e.opens_at_secs));
+        assert!(ai_off_at(e.closes_at_secs - 1));
+        assert!(!ai_off_at(e.closes_at_secs));
+        assert!(ai_off_at(utc(2027, 3, 6, 21, 59)), "a later Saturday");
+        assert!(!ai_off_at(utc(2027, 3, 6, 19, 59)));
+        assert!(!ai_off_at(utc(2027, 3, 7, 20, 30)), "a Sunday");
+    }
+
+    /// 1 Sigil per counted fight from the first; a weapon at 5, 10 and 15 and
+    /// never again; the participation gift (500 Gems, nothing else) at 5.
+    #[test]
+    fn free_for_all_rewards_per_fight() {
+        let e = ffa();
+        let paid: Vec<u64> = (1..=20).map(|n| e.sigils_for_fight(n)).collect();
+        assert_eq!(paid, [1; 20]);
+        let weapons: Vec<(i64, i64)> = (1..=60)
+            .filter_map(|n| e.weapon_due(n).map(|k| (n, k)))
+            .collect();
+        assert_eq!(weapons, [(5, 1), (10, 2), (15, 3)]);
+        let gifts: Vec<i64> = (1..=60).filter(|n| e.participation_due(*n)).collect();
+        assert_eq!(gifts, [5]);
+        let lines = e.participation_gift();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].item_template_id, blades_lib::economy::GEMS);
+        assert_eq!(lines[0].quantity, 500);
+        // The weapons of the last event (HauDrauf #857): Divine Nordic Steel,
+        // three different ones for a player who earns all three.
+        let user = Uuid::from_u128(7);
+        let three: BTreeSet<Uuid> = (1..=3).map(|k| e.weapon_for(user, k).0).collect();
+        assert_eq!(three.len(), 3);
+        for k in 1..=3 {
+            assert!(e.weapon_for(user, k).2.starts_with("Divine Nordic Steel "));
+            assert_eq!(e.weapon_gift(user, k).arcane_tier, Some(2));
+        }
+        // 3 backpack slots kept free; everything waits for the end of the window.
+        assert_eq!(e.gear_rule().limit, GearLimit::KeepFree(3));
+        assert_eq!(e.gift_available_from(), Some(e.closes_at_secs));
+        assert_eq!(E.gift_available_from(), None, "the Happy Hour paid at once");
+        // The Happy Hour's rules are untouched.
+        assert_eq!(E.gear_rule().limit, GearLimit::FillPercent(95));
+        assert_eq!(E.participation_gift().len(), 5);
+    }
+
+    /// Milestones of the Free for All decode back to their own week.
+    #[test]
+    fn free_for_all_milestones_decode_to_their_week() {
+        for e in events().iter().filter(|e| e.prizes).take(10) {
+            for seq in [0, 1, 3, 100, 101] {
+                assert_eq!(event_of_milestone(e.milestone(seq)), Some((e, seq)));
+            }
+        }
     }
 }

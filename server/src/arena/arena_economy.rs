@@ -76,6 +76,9 @@ pub struct MatchEconomyOutcome {
     /// When this fight counts toward an arena event (tracker #526): the second
     /// it was paired, which names the event. `None` for every other fight.
     pub event_paired_at_secs: Option<i64>,
+    /// This fighter's weapon class (1 Light, 2 Versatile, 3 Heavy) when known:
+    /// the Free for All's default weapon of choice is the class used most (#731).
+    pub weapon_class: Option<u8>,
     /// Whether this side FINISHED the fight (won or lost it; did not concede and
     /// was not voided as a no-show). Only a finished fight counts toward the
     /// per-account weapon gift ([`crate::arena::arena_fight_gift`]).
@@ -608,22 +611,25 @@ async fn persist(pool: &DbPool, outcome: &MatchEconomyOutcome) -> Result<(), any
                 {
                     Some(event) => {
                         let (user_id, character_id) = (entry.user_id, entry.id);
-                        let (session, now) = (o.game_session_id, o.completed_at_secs);
-                        let opponent = o.opponent_character_id;
+                        let session = o.game_session_id;
+                        let mut fight = crate::arena::arena_event::CountedFight {
+                            user_id,
+                            character_id,
+                            alt: None,
+                            opponent_character_id: o.opponent_character_id,
+                            game_session_id: session,
+                            now_secs: o.completed_at_secs,
+                            won: o.win,
+                            weapon_class: o.weapon_class.map(i16::from),
+                            name: entry.character.0.name.clone(),
+                        };
                         let counted = conn
                             .transaction::<_, anyhow::Error, _>(|conn| {
                                 async move {
-                                    let alt =
+                                    fight.alt =
                                         arena_fight_gift::live_alt(conn, character_id).await?;
                                     crate::arena::arena_event::record_event_fight(
-                                        conn,
-                                        event,
-                                        user_id,
-                                        character_id,
-                                        alt,
-                                        opponent,
-                                        session,
-                                        now,
+                                        conn, event, &fight,
                                     )
                                     .await
                                 }
@@ -1396,6 +1402,7 @@ mod tests {
             gems: 6,
             sigil: 0,
             event_paired_at_secs: None,
+            weapon_class: None,
             finished_fight: true,
             card_weapon: None,
             trophy_delta: 30,
@@ -1682,6 +1689,7 @@ mod tests {
             gems,
             sigil: 0,
             event_paired_at_secs: None,
+            weapon_class: None,
             finished_fight: gems > 0,
             card_weapon: None,
             trophy_delta: 0,
@@ -1917,6 +1925,7 @@ mod tests {
             gems: 0,
             sigil: 0,
             event_paired_at_secs: None,
+            weapon_class: None,
             finished_fight: true,
             card_weapon: None,
             trophy_delta: if win { 24 } else { -24 },
