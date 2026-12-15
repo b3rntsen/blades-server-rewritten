@@ -2233,8 +2233,11 @@ mod arena_bundle_db_tests {
              server_state JSONB NOT NULL, source_alt_uuid UUID)"
                 .into(),
         ];
-        const UP: &str =
-            include_str!("../../migrations/2026-10-16-000000-0000_add_arena_fight_gifts/up.sql");
+        const UP: &str = concat!(
+            include_str!("../../migrations/2026-10-16-000000-0000_add_arena_fight_gifts/up.sql"),
+            // #731: when a gift becomes claimable.
+            "\nALTER TABLE arena_fight_gifts ADD COLUMN IF NOT EXISTS available_from BIGINT;\n"
+        );
         let sql: String = UP
             .lines()
             .filter(|l| !l.trim_start().starts_with("--"))

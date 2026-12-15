@@ -2622,6 +2622,7 @@ impl MatchInstance {
                     gems: gems as i64,
                     sigil: sigil as i64,
                     event_paired_at_secs: event.map(|_| self.paired_at_secs),
+                    weapon_class: f.loadout.weapon_template.map(|w| w.weapon_class as u8),
                     finished_fight: finish.is_finished(),
                     card_weapon: card_weapon.clone(),
                     trophy_delta: if void_result { 0 } else { trophy_delta },

@@ -707,7 +707,7 @@ mod tests {
         assert!(part_lines(PARTS, &mut rng).is_empty());
         assert!(!is_starter_milestone(0) && !is_starter_milestone(25));
         assert!(!is_starter_milestone(milestone(PARTS)));
-        for e in crate::arena::arena_event::EVENTS {
+        for e in crate::arena::arena_event::events() {
             assert!(!is_starter_milestone(e.milestone(0)));
         }
     }
@@ -820,8 +820,11 @@ mod tests {
             .collect()
     }
 
-    const GIFTS_UP: &str =
-        include_str!("../../migrations/2026-10-16-000000-0000_add_arena_fight_gifts/up.sql");
+    const GIFTS_UP: &str = concat!(
+        include_str!("../../migrations/2026-10-16-000000-0000_add_arena_fight_gifts/up.sql"),
+        // #731: when a gift becomes claimable.
+        "\nALTER TABLE arena_fight_gifts ADD COLUMN IF NOT EXISTS available_from BIGINT;\n"
+    );
     const STARTER_UP: &str =
         include_str!("../../migrations/2026-12-15-170300-0000_d215_starter_pack/up.sql");
 
