@@ -6291,6 +6291,90 @@ mod clone_matching_set {
         }
     }
 
+    /// Champion's Breastplate (#731, d206) "counts as Dragonplate for the Matching
+    /// Set perk": with retail Dragonplate helmet, gauntlets and boots it pays
+    /// Matching Set exactly as the all-retail set. The Hero's Helm (base
+    /// Dragonplate Helmet) counts too, alone and together with the breastplate.
+    #[test]
+    fn champions_breastplate_counts_as_dragonplate_for_matching_set() {
+        use blades_lib::game_data::newblades_content::happy_hour_trophies as hh;
+        let retail = retail_set();
+        for pieces in [
+            [HELMET, hh::CHAMPIONS_BREASTPLATE, GAUNTLETS, BOOTS],
+            [hh::HEROS_HELM, CUIRASS, GAUNTLETS, BOOTS],
+            [hh::HEROS_HELM, hh::CHAMPIONS_BREASTPLATE, GAUNTLETS, BOOTS],
+        ] {
+            let lo = wear(&pieces);
+            assert_eq!(
+                lo.perks.matching_set_armor, retail.perks.matching_set_armor,
+                "{pieces:?}"
+            );
+            assert_eq!(lo.armor_rating, retail.armor_rating, "{pieces:?}");
+        }
+        // CONTROL: the breastplate's LOOK, the retail Enforcer's Breastplate
+        // (armorSet 5), breaks the set: the trophy counts by its base, not its art.
+        let enforcer = wear(&[
+            HELMET,
+            "9a92d6dc-4167-4f65-9541-37abdcdccaa3",
+            GAUNTLETS,
+            BOOTS,
+        ]);
+        assert_eq!(enforcer.perks.matching_set_armor, 0.0);
+    }
+
+    /// The Hero's weapons in hand at Mythical (tempering 10) deal exactly their
+    /// Dragonbone base's damage and block, by the production loadout builder.
+    #[test]
+    fn the_heros_weapons_wield_like_their_dragonbone_bases_at_mythical() {
+        use blades_lib::game_data::newblades_content::happy_hour_trophies as hh;
+        let wield = |template: &str| {
+            super::super::clone_registry_fixture::install();
+            let mut inv = blades_lib::user_data::Loadout::default();
+            let slot = Uuid::from_u128(3000);
+            inv.equipped_items.0.insert(
+                slot,
+                SingleEquippedItem {
+                    id: Uuid::from_u128(3001),
+                    slot,
+                    item: Item {
+                        item_template_id: Uuid::parse_str(template).unwrap(),
+                        tempering_level: 10,
+                        durability: 100.0,
+                        grade: None,
+                        arcane_tier: Some(2),
+                        properties: ItemPropertiesAll::default(),
+                    },
+                },
+            );
+            let inventory = CompleteInventory {
+                backpack: Backpack::default(),
+                loadout: inv,
+                treasury: Treasury::default(),
+                overflow_treasury: Treasury::default(),
+                backpack_version: 1,
+                treasury_version: 0,
+            };
+            let character = CompleteCharacter {
+                level: 10,
+                ..Default::default()
+            };
+            from_character(&character, &inventory)
+        };
+        for (clone, base) in [
+            (hh::HEROS_KNIFE, "03b1e366-3d2a-48b8-99f2-f06be005e207"),
+            (hh::HEROS_CLAYMORE, "dad106ff-62e9-4d23-b7a7-e897b554bd5d"),
+            (hh::HEROS_BLADE, "c4e077d7-2a55-4b4d-a5b8-bcec9121d3d6"),
+        ] {
+            let (c, b) = (wield(clone), wield(base));
+            assert_eq!(c.weapon_template.map(|w| w.uuid), Some(base));
+            assert_eq!(c.weapon.base_by_type, b.weapon.base_by_type, "{clone}");
+            assert_eq!(c.block_rating, b.block_rating, "{clone}");
+            // CONTROL: Mythical is stronger than untempered.
+            let fresh = gamedata::weapon(base).unwrap();
+            assert!(c.weapon.base_by_type[0].1 > fresh.base_damage, "{clone}");
+        }
+    }
+
     /// CONTROL: the same four pieces under template uids the registry does NOT
     /// list are not armour at all, so no set — the clone result above comes from
     /// the registry's base resolution, not from the uid shape or the slots.

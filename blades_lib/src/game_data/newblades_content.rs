@@ -90,6 +90,53 @@ pub struct ItemClone {
     /// Flappety cuirass never left Spawning.)
     #[serde(default)]
     pub show_to_others_as_base: bool,
+    /// The retail item whose LOOK the client pack gives the clone (its mesh /
+    /// icon asset pointer), when that is not the base. Client-side only: the
+    /// server never sends it and every stat still comes from the base. Recorded
+    /// here so the pack build and the server read one definition; validated to be
+    /// a client template of the base's item type.
+    #[serde(default)]
+    pub look_template_id: Option<Uuid>,
+    /// The description the client pack's localization gives the clone.
+    /// Client-side only, like `name`.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The `_requiredLevel` of the clone's client template row, when it differs
+    /// from the base's. Client-side only: the server enforces no equip level, and
+    /// a clone's stats are its base's whatever this says.
+    #[serde(default)]
+    pub required_level: Option<u16>,
+}
+
+/// The Saturday Free-for-All / Happy Hour prizes (tracker #731, decisions d206 +
+/// d221, owner-approved 2026-12-15): clones of Dragonbone-tier templates in the
+/// committed `nb-happy-hour-trophies` entry. Event-only, so nothing grants them
+/// yet. A Happy Hour gift grants one with a gift line
+/// `{"itemTemplateId": HEROS_KNIFE, "quantity": 1, "arcaneTier": 2}`
+/// (`arcaneTier` 2 = the two guaranteed bonus enchantments; see
+/// `server/src/arena/arena_fight_gift.rs`). Never grant one before the client
+/// pack that teaches the template is live for that player.
+pub mod happy_hour_trophies {
+    /// The Hero's Knife: Dragonbone Dagger stats, Witsplinter look.
+    pub const HEROS_KNIFE: &str = "a9481642-c956-5ceb-acc8-ed4a750a77e3";
+    /// The Hero's Claymore: Dragonbone Greatsword stats, Chrysamere look.
+    pub const HEROS_CLAYMORE: &str = "b3d0592d-7fd6-5f2f-9a80-7756e5d450de";
+    /// The Hero's Blade: Dragonbone Longsword stats, Watcher's Blade look.
+    pub const HEROS_BLADE: &str = "81ad6e0a-19e6-5939-8f14-2e7068c45471";
+    /// The Hero's Helm: Dragonplate Helmet stats, Watcher's Helm look.
+    pub const HEROS_HELM: &str = "8e5de5ea-6a95-5055-a849-56c885770ab8";
+    /// Champion's Breastplate: Dragonplate Armor stats, Enforcer's Breastplate look.
+    pub const CHAMPIONS_BREASTPLATE: &str = "18624068-5e2e-5ee1-b7cb-04bf4aac4827";
+    /// All five, in the order above.
+    pub const ALL: [&str; 5] = [
+        HEROS_KNIFE,
+        HEROS_CLAYMORE,
+        HEROS_BLADE,
+        HEROS_HELM,
+        CHAMPIONS_BREASTPLATE,
+    ];
+    /// The Arcane tier a Happy Hour gift line stamps on each of them.
+    pub const ARCANE_TIER: u64 = 2;
 }
 
 static CLONE_BASES: OnceLock<HashMap<Uuid, Uuid>> = OnceLock::new();
@@ -264,6 +311,21 @@ impl NewbladesContent {
                 }
                 if clone.name.trim().is_empty() {
                     return Err(format!("{}: clone {} has no name", c.id, clone.template_id));
+                }
+                if let Some(look) = clone.look_template_id {
+                    let Some(look_item) = game_data.items_template.get(&look) else {
+                        return Err(format!(
+                            "{}: clone {} look {look} is not a client item template",
+                            c.id, clone.template_id
+                        ));
+                    };
+                    let base_type = game_data.items_template[&clone.base_template_id].r#type;
+                    if look_item.r#type != base_type {
+                        return Err(format!(
+                            "{}: clone {} look {look} is item type {}, its base is {base_type}",
+                            c.id, clone.template_id, look_item.r#type
+                        ));
+                    }
                 }
             }
             for (d, groups) in &c.extra_spawn_groups {
@@ -608,5 +670,287 @@ mod tests {
             repair.max_durability(clone, 10),
             repair.max_durability(base, 10)
         );
+    }
+
+    // ---- Happy Hour trophies (#731, d206 + d221) ----
+
+    use super::happy_hour_trophies as hh;
+
+    /// (clone, Dragonbone-tier base, look, name) as the owner approved them.
+    const HAPPY_HOUR: [(&str, &str, &str, &str); 5] = [
+        (
+            hh::HEROS_KNIFE,
+            "03b1e366-3d2a-48b8-99f2-f06be005e207",
+            "3d9627f1-81db-496e-8769-6e545d779fa3",
+            "The Hero's Knife",
+        ),
+        (
+            hh::HEROS_CLAYMORE,
+            "dad106ff-62e9-4d23-b7a7-e897b554bd5d",
+            "be1484e6-c156-47db-bdab-3cf5b75096a0",
+            "The Hero's Claymore",
+        ),
+        (
+            hh::HEROS_BLADE,
+            "c4e077d7-2a55-4b4d-a5b8-bcec9121d3d6",
+            "17760bf8-03a8-44a0-b2a8-73732fe60c3f",
+            "The Hero's Blade",
+        ),
+        (
+            hh::HEROS_HELM,
+            "a7630f30-40c4-4485-afee-eeeb95fb397d",
+            "caba5e87-aac0-4745-b941-3b039fc19822",
+            "The Hero's Helm",
+        ),
+        (
+            hh::CHAMPIONS_BREASTPLATE,
+            DRAGONPLATE_ARMOR,
+            "9a92d6dc-4167-4f65-9541-37abdcdccaa3",
+            "Champion's Breastplate",
+        ),
+    ];
+
+    fn happy_hour_entry() -> ContentEntry {
+        let reg = committed();
+        let mut entries = reg.content.into_iter();
+        entries
+            .find(|c| c.id == "nb-happy-hour-trophies")
+            .expect("the Happy Hour entry is committed")
+    }
+
+    fn u(s: &str) -> Uuid {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn the_five_happy_hour_trophies_load_from_the_static_file() {
+        let entry = happy_hour_entry();
+        assert_eq!(entry.item_clones.len(), 5);
+        let mut gd = parsed();
+        // CONTROL: none of them is a client template before the registry applies.
+        for (clone, ..) in HAPPY_HOUR {
+            assert!(!gd.items_template.contains_key(&u(clone)), "{clone}");
+        }
+        committed()
+            .apply(&mut gd)
+            .expect("committed registry applies");
+        let bases = committed().clone_bases();
+        for (clone, base, look, name) in HAPPY_HOUR {
+            let def = entry
+                .item_clones
+                .iter()
+                .find(|k| k.template_id == u(clone))
+                .unwrap_or_else(|| panic!("{name} ({clone}) is in the file"));
+            assert_eq!(def.base_template_id, u(base), "{name}");
+            assert_eq!(def.look_template_id, Some(u(look)), "{name}");
+            assert_eq!(def.name, name);
+            assert_eq!(def.required_level, Some(10), "{name}: level 10");
+            assert!(
+                def.description.as_deref().is_some_and(|d| d.len() > 40),
+                "{name}"
+            );
+            assert_eq!(bases.get(&u(clone)), Some(&u(base)), "{name}");
+            assert_eq!(gd.items_template[&u(clone)].name, name);
+            assert_eq!(
+                gd.items_template[&u(clone)].r#type,
+                gd.items_template[&u(base)].r#type,
+                "{name} has its base's item type"
+            );
+            assert!(crate::features::gifts::is_gear_line(
+                u(clone),
+                &gd.items_template
+            ));
+        }
+        assert_eq!(hh::ALL, HAPPY_HOUR.map(|(c, ..)| c));
+    }
+
+    /// Every look is a retail item of the same item type as the base, so the pack
+    /// only re-points a copied row at art every client already has.
+    #[test]
+    fn a_look_of_another_item_type_is_refused() {
+        // Watcher's Helm (armour) as the look of a Dragonbone Dagger (weapon).
+        let reg: NewbladesContent = serde_json::from_str(&format!(
+            r#"{{"prefix":"Newblades:","content":[{{"id":"nb-t","status":"t","itemClones":[{{
+                "templateId":"c10e5e70-0000-4000-8000-0000000000b1",
+                "baseTemplateId":"03b1e366-3d2a-48b8-99f2-f06be005e207",
+                "lookTemplateId":"caba5e87-aac0-4745-b941-3b039fc19822","name":"x"}}]}}]}}"#
+        ))
+        .unwrap();
+        assert!(reg.validate(&parsed()).unwrap_err().contains("item type"));
+        // CONTROL: Witsplinter (a weapon) as the look passes.
+        let ok: NewbladesContent = serde_json::from_str(
+            r#"{"prefix":"Newblades:","content":[{"id":"nb-t","status":"t","itemClones":[{
+                "templateId":"c10e5e70-0000-4000-8000-0000000000b1",
+                "baseTemplateId":"03b1e366-3d2a-48b8-99f2-f06be005e207",
+                "lookTemplateId":"3d9627f1-81db-496e-8769-6e545d779fa3","name":"x"}]}]}"#,
+        )
+        .unwrap();
+        ok.validate(&parsed()).expect("same-type look is valid");
+        let unknown: NewbladesContent = serde_json::from_str(
+            r#"{"prefix":"Newblades:","content":[{"id":"nb-t","status":"t","itemClones":[{
+                "templateId":"c10e5e70-0000-4000-8000-0000000000b1",
+                "baseTemplateId":"03b1e366-3d2a-48b8-99f2-f06be005e207",
+                "lookTemplateId":"00000000-0000-4000-8000-0000000000ff","name":"x"}]}]}"#,
+        )
+        .unwrap();
+        assert!(unknown.validate(&parsed()).unwrap_err().contains("look"));
+    }
+
+    /// Event-only: no file the server draws loot, shop stock, chest contents,
+    /// rewards or gifts from names any of the five. The registry is the one file
+    /// allowed to. CONTROL: the scan does find the bases (retail gear that drops).
+    #[test]
+    fn no_loot_shop_chest_or_reward_source_lists_a_happy_hour_trophy() {
+        let roots = [
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../server/src"),
+        ];
+        let mut scanned = 0;
+        let mut base_hits = 0;
+        let mut stack: Vec<std::path::PathBuf> = roots.iter().map(Into::into).collect();
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|x| x.to_str()) != Some("json")
+                    || path.file_name().and_then(|x| x.to_str()) == Some("newblades_content.json")
+                {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                scanned += 1;
+                for (clone, base, _, name) in HAPPY_HOUR {
+                    assert!(
+                        !text.contains(clone),
+                        "{name} ({clone}) is listed in {path:?}"
+                    );
+                    if text.contains(base) {
+                        base_hits += 1;
+                    }
+                }
+            }
+        }
+        assert!(scanned > 50, "scanned {scanned} json files");
+        assert!(base_hits > 0, "CONTROL: the scan finds the retail bases");
+    }
+
+    fn repair() -> crate::features::repair::RepairData {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static/");
+        crate::features::repair::RepairData::from_json(
+            &serde_json::from_str(
+                &std::fs::read_to_string(format!("{dir}item_durability.json")).unwrap(),
+            )
+            .unwrap(),
+            &serde_json::from_str(
+                &std::fs::read_to_string(format!("{dir}repair_costs.json")).unwrap(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Improvable to Mythical (tempering level 10): the base's retail Tempering
+    /// recipe has all ten levels (the client row copies the base's recipe pointer,
+    /// and `craft.rs` charges by recipe id), and the clone's condition after every
+    /// temper is its base's.
+    #[test]
+    fn every_happy_hour_trophy_tempers_to_mythical_like_its_base() {
+        install_clone_bases(committed().clone_bases());
+        let repair = repair();
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../tempering_inputs.json")).unwrap();
+        for (clone, base, _, name) in HAPPY_HOUR {
+            let (recipe_id, _) = raw["recipes"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, r)| r["inputItemType"] == base)
+                .unwrap_or_else(|| panic!("{name}: its base has a Tempering recipe"));
+            let recipe_id = u(recipe_id);
+            assert!(
+                crate::features::tempering_inputs::inputs_for(&recipe_id, 10).is_some(),
+                "{name}"
+            );
+            assert!(
+                crate::features::tempering_inputs::inputs_for(&recipe_id, 11).is_none(),
+                "{name}"
+            );
+            for level in 0..=10 {
+                let b = repair.max_durability(u(base), level);
+                assert!(b.is_some(), "{name}: base durability at {level}");
+                assert_eq!(
+                    repair.max_durability(u(clone), level),
+                    b,
+                    "{name} at {level}"
+                );
+            }
+        }
+        // Dragonbone tier: the cuirass is Dragonplate's 325 new.
+        assert_eq!(
+            repair.max_durability(u(hh::CHAMPIONS_BREASTPLATE), 0),
+            Some(325.0)
+        );
+    }
+
+    /// Enchantable with two guaranteed bonus enchantments: each clone draws from
+    /// its base's secondary table, and Arcane II (what a Happy Hour gift line
+    /// stamps) is exactly two secondaries.
+    #[test]
+    fn every_happy_hour_trophy_is_enchantable_at_arcane_two() {
+        install_clone_bases(committed().clone_bases());
+        let e: crate::static_data::EnchantingData =
+            serde_json::from_str(include_str!("../../../deploy/static/enchanting.json")).unwrap();
+        assert_eq!(hh::ARCANE_TIER, 2);
+        assert_eq!(
+            e.arcane_tier_count_odds[&hh::ARCANE_TIER],
+            vec![0.0, 0.0, 1.0]
+        );
+        for (clone, base, _, name) in HAPPY_HOUR {
+            let t = e
+                .table_for(&u(clone))
+                .unwrap_or_else(|| panic!("{name} has a table"));
+            assert!(
+                std::ptr::eq(t, e.table_for(&u(base)).unwrap()),
+                "{name}: the base's table"
+            );
+            assert!(
+                t.properties.len() >= 2,
+                "{name}: room for two distinct secondaries"
+            );
+        }
+        // CONTROL: an unregistered uid has no table.
+        assert!(
+            e.table_for(&u("c10e5e70-0000-4000-8000-0000000000ee"))
+                .is_none()
+        );
+    }
+
+    /// The grant a Happy Hour gift will make: one gear instance per line, new, at
+    /// the base's full durability, carrying Arcane II and no enchantment.
+    #[test]
+    fn a_happy_hour_gift_line_grants_a_blank_arcane_two_instance() {
+        install_clone_bases(committed().clone_bases());
+        let repair = repair();
+        for (clone, base, _, name) in HAPPY_HOUR {
+            let line: crate::static_data::GiftItem = serde_json::from_value(serde_json::json!({
+                "itemTemplateId": clone, "quantity": 1, "arcaneTier": hh::ARCANE_TIER
+            }))
+            .unwrap();
+            let got = crate::features::gifts::gear_instance(&line, &repair);
+            assert_eq!(got.item.item_template_id, u(clone), "{name}");
+            assert_eq!(got.item.arcane_tier, Some(2), "{name}");
+            assert_eq!(got.item.tempering_level, 0);
+            assert!(got.item.properties.enchanting.is_empty());
+            assert_eq!(
+                Some(got.item.durability),
+                repair.max_durability(u(base), 0),
+                "{name}"
+            );
+        }
     }
 }

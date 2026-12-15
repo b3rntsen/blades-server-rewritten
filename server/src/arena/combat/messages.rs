@@ -4222,8 +4222,8 @@ mod clone_shown_as_base_tests {
             "the shipped content declares this clone of this base"
         );
         assert!(
-            reg.shown_as_base().is_empty(),
-            "no shipped clone is flagged"
+            !reg.shown_as_base().contains_key(CLONE),
+            "the shipped cuirass is not flagged"
         );
         let flagged: nc::NewbladesContent = serde_json::from_str(&format!(
             r#"{{"content":[{{"id":"t","status":"live","itemClones":[{{"templateId":"{CLONE}","baseTemplateId":"{BASE}","name":"x","showToOthersAsBase":true}}]}}]}}"#
@@ -4259,13 +4259,77 @@ mod clone_shown_as_base_tests {
     /// opponent sees the actual cuirass, byte for byte.
     #[test]
     fn the_op54_profile_with_shipped_data_carries_the_clone() {
-        let reg = shipped();
-        nc::install_clone_bases(reg.clone_bases());
-        nc::install_shown_as_base(reg.shown_as_base());
+        // The shared fixture (committed registry + test-only clones, through the
+        // production loader): the switches are process-wide and first-call-wins,
+        // so installing the shipped file alone here would starve the other clone
+        // tests of their test-only clones.
+        super::super::clone_registry_fixture::install();
         let eq = equipped_with_cuirass();
         let frame = player_profile(568, &eq, r#"{"id":"x","name":"Flappety"}"#, true);
         let nd = arena_proto::parse_netdata(&frame[2..]);
         assert_eq!(nd.string(4), Some(eq.as_str()));
+    }
+
+    /// The Happy Hour trophies (#731) ship flagged: until the packs that teach
+    /// them are live on every platform, an opponent's op54 carries each one's
+    /// retail Dragonbone-tier base, which every client knows, and never the clone.
+    #[test]
+    fn the_happy_hour_trophies_reach_opponents_as_their_bases() {
+        use blades_lib::game_data::newblades_content::happy_hour_trophies as hh;
+        let reg = shipped();
+        let flagged = reg.shown_as_base();
+        let bases = [
+            (hh::HEROS_KNIFE, "03b1e366-3d2a-48b8-99f2-f06be005e207"),
+            (hh::HEROS_CLAYMORE, "dad106ff-62e9-4d23-b7a7-e897b554bd5d"),
+            (hh::HEROS_BLADE, "c4e077d7-2a55-4b4d-a5b8-bcec9121d3d6"),
+            (hh::HEROS_HELM, "a7630f30-40c4-4485-afee-eeeb95fb397d"),
+            (hh::CHAMPIONS_BREASTPLATE, BASE),
+        ];
+        for (clone, base) in bases {
+            assert_eq!(
+                flagged.get(clone).map(String::as_str),
+                Some(base),
+                "{clone}"
+            );
+        }
+        // The real op54 builder with the process-wide switches (installed from
+        // the shipped file, as at startup).
+        // The shared fixture (committed registry + test-only clones, through the
+        // production loader): the switches are process-wide and first-call-wins,
+        // so installing the shipped file alone here would starve the other clone
+        // tests of their test-only clones.
+        super::super::clone_registry_fixture::install();
+        let items: Vec<String> = bases
+            .iter()
+            .enumerate()
+            .map(|(i, (clone, _))| {
+                format!(
+                    r#""00000000-0000-4000-8000-00000000000{i}":{{"id":"11111111-1111-4111-8111-11111111111{i}","itemTemplateId":"{clone}","temperingLevel":10,"durability":650.0,"properties":{{}},"arcaneTier":2,"slot":"00000000-0000-4000-8000-00000000000{i}"}}"#
+                )
+            })
+            .collect();
+        let eq = format!(r#"{{"equippedItems":{{{}}}}}"#, items.join(","));
+        let frame = player_profile(568, &eq, r#"{"id":"x","name":"Arwald"}"#, false);
+        let nd = arena_proto::parse_netdata(&frame[2..]);
+        let sent = nd.string(4).unwrap();
+        for (clone, base) in bases {
+            assert!(
+                !sent.contains(clone),
+                "{clone} leaked to the opponent: {sent}"
+            );
+            assert!(sent.contains(base), "{base} missing: {sent}");
+        }
+        // The owner's own results card keeps every clone.
+        let rj = results_json(
+            "30581f3e-75f5-41cf-a309-653f9802b56b",
+            r#"{"id":"30581f3e-75f5-41cf-a309-653f9802b56b","name":"Arwald"}"#,
+            &eq,
+            &MatchEndReward::default(),
+            0,
+        );
+        for (clone, _) in bases {
+            assert!(rj.contains(clone), "owner lost {clone}");
+        }
     }
 
     /// The owner's own op49 card re-syncs their inventory loadout from the same
