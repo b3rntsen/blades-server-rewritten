@@ -1216,6 +1216,27 @@ pub fn on_c2s_input(
         let acts_through = input::parse_execute_ability(user_data)
             .is_some_and(|ea| performable_while_staggered(&ea.ability_uuid));
         if !acts_through {
+            // Report #836: an attack press made during the stun is HELD, not dropped,
+            // exactly as during a maneuver (#562). Retail, s615/s616: a press made
+            // while Staggered and still held when the stun ran out got the op51
+            // remove, Idle (39) and then Charging (45) with no new press, and its
+            // release swung (52). Dropping it lost the release ("UP with no recorded
+            // press"), so the first swing after a stun never happened.
+            if let Some(act) =
+                parse_input_activate(user_data).filter(|a| a.block_zone != Some(true))
+            {
+                combat.fighters[sender].attack_resume_pending = act.held;
+                if act.held {
+                    info!(
+                        "combat attack_input: gsid={} input=player slot={sender} actor={} outcome=held_through_stagger staggered_ms={}",
+                        combat.game_session_id,
+                        combat.fighters[sender].loadout.display_name,
+                        combat.fighters[sender]
+                            .staggered_until
+                            .map_or(0, |t| t.saturating_duration_since(now).as_millis()),
+                    );
+                }
+            }
             if let Some(act) = parse_input_activate(user_data).filter(|a| !a.held) {
                 info!(
                     "combat attack_input: gsid={} input=player slot={sender} actor={} outcome=staggered block_zone={:?} client_charge={:?} staggered_ms={}",
@@ -5733,7 +5754,7 @@ fn resume_held_attacks(combat: &mut MatchCombat, now: Instant) {
         }
         if let Some(at) = resume_held_attack(&mut combat.fighters[slot], now) {
             info!(
-                "combat attack_input: gsid={} input=player slot={slot} actor={} outcome=resumed_after_maneuver_lock late_ms={:.1}",
+                "combat attack_input: gsid={} input=player slot={slot} actor={} outcome=resumed_after_lock late_ms={:.1}",
                 combat.game_session_id,
                 combat.fighters[slot].loadout.display_name,
                 now.saturating_duration_since(at).as_secs_f32() * 1000.0,
@@ -5748,13 +5769,15 @@ fn resume_held_attacks(combat: &mut MatchCombat, now: Instant) {
 /// maneuver's end) when it began.
 fn resume_held_attack(f: &mut super::state::Fighter, now: Instant) -> Option<Instant> {
     use super::state::ActorStateType;
-    if !f.attack_resume_pending || f.maneuver_active(now) {
+    // Still locked: keep the press pending. A press held through a maneuver that
+    // ends INTO a stagger, or through a stagger itself, charges when the lock is
+    // gone (report #836).
+    if !f.attack_resume_pending || f.maneuver_active(now) || f.is_staggered(now) {
         return None;
     }
     f.attack_resume_pending = false;
     if f.is_dead()
         || f.is_paralyzed()
-        || f.is_staggered(now)
         || matches!(
             f.actor_state(),
             ActorStateType::Blocking | ActorStateType::Charging
@@ -5769,6 +5792,7 @@ fn resume_held_attack(f: &mut super::state::Fighter, now: Instant) -> Option<Ins
         .iter()
         .filter(|e| e.is_maneuver && e.until <= now)
         .map(|e| e.until)
+        .chain(f.last_stagger_end.filter(|t| *t <= now))
         .max()
         .unwrap_or(now);
     f.charge_press_at = Some(ended);
@@ -10857,6 +10881,66 @@ mod tests {
             assert!(
                 c.fighters[1].health < hp_after_bash,
                 "the first swing after the skill must land"
+            );
+        }
+    }
+
+    /// Report #836: "the first hit after exiting the stun misses". A press made during
+    /// a high-block stun and still held when it runs out must start its charge at the
+    /// stun's end, and the release must swing. Retail (s615/s616): op51 remove → 39 Idle
+    /// → 45 Charging with no new press, then the release's 52. We dropped the press, so
+    /// the release had "no recorded press" and the swing never happened. A press let go
+    /// during the stun still does nothing.
+    #[test]
+    fn report_836_an_attack_held_through_a_stun_swings_after_it() {
+        use super::phase4_tests::make_act_frame;
+        for release_inside in [false, true] {
+            let now = Instant::now();
+            let mut c = make_live_combat(now);
+            let _ = on_tick(&mut c, now, false);
+            assert!(c.fighters[0].apply_stagger_for(now, 2.5));
+            let end = c.fighters[0].staggered_until.expect("staggered");
+            let hp = c.fighters[1].health;
+            let press = end - Duration::from_millis(500);
+            on_c2s_input(&mut c, 0, &make_act_frame(true, 0.0, false), press);
+            assert!(
+                c.fighters[0].is_staggered(press),
+                "precondition: inside the stun"
+            );
+            if release_inside {
+                on_c2s_input(
+                    &mut c,
+                    0,
+                    &make_act_frame(false, 0.2, false),
+                    press + Duration::from_millis(200),
+                );
+            }
+            let mut t = press;
+            while t < end + Duration::from_millis(40) {
+                t += Duration::from_millis(20);
+                let _ = on_tick(&mut c, t, false);
+            }
+            if release_inside {
+                assert_ne!(c.fighters[0].actor_state(), ActorStateType::Charging);
+                assert!(!c.fighters[0].attack_resume_pending);
+                continue;
+            }
+            assert_eq!(
+                c.fighters[0].actor_state(),
+                ActorStateType::Charging,
+                "the held press starts its charge when the stun ends"
+            );
+            assert_eq!(
+                c.fighters[0].charge_press_at,
+                Some(end),
+                "the hold is timed from the stun's end"
+            );
+            let release = t + Duration::from_millis(400);
+            on_c2s_input(&mut c, 0, &make_act_frame(false, 0.7, false), release);
+            let _ = on_tick(&mut c, release + Duration::from_millis(200), false);
+            assert!(
+                c.fighters[1].health < hp,
+                "the first swing after the stun must land"
             );
         }
     }

@@ -324,6 +324,10 @@ async fn main() -> Result<()> {
             authored_announcements::ensure_table(&db_pool).await;
             // Guild exchange requests are keyed by alt (#667); same reason.
             guild::ensure_exchange_alt_column(&db_pool).await;
+            // An alt labelled in place keeps its board entries (#832).
+            guild::ensure_alt_key_learnt_trigger(&db_pool).await;
+            // Join requests are keyed by alt (#832); same reason.
+            guild::ensure_applications_by_alt(&db_pool).await;
             // The durable per-day activity record (player-analysis dashboard).
             player_activity::ensure_table(&db_pool).await;
 
@@ -867,6 +871,8 @@ async fn main() -> Result<()> {
                     .service(arena::fight_ai::set_fight_ai_route)
                     .service(arena::hide_guffaw::get_hide_guffaw_route)
                     .service(arena::hide_guffaw::set_hide_guffaw_route)
+                    .service(arena::weapon_gift_classes::get_weapon_gift_classes_route)
+                    .service(arena::weapon_gift_classes::set_weapon_gift_classes_route)
                     .service(arena::quick_ai::get_quick_ai_route)
                     .service(arena::quick_ai::set_quick_ai_route)
                     .service(arena::gear_calc::gear_calc_catalogue)

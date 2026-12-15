@@ -1315,6 +1315,11 @@ pub struct Loadout {
     /// show the every-25th-fight weapon (#390/#391, #401). `None` when unknown —
     /// bots, the starter loadout, or a failed read — and then the card shows none.
     pub account_arena_fights: Option<i64>,
+    /// The weapon classes the account ticked for the every-25th-fight weapon
+    /// (#660, [`crate::arena::weapon_gift_classes`]), read at queue time when
+    /// this fight is due the weapon on the card. Default all three: bots, the
+    /// starter loadout, a failed read, or a player who never changed it.
+    pub weapon_gift_classes: crate::arena::weapon_gift_classes::WeaponGiftClasses,
     /// The fighter is a developer's device-locked alt (`crate::dev_alt_lock`):
     /// its account is a lock child. Set only by `matchmaker::mark_loadout_as_test`
     /// from the ACCOUNT, never from the name; read through
@@ -2117,6 +2122,10 @@ pub struct Fighter {
     /// An attack press arrived during a maneuver and has not been released: its charge
     /// begins when the maneuver ends (tracker #562; `resolve::resume_held_attack`).
     pub attack_resume_pending: bool,
+    /// When this fighter's last stagger ran out (report #836). An attack press held
+    /// through a stagger begins its charge here, as one held through a maneuver
+    /// begins at the maneuver's end (`resolve::resume_held_attack`).
+    pub last_stagger_end: Option<Instant>,
     /// Report #689: an attack press arrived during the fighter's own swing, before the
     /// client's Recovery gate (`recoveryToComboTime`, or `recoveryToNeutralTime` on
     /// the same side). The client holds such a press and enters Charging only when
@@ -2592,12 +2601,14 @@ impl Fighter {
     /// match-start loadout. Three fields are match state rather than character state and
     /// are carried over: the RMS request index the match-end card echoes, the
     /// hide-helmet flag the client set in this match (op61), and the account's
-    /// pre-match fight count the card's weapon gift is decided on.
+    /// pre-match fight count the card's weapon gift is decided on (with the weapon
+    /// classes it draws from, #660).
     pub fn adopt_between_rounds_loadout(&mut self, mut next: Loadout) {
         next.current_request_index = self.loadout.current_request_index;
         next.hide_helmet = self.loadout.hide_helmet;
         // Read at queue time, not off the character row: the rebuilt loadout has none.
         next.account_arena_fights = self.loadout.account_arena_fights;
+        next.weapon_gift_classes = self.loadout.weapon_gift_classes;
         // A developer's (TST) fighter stays one for the whole match.
         if self.loadout.dev_test {
             crate::arena::matchmaker::mark_loadout_as_test(&mut next);
@@ -2704,6 +2715,7 @@ impl Fighter {
             guard_resume_pending: false,
             guard_gate_pending: false,
             attack_resume_pending: false,
+            last_stagger_end: None,
             charge_gate_pending: false,
             attack_released_at: None,
             charge_gate_pressed_at: None,
@@ -3437,6 +3449,7 @@ impl Fighter {
         if let Some(t) = self.staggered_until {
             if now >= t {
                 self.staggered_until = None;
+                self.last_stagger_end = Some(t);
                 // The weakness ends with the stagger that produced it.
                 self.weakness_rating = 0.0;
                 if self.actor_state == ActorStateType::Staggered {
