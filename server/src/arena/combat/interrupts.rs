@@ -776,14 +776,15 @@ mod tests {
         let mut c = combat(t0, 0);
         cast(&mut c, 0, "Fireball", AbilityTag::Damage, t0);
         assert_eq!(
-            count(&resolve::land_due_impacts(&mut c, t0 + secs(0.89)), 50),
+            count(&resolve::land_due_impacts(&mut c, t0 + secs(1.05)), 50),
             0
         );
-        let out = resolve::land_due_impacts(&mut c, t0 + secs(0.91));
+        // 0.9 s channel + 0.16 s flight (2.4 m at speed 15), report #863.
+        let out = resolve::land_due_impacts(&mut c, t0 + secs(1.07));
         assert_eq!(
             hits_on(&c, &out, 1),
             1,
-            "Fireball lands after its 0.9 s channel"
+            "Fireball lands after its 0.9 s channel and 0.16 s flight"
         );
         assert!(op59s(&out).is_empty());
     }
@@ -797,7 +798,7 @@ mod tests {
         c.fighters[1].apply_stagger_for(t0 + secs(0.3), 1.5);
         let out = drain_state_changes(&mut c, t0 + secs(0.3));
         assert!(op59s(&out).is_empty());
-        let out = resolve::land_due_impacts(&mut c, t0 + secs(0.95));
+        let out = resolve::land_due_impacts(&mut c, t0 + secs(1.1));
         assert_eq!(hits_on(&c, &out, 1), 1);
     }
 
@@ -962,6 +963,8 @@ mod tests {
 
     /// Ice Spike's 1.12 s wind-up (`_channelDuration`, every rank).
     const ICE_SPIKE_WIND_UP: f32 = 1.12;
+    /// 2.4 m at projectileSpeed 10 (report #863).
+    const ICE_SPIKE_FLIGHT: f32 = 0.24;
 
     /// s503 f3509774: the caster pressed attack 448 ms into Ice Spike. op59
     /// (selfInterrupt) for Ice Spike to both viewers; the spike never lands; the cost
@@ -1062,7 +1065,8 @@ mod tests {
                 op59s(&out).is_empty(),
                 "nothing to interrupt after the wind-up"
             );
-            let out = resolve::land_due_impacts(&mut c, at);
+            // The spike is in flight for 0.24 s after the wind-up (#863).
+            let out = resolve::land_due_impacts(&mut c, at + secs(ICE_SPIKE_FLIGHT));
             assert_eq!(
                 hits_on(&c, &out, 1),
                 1,
