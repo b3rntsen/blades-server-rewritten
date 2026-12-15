@@ -33,6 +33,9 @@ use actix_web::{
     post,
     web::{self, Json},
 };
+// GEMS is only named by the tests since #847 (gem payment goes through
+// `missing_resources`).
+#[cfg_attr(not(test), allow(unused_imports))]
 use blades_lib::economy::{GEMS, GOLD};
 use blades_lib::user_data::{
     CompleteCharacter, CompleteCharacterWithIdWithoutData, CompleteInventory,
@@ -743,10 +746,18 @@ fn remaining_construction_ms(town: &Value, building_id: Uuid, now: u64) -> i64 {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Charge one building operation's cost. Two-phase (verify-then-debit) so a
-/// partially-affordable cost never leaves the wallet/backpack half-charged. When
-/// `gems_payment`, the gold portion is billed in GEMS instead (materials are still
-/// consumed — retail gems buy the timer, not the raw materials, but the reported
-/// flow only sends `gemsPayment` to swap the currency; we keep materials real).
+/// partially-affordable cost never leaves the wallet/backpack half-charged.
+///
+/// `gems_payment` is retail's "spend gems on the missing resources" (tracker
+/// #847): the player's own gold and materials are used first and ONLY the
+/// shortfall is bought with gems, priced per unit by the client's
+/// `IngredientValueTable` — the same rule crafting uses
+/// ([`blades_lib::economy::missing_resources`]). Retail's gem-paid upgrades
+/// prove it, e.g. capture 81496 (Alchemist level 2 = 5 780 + 100 style gold,
+/// 93/78/59 materials, 31 of the first held): gold −5 880, the 31 used up, the
+/// other two taken in full, gems −62 = the 62 missing units at 1 gem each.
+/// We used to bill the whole GOLD price in gems and still demand every
+/// material, so a player short of materials could never upgrade with gems.
 fn charge_cost(
     cost: &LevelCost,
     gems_payment: bool,
@@ -754,7 +765,27 @@ fn charge_cost(
     inventory: &mut blades_lib::user_data::CompleteInventory,
     tracker: &mut InventoryChangeTracker,
 ) -> Result<(), BladeApiError> {
-    let currency = if gems_payment { GEMS } else { GOLD };
+    if gems_payment {
+        let mut inputs = Vec::with_capacity(cost.materials.len() + 1);
+        inputs.push((GOLD, cost.gold));
+        inputs.extend(cost.materials.iter().copied());
+        blades_lib::economy::missing_resources::pay_inputs_with_gems(
+            &inputs, wallet, inventory, tracker,
+        )
+        .map_err(|e| match e {
+            // Same envelopes as the gold path: 4 = currency, 5 = material.
+            blades_lib::economy::EconomyError::InsufficientStackable { .. } => {
+                BladeApiError::new(StatusCode::BAD_REQUEST, TOWN_SERVICE_ID, 5)
+            }
+            _ => BladeApiError::new(StatusCode::BAD_REQUEST, TOWN_SERVICE_ID, 4),
+        })?;
+        if !cost.materials.is_empty() {
+            inventory.backpack_version += 1;
+        }
+        return Ok(());
+    }
+
+    let currency = GOLD;
 
     // Phase 1: verify affordability (no mutation) so we fail cleanly.
     if wallet.balance(currency) < cost.gold {
@@ -3691,6 +3722,127 @@ mod tests {
         // Neither gold nor materials consumed (phase-1 check failed first).
         assert_eq!(wallet.balance(GOLD), 10_000);
         assert_eq!(inv.backpack.stackable_items.count(lumber), 5);
+    }
+
+    // ── gemsPayment: buy only the shortfall (tracker #847) ──────────────────
+    // Real ids and numbers from retail capture 81496 / 81499 (AlchemistShop,
+    // style aa133662, levels 2 and 3). Gems 1/unit for the first two materials,
+    // 2/unit for the third, 0.015/gold (`ingredient_values.json`).
+    const MAT_A: &str = "e7193116-d761-479b-8a20-5633737977f5";
+    const MAT_B: &str = "fd67bbc6-20f4-44a3-9614-28265ebb8c67";
+    const MAT_C: &str = "42d91529-c88b-4c5b-815b-b55508b4e7ef";
+
+    fn alchemist_cost(gold: u64, a: u64, b: u64, c: u64) -> LevelCost {
+        LevelCost {
+            gold,
+            construction_time_ms: 0,
+            materials: vec![
+                (Uuid::parse_str(MAT_A).unwrap(), a),
+                (Uuid::parse_str(MAT_B).unwrap(), b),
+                (Uuid::parse_str(MAT_C).unwrap(), c),
+            ],
+            require_town_level: 0,
+            prestige: 0,
+            max_level: 9,
+        }
+    }
+
+    #[test]
+    fn gems_payment_matches_retail_capture_81496() {
+        let (a, b, c) = (
+            Uuid::parse_str(MAT_A).unwrap(),
+            Uuid::parse_str(MAT_B).unwrap(),
+            Uuid::parse_str(MAT_C).unwrap(),
+        );
+        let cost = alchemist_cost(5_880, 93, 78, 59);
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(GOLD, 314_568);
+        wallet.credit(GEMS, 48_415);
+        let mut inv = empty_inventory();
+        inv.backpack.stackable_items.add(a, 31);
+        inv.backpack.stackable_items.add(b, 389);
+        inv.backpack.stackable_items.add(c, 675);
+        let mut tracker = InventoryChangeTracker::default();
+
+        charge_cost(&cost, true, &mut wallet, &mut inv, &mut tracker).unwrap();
+
+        // Retail's response: gold 308 688, gems 48 353, A used up, B 311, C 616.
+        assert_eq!(wallet.balance(GOLD), 308_688);
+        assert_eq!(wallet.balance(GEMS), 48_353);
+        assert_eq!(inv.backpack.stackable_items.count(a), 0);
+        assert_eq!(inv.backpack.stackable_items.count(b), 311);
+        assert_eq!(inv.backpack.stackable_items.count(c), 616);
+        assert_eq!(inv.backpack_version, 2);
+    }
+
+    #[test]
+    fn gems_payment_matches_retail_capture_81499_none_held() {
+        let (b, c) = (
+            Uuid::parse_str(MAT_B).unwrap(),
+            Uuid::parse_str(MAT_C).unwrap(),
+        );
+        let cost = alchemist_cost(9_925, 126, 105, 80);
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(GOLD, 308_688);
+        wallet.credit(GEMS, 48_343);
+        let mut inv = empty_inventory();
+        inv.backpack.stackable_items.add(b, 311);
+        inv.backpack.stackable_items.add(c, 616);
+        let mut tracker = InventoryChangeTracker::default();
+
+        charge_cost(&cost, true, &mut wallet, &mut inv, &mut tracker).unwrap();
+
+        // Retail: gold 298 763, gems 48 217 (126 missing A at 1 gem), B 206, C 536.
+        assert_eq!(wallet.balance(GOLD), 298_763);
+        assert_eq!(wallet.balance(GEMS), 48_217);
+        assert_eq!(inv.backpack.stackable_items.count(b), 206);
+        assert_eq!(inv.backpack.stackable_items.count(c), 536);
+    }
+
+    /// The #847 shape: millions of gold, a few hundred gems, a material short.
+    /// The old code billed the 15 360 GOLD price in gems and refused.
+    #[test]
+    fn gems_payment_with_plenty_of_gold_buys_only_the_missing_material() {
+        let (a, b, c) = (
+            Uuid::parse_str(MAT_A).unwrap(),
+            Uuid::parse_str(MAT_B).unwrap(),
+            Uuid::parse_str(MAT_C).unwrap(),
+        );
+        let cost = alchemist_cost(15_360, 118, 98, 73);
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(GOLD, 3_382_093);
+        wallet.credit(GEMS, 306);
+        let mut inv = empty_inventory();
+        inv.backpack.stackable_items.add(a, 100); // 18 short
+        inv.backpack.stackable_items.add(b, 98);
+        inv.backpack.stackable_items.add(c, 73);
+        let mut tracker = InventoryChangeTracker::default();
+
+        charge_cost(&cost, true, &mut wallet, &mut inv, &mut tracker).unwrap();
+
+        assert_eq!(wallet.balance(GOLD), 3_382_093 - 15_360);
+        assert_eq!(wallet.balance(GEMS), 306 - 18);
+        assert_eq!(inv.backpack.stackable_items.count(a), 0);
+    }
+
+    #[test]
+    fn gems_payment_short_of_gems_refuses_and_moves_nothing() {
+        let a = Uuid::parse_str(MAT_A).unwrap();
+        let cost = alchemist_cost(100, 500, 0, 0);
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(GOLD, 1_000);
+        wallet.credit(GEMS, 10);
+        let mut inv = empty_inventory();
+        inv.backpack.stackable_items.add(a, 5); // 495 missing = 495 gems
+        let mut tracker = InventoryChangeTracker::default();
+
+        let err = charge_cost(&cost, true, &mut wallet, &mut inv, &mut tracker);
+
+        assert!(err.is_err());
+        assert_eq!(wallet.balance(GOLD), 1_000);
+        assert_eq!(wallet.balance(GEMS), 10);
+        assert_eq!(inv.backpack.stackable_items.count(a), 5);
+        assert_eq!(inv.backpack_version, 1);
     }
 
     #[test]
