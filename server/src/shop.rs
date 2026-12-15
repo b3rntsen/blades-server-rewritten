@@ -244,6 +244,10 @@ pub(crate) fn window_for(
         if !bundles.is_empty() {
             window.template_id = type_id;
             window.bundles = bundles.into_iter().map(|b| (b.id, b.quantity)).collect();
+            shop_gen::stock_effect_ingredients_by_the_stack(
+                &mut window.bundles,
+                &app_state.static_data.shop_bundles,
+            );
             window.wallet_gold = app_state
                 .shop_stock
                 .merchant_gold(&type_id, building_level)
@@ -277,6 +281,10 @@ pub(crate) fn window_for(
         .into_iter()
         .map(|b| (b.id, b.quantity))
         .collect();
+    shop_gen::stock_effect_ingredients_by_the_stack(
+        &mut window.bundles,
+        &app_state.static_data.shop_bundles,
+    );
     // The captured templates carry a real retail merchant wallet (30 templates,
     // 545..35,885 gold) — use it rather than leaving the vendor penniless.
     window.wallet_gold = cat
@@ -2277,6 +2285,43 @@ mod tests {
                 .0
                 .visited_shops
                 .contains_key(&visited_shop_key(owner2.id, shop))
+        );
+    }
+
+    // ── #843: town effect ingredients in stacks of 30 ─────────────────────────
+
+    /// A stack of 30 Frost Salts is bought unit by unit at the bundle's own
+    /// price: all 30 cost 30 x 250 gold, and a 31st is not there to buy.
+    #[test]
+    fn report843_a_stack_of_30_costs_thirty_units() {
+        let frost: Uuid = "ec869ed3-e8ee-4aa2-9063-d6e12e7321cc".parse().unwrap();
+        let def = deploy_bundle("ec869ed3-e8ee-4aa2-9063-d6e12e7321cc");
+        assert_eq!((def.price, def.currency_id), (250, Some(GOLD)));
+        let mut w = MerchantWindow {
+            bundles: vec![(frost, 1)],
+            ..Default::default()
+        };
+        shop_gen::stock_effect_ingredients_by_the_stack(
+            &mut w.bundles,
+            &HashMap::from([(frost, def.clone())]),
+        );
+        assert_eq!(w.bundles, vec![(frost, 30)]);
+        assert_eq!(book_sale(&mut w, frost, 31, def.price, GOLD), 30);
+        assert_eq!(w.revenue_gold, 7_500);
+        assert_eq!(book_sale(&mut w, frost, 1, def.price, GOLD), 0);
+    }
+
+    /// Both ways a window gets its stock (generated, and the capture-template
+    /// fallback) apply the #843 rule.
+    #[test]
+    fn report843_both_window_tiers_stock_by_the_stack() {
+        let src = include_str!("shop.rs");
+        let start = src.find("pub(crate) fn window_for(").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        assert_eq!(
+            body.matches("stock_effect_ingredients_by_the_stack(")
+                .count(),
+            2
         );
     }
 
