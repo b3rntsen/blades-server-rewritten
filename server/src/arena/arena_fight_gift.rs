@@ -3,9 +3,14 @@
 //! players to the arena).
 //!
 //! After every [`FIGHTS_PER_WEAPON_GIFT`]th finished arena fight, won or lost, the
-//! player is gifted one of the nine weapon types of the month's material, chosen
-//! uniformly, as a BLANK Arcane II weapon ([`WEAPON_GIFT_ARCANE_TIER`], no
-//! enchantments).
+//! player is gifted one of the nine weapon types of the month's material as a
+//! BLANK Arcane II weapon ([`WEAPON_GIFT_ARCANE_TIER`], no enchantments).
+//!
+//! The type is drawn uniformly from the weapon classes the player ticked on the
+//! website (HauDrauf rule #660, tracker #828, 2026-12-11): the game's Light /
+//! Versatile / Heavy ([`SET_SLOT_CLASSES`]), all three by default, at least one
+//! always ([`super::weapon_gift_classes`]). All three is the uniform pick over
+//! all nine, as before.
 //!
 //! The material follows the calendar month, UTC (owner-approved #391, decision
 //! d23, 2026-10-25): Stalhrim through October 2026 (#539), then Madness, Ancient
@@ -78,6 +83,9 @@ use anyhow::Result;
 use blades_lib::economy::RewardItem;
 use blades_lib::static_data::{GiftDef, GiftItem};
 use blades_lib::user_data::{Item, ItemPropertiesAll};
+
+use crate::arena::combat::gamedata::WeaponClass;
+use crate::arena::weapon_gift_classes::WeaponGiftClasses;
 use diesel::OptionalExtension;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
@@ -669,13 +677,45 @@ pub fn milestone_reached(fights: i64) -> bool {
     fights > 0 && fights % FIGHTS_PER_WEAPON_GIFT == 0
 }
 
+/// The game's own weapon class of each slot of a [`MONTHLY_WEAPON_SETS`] set, in
+/// the sets' type order (Battleaxe, Dagger, Greatsword, Hand Axe, Light Hammer,
+/// Longsword, Mace, War Axe, Warhammer). From `WeaponTemplateList`'s
+/// `weaponClass` (`UI.Item.WeaponClass.{Light,Balanced,Heavy}`, the client's
+/// "Light" / "Versatile" / "Heavy" — Heavy is the two-handed class), as the
+/// arena's [`gamedata`](crate::arena::combat::gamedata) table carries it; every
+/// gift template is checked against that table in the tests.
+pub const SET_SLOT_CLASSES: [WeaponClass; 9] = [
+    WeaponClass::Heavy,
+    WeaponClass::Light,
+    WeaponClass::Heavy,
+    WeaponClass::Light,
+    WeaponClass::Light,
+    WeaponClass::Versatile,
+    WeaponClass::Versatile,
+    WeaponClass::Versatile,
+    WeaponClass::Heavy,
+];
+
+/// The set slots a gift may pay for `classes` (#660): those of the ticked
+/// classes, in set order. None ticked (never stored, but defended) reads as
+/// all three, so the pool is never empty.
+pub fn gift_pool(classes: WeaponGiftClasses) -> Vec<usize> {
+    let classes = classes.or_all();
+    (0..SET_SLOT_CLASSES.len())
+        .filter(|&i| classes.allows(SET_SLOT_CLASSES[i]))
+        .collect()
+}
+
 /// The weapon a gift minted at `unix_secs` pays: the material of that calendar
-/// month (UTC, [`weapon_set_at`]), and a uniform pick of its nine weapon types
-/// drawn from the gift's own id, blank at Arcane II.
-pub fn roll_weapon(gift_id: Uuid, unix_secs: i64) -> GiftItem {
+/// month (UTC, [`weapon_set_at`]), and a uniform pick, drawn from the gift's own
+/// id, among the set's weapon types of the player's ticked `classes` (#660,
+/// [`gift_pool`]) — all nine with all three ticked, exactly the pick before
+/// #660 — blank at Arcane II.
+pub fn roll_weapon(gift_id: Uuid, unix_secs: i64, classes: WeaponGiftClasses) -> GiftItem {
     let seed = crate::jewelry_roll::seed(&[gift_id.as_bytes(), b"arena-fight-gift"], 0);
     let (_, set) = weapon_set_at(unix_secs);
-    let (template, twin, name) = set[(seed % set.len() as u64) as usize];
+    let pool = gift_pool(classes);
+    let (template, twin, name) = set[pool[(seed % pool.len() as u64) as usize]];
     let enchanting = blades_lib::features::legendary_gear::roll_enchanting_for(
         &twin,
         WEAPON_GIFT_ENCHANTMENTS,
@@ -737,9 +777,10 @@ pub fn weapon_due_on_card(fights_before: Option<i64>) -> bool {
 /// The weapon instance a milestone fight finished at `unix_secs` pays, with
 /// `item_id` as both the instance id and the roll seed: new (temper 0, full
 /// durability), blank, Arcane II — the same instance [`FightGiftRow::gift_def`] +
-/// `build_gift_reward` produce for a claimed gift.
-pub fn weapon_instance(item_id: Uuid, unix_secs: i64) -> RewardItem {
-    let roll = roll_weapon(item_id, unix_secs);
+/// `build_gift_reward` produce for a claimed gift. `classes` are the account's
+/// ticked weapon classes (#660), read at queue time.
+pub fn weapon_instance(item_id: Uuid, unix_secs: i64, classes: WeaponGiftClasses) -> RewardItem {
+    let roll = roll_weapon(item_id, unix_secs, classes);
     RewardItem {
         id: item_id,
         item: Item {
@@ -898,8 +939,11 @@ pub async fn record_finished_fight(
     let (gift_id, item, granted_at) = match card_weapon {
         Some(w) => (w.id, gift_item_of(w), Some(now_secs)),
         None => {
+            // #660: the account's ticked classes, as of now.
+            let classes =
+                crate::arena::weapon_gift_classes::classes_in_savepoint(conn, user_id).await;
             let id = Uuid::new_v4();
-            (id, roll_weapon(id, now_secs), None)
+            (id, roll_weapon(id, now_secs, classes), None)
         }
     };
     let inserted = diesel::sql_query(
@@ -1221,7 +1265,7 @@ mod tests {
             let (material, set) = weapon_set_at(at);
             let mut seen = std::collections::BTreeSet::new();
             for n in 0..400u128 {
-                let item = roll_weapon(Uuid::from_u128(n * 7919 + 1), at);
+                let item = roll_weapon(Uuid::from_u128(n * 7919 + 1), at, WeaponGiftClasses::ALL);
                 assert!(
                     set.iter().any(|w| w.0 == item.item_template_id),
                     "{material}"
@@ -1241,7 +1285,7 @@ mod tests {
             );
         }
         // October 2026 pays Divine Stalhrim, exactly as #539.
-        let item = roll_weapon(Uuid::from_u128(5), OCT_2026);
+        let item = roll_weapon(Uuid::from_u128(5), OCT_2026, WeaponGiftClasses::ALL);
         assert!(
             DIVINE_STALHRIM_WEAPONS
                 .iter()
@@ -1250,8 +1294,8 @@ mod tests {
         // The pick is a function of the gift id and month: GET and claim agree.
         let id = Uuid::from_u128(42);
         assert_eq!(
-            roll_weapon(id, OCT_2026).item_template_id,
-            roll_weapon(id, OCT_2026).item_template_id
+            roll_weapon(id, OCT_2026, WeaponGiftClasses::ALL).item_template_id,
+            roll_weapon(id, OCT_2026, WeaponGiftClasses::ALL).item_template_id
         );
     }
 
@@ -1433,6 +1477,191 @@ mod tests {
             assert_eq!(
                 shown["items"][0],
                 serde_json::json!({"itemTemplateId": divine, "quantity": 1})
+            );
+        }
+    }
+
+    /// The class of each set slot is the game's own (`WeaponTemplateList`
+    /// `weaponClass`): every one of the 81 gift templates resolves in the arena's
+    /// weapon table to its slot's class, and each class has exactly three slots —
+    /// Light: Dagger, Hand Axe, Light Hammer; Versatile: Longsword, Mace, War Axe;
+    /// Heavy (two-handed): Battleaxe, Greatsword, Warhammer.
+    #[test]
+    fn gift_slot_classes_are_the_games_own() {
+        for (material, set) in MONTHLY_WEAPON_SETS {
+            for (i, (template, _, name)) in set.iter().enumerate() {
+                assert_eq!(
+                    crate::arena::combat::gamedata::weapon(&template.to_string())
+                        .map(|w| w.weapon_class),
+                    Some(SET_SLOT_CLASSES[i]),
+                    "{material}: {name}"
+                );
+            }
+        }
+        let names = |class| {
+            DIVINE_STALHRIM_WEAPONS
+                .iter()
+                .zip(SET_SLOT_CLASSES)
+                .filter(|(_, c)| *c == class)
+                .map(|(w, _)| w.2.trim_start_matches("Divine Stalhrim "))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(WeaponClass::Light),
+            ["Dagger", "Hand Axe", "Light Hammer"]
+        );
+        assert_eq!(
+            names(WeaponClass::Versatile),
+            ["Longsword", "Mace", "War Axe"]
+        );
+        assert_eq!(
+            names(WeaponClass::Heavy),
+            ["Battleaxe", "Greatsword", "Warhammer"]
+        );
+    }
+
+    const fn ticks(light: bool, versatile: bool, heavy: bool) -> WeaponGiftClasses {
+        WeaponGiftClasses {
+            light,
+            versatile,
+            heavy,
+        }
+    }
+
+    /// The templates `roll_weapon` reaches over 400 gift ids at `at`.
+    fn reached(at: i64, classes: WeaponGiftClasses) -> std::collections::BTreeSet<Uuid> {
+        (0..400u128)
+            .map(|n| roll_weapon(Uuid::from_u128(n * 7919 + 1), at, classes).item_template_id)
+            .collect()
+    }
+
+    fn templates_of(at: i64, classes: &[WeaponClass]) -> std::collections::BTreeSet<Uuid> {
+        weapon_set_at(at)
+            .1
+            .iter()
+            .zip(SET_SLOT_CLASSES)
+            .filter(|(_, c)| classes.contains(c))
+            .map(|(w, _)| w.0)
+            .collect()
+    }
+
+    /// #660: with one class unticked, the gift is drawn from the six types of
+    /// the two ticked classes — every one of them comes up, nothing else does.
+    #[test]
+    fn the_pool_is_the_ticked_classes() {
+        use WeaponClass::{Heavy, Light, Versatile};
+        for (classes, kept) in [
+            (ticks(false, true, true), [Versatile, Heavy]),
+            (ticks(true, false, true), [Light, Heavy]),
+            (ticks(true, true, false), [Light, Versatile]),
+        ] {
+            assert_eq!(gift_pool(classes).len(), 6, "{classes:?}");
+            assert_eq!(
+                reached(OCT_2026, classes),
+                templates_of(OCT_2026, &kept),
+                "{classes:?}: exactly its six types, all of them"
+            );
+        }
+        assert_eq!(
+            gift_pool(WeaponGiftClasses::ALL),
+            (0..9).collect::<Vec<_>>()
+        );
+        assert_eq!(reached(OCT_2026, WeaponGiftClasses::ALL).len(), 9);
+    }
+
+    /// #660 as changed ("dass auch nur ein Haken anbleiben kann"): with a single
+    /// class ticked, the gift is drawn from exactly that class's three types.
+    #[test]
+    fn a_single_class_pools_its_three_types() {
+        use WeaponClass::{Heavy, Light, Versatile};
+        for (classes, kept) in [
+            (ticks(true, false, false), Light),
+            (ticks(false, true, false), Versatile),
+            (ticks(false, false, true), Heavy),
+        ] {
+            assert_eq!(gift_pool(classes).len(), 3, "{classes:?}");
+            assert_eq!(
+                reached(OCT_2026, classes),
+                templates_of(OCT_2026, &[kept]),
+                "{classes:?}: exactly its three types, all of them"
+            );
+        }
+    }
+
+    /// No tick is never stored (the website, the route and the table refuse
+    /// it), and the roll defends anyway: it reads as all three, so the pool is
+    /// never empty.
+    #[test]
+    fn no_tick_reads_as_all_three() {
+        assert_eq!(gift_pool(ticks(false, false, false)).len(), 9);
+    }
+
+    /// No preference (all three) is exactly the pre-#660 pick, `set[seed % 9]`,
+    /// so a player who never touches the setting gets the same gifts as before.
+    #[test]
+    fn all_three_is_the_old_uniform_pick() {
+        for n in 0..200u128 {
+            let id = Uuid::from_u128(n * 104_729 + 3);
+            let seed = crate::jewelry_roll::seed(&[id.as_bytes(), b"arena-fight-gift"], 0);
+            let set = weapon_set_at(OCT_2026).1;
+            assert_eq!(
+                roll_weapon(id, OCT_2026, WeaponGiftClasses::default()).item_template_id,
+                set[(seed % 9) as usize].0
+            );
+        }
+    }
+
+    /// The pick is a function of the gift id, month and classes (deterministic),
+    /// and the classes never move the material: every choice, every month, pays
+    /// that month's material, blank at Arcane II.
+    #[test]
+    fn the_class_pick_is_deterministic_and_keeps_the_months_material() {
+        let no_heavy = ticks(true, true, false);
+        let id = Uuid::from_u128(42);
+        assert_eq!(
+            roll_weapon(id, OCT_2026, no_heavy).item_template_id,
+            roll_weapon(id, OCT_2026, no_heavy).item_template_id
+        );
+        for k in 0..10 {
+            let at = month_start(2026 + (10 + k) / 12, ((10 + k) % 12 + 1) as u32) + 86_400 * 9;
+            let (material, set) = weapon_set_at(at);
+            for classes in [
+                WeaponGiftClasses::ALL,
+                ticks(false, true, true),
+                ticks(true, false, true),
+                ticks(true, true, false),
+            ] {
+                for n in 0..50u128 {
+                    let item = roll_weapon(Uuid::from_u128(n), at, classes);
+                    let slot = set
+                        .iter()
+                        .position(|w| w.0 == item.item_template_id)
+                        .unwrap_or_else(|| panic!("{material}: not this month's weapon"));
+                    assert!(
+                        classes.allows(SET_SLOT_CLASSES[slot]),
+                        "{material} {classes:?}"
+                    );
+                    assert_eq!(item.arcane_tier, Some(WEAPON_GIFT_ARCANE_TIER));
+                    assert!(item.enchanting.is_empty());
+                }
+            }
+        }
+    }
+
+    /// The card's weapon instance carries the same pick as the roll.
+    #[test]
+    fn the_card_weapon_follows_the_ticked_classes() {
+        let classes = ticks(false, true, true);
+        for n in 0..100u128 {
+            let id = Uuid::from_u128(n + 9000);
+            let w = weapon_instance(id, OCT_2026, classes);
+            assert_eq!(
+                w.item.item_template_id,
+                roll_weapon(id, OCT_2026, classes).item_template_id
+            );
+            assert!(
+                !templates_of(OCT_2026, &[WeaponClass::Light]).contains(&w.item.item_template_id),
+                "no Light weapon when Light is unticked"
             );
         }
     }
@@ -1722,7 +1951,11 @@ mod tests {
         // Fights 26..=49 with a (stale) card weapon each time: none is a
         // milestone, so nothing is granted or recorded.
         for n in 26..=49 {
-            let w = weapon_instance(Uuid::from_u128(1000 + n as u128), OCT_2026);
+            let w = weapon_instance(
+                Uuid::from_u128(1000 + n as u128),
+                OCT_2026,
+                WeaponGiftClasses::ALL,
+            );
             let t = record_finished_fight(&mut conn, user, cid, None, n, Some(&w))
                 .await
                 .unwrap();
@@ -1733,7 +1966,7 @@ mod tests {
         }
 
         // Fight 50 with the card's weapon: delivered, recorded as granted.
-        let shown = weapon_instance(Uuid::from_u128(50_000), OCT_2026);
+        let shown = weapon_instance(Uuid::from_u128(50_000), OCT_2026, WeaponGiftClasses::ALL);
         let t = record_finished_fight(&mut conn, user, cid, None, 50, Some(&shown))
             .await
             .unwrap();
@@ -1784,5 +2017,81 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// #660 end to end: a claimable 25th-fight gift is drawn from the classes
+    /// the account ticked at the time, across its characters; another account
+    /// without a choice draws from all three; a change applies to the next gift.
+    #[tokio::test]
+    async fn the_minted_gift_follows_the_accounts_stored_classes() {
+        let Some(mut conn) = fixture().await else {
+            eprintln!("SKIP: TEST_DATABASE_URL unset — #660 stored classes not verified");
+            return;
+        };
+        const UP: &str = include_str!(
+            "../../../migrations/2026-12-11-000001-0000_arena_weapon_gift_classes/up.sql"
+        );
+        let sql: String = UP
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for stmt in sql.split(';').filter(|s| !s.trim().is_empty()) {
+            diesel::sql_query(stmt).execute(&mut conn).await.unwrap();
+        }
+        let (user, cid) = (Uuid::from_u128(1), Uuid::from_u128(10));
+        diesel::sql_query("INSERT INTO users VALUES ($1)")
+            .bind::<diesel::sql_types::Uuid, _>(user)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        diesel::sql_query("INSERT INTO characters VALUES ($1, $2, NULL)")
+            .bind::<diesel::sql_types::Uuid, _>(cid)
+            .bind::<diesel::sql_types::Uuid, _>(user)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let no_light = ticks(false, true, true);
+        crate::arena::weapon_gift_classes::set_classes(&mut conn, user, no_light)
+            .await
+            .unwrap();
+        // Four milestones (100 fights), each minted gift checked against the
+        // classes stored when it was minted; only Heavy stays ticked after the
+        // second (a single class, #660 as changed).
+        let mut minted = 0;
+        for n in 1..=100i64 {
+            if n == 51 {
+                crate::arena::weapon_gift_classes::set_classes(
+                    &mut conn,
+                    user,
+                    ticks(false, false, true),
+                )
+                .await
+                .unwrap();
+            }
+            let t = record_finished_fight(&mut conn, user, cid, None, OCT_2026 + n, None)
+                .await
+                .unwrap();
+            if let Some((_, item)) = t.gift {
+                minted += 1;
+                let allowed: &[WeaponClass] = if n <= 50 {
+                    &[WeaponClass::Versatile, WeaponClass::Heavy]
+                } else {
+                    &[WeaponClass::Heavy]
+                };
+                assert!(
+                    templates_of(OCT_2026, allowed).contains(&item.item_template_id),
+                    "fight {n}: a {allowed:?} weapon"
+                );
+                assert!(
+                    weapon_set_at(OCT_2026)
+                        .1
+                        .iter()
+                        .any(|w| w.0 == item.item_template_id),
+                    "the month's material"
+                );
+            }
+        }
+        assert_eq!(minted, 4);
     }
 }
