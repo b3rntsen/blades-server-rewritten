@@ -28,6 +28,63 @@
           "showToOthersAsBase": false
         }
       ]
+    },
+    {
+      "id": "nb-happy-hour-trophies",
+      "status": "approved-not-granted",
+      "requests": [
+        "#731 (Arwald, 2026-12-10 + 2026-12-15 17:03)",
+        "d206",
+        "d221"
+      ],
+      "summary": "Saturday Free-for-All / Happy Hour prizes, owner-approved 2026-12-15. Five clones of Dragonbone-tier templates (stats, durability, temper ladder to Mythical, enchant tables, armour set: all the base's) drawn with an existing retail item's look. Event-only: no loot pool, shop or chest lists them; granted later by a Happy Hour gift line {itemTemplateId, quantity: 1, arcaneTier: 2}. Template ids are uuid5(custom-gear NS, 'nb-happy-hour-trophies:template:<key>'). Requires a client pack (template rows, localization) on every platform before any grant; showToOthersAsBase stays on until both packs are live for every player.",
+      "itemClones": [
+        {
+          "templateId": "a9481642-c956-5ceb-acc8-ed4a750a77e3",
+          "baseTemplateId": "03b1e366-3d2a-48b8-99f2-f06be005e207",
+          "lookTemplateId": "3d9627f1-81db-496e-8769-6e545d779fa3",
+          "name": "The Hero's Knife",
+          "description": "This weapon was crafted by the most skilled smith in the empire. Comparable to a dragonbone dagger in quality, it is bestowed upon a hero who has distinguished themselves in the Saturday free for all event.",
+          "requiredLevel": 10,
+          "showToOthersAsBase": true
+        },
+        {
+          "templateId": "b3d0592d-7fd6-5f2f-9a80-7756e5d450de",
+          "baseTemplateId": "dad106ff-62e9-4d23-b7a7-e897b554bd5d",
+          "lookTemplateId": "be1484e6-c156-47db-bdab-3cf5b75096a0",
+          "name": "The Hero's Claymore",
+          "description": "This weapon was crafted by the most skilled blacksmith in the empire. Comparable to a dragonbone greatsword in quality, it is bestowed upon a hero who has distinguished themselves in the Saturday free for all event.",
+          "requiredLevel": 10,
+          "showToOthersAsBase": true
+        },
+        {
+          "templateId": "81ad6e0a-19e6-5939-8f14-2e7068c45471",
+          "baseTemplateId": "c4e077d7-2a55-4b4d-a5b8-bcec9121d3d6",
+          "lookTemplateId": "17760bf8-03a8-44a0-b2a8-73732fe60c3f",
+          "name": "The Hero's Blade",
+          "description": "This weapon was crafted by the most skilled smith in the empire. Comparable to a dragonbone longsword in quality, it is bestowed upon a hero who has distinguished themselves in the Saturday free for all event.",
+          "requiredLevel": 10,
+          "showToOthersAsBase": true
+        },
+        {
+          "templateId": "8e5de5ea-6a95-5055-a849-56c885770ab8",
+          "baseTemplateId": "a7630f30-40c4-4485-afee-eeeb95fb397d",
+          "lookTemplateId": "caba5e87-aac0-4745-b941-3b039fc19822",
+          "name": "The Hero's Helm",
+          "description": "This helmet was crafted by the most skilled smith in the empire. Comparable to a dragonbone helmet in quality, it is bestowed upon a hero who has distinguished themselves in the Saturday free for all event.",
+          "requiredLevel": 10,
+          "showToOthersAsBase": true
+        },
+        {
+          "templateId": "18624068-5e2e-5ee1-b7cb-04bf4aac4827",
+          "baseTemplateId": "b0af182d-d15f-4fed-8be5-b09a3ee02eb2",
+          "lookTemplateId": "9a92d6dc-4167-4f65-9541-37abdcdccaa3",
+          "name": "Champion's Breastplate",
+          "description": "Reserved for the greatest combatants of the Arena, This armour is as strong as those forged from dragon bones. It counts as Dragonplate for the purposes of the Matching Set perk.",
+          "requiredLevel": 10,
+          "showToOthersAsBase": true
+        }
+      ]
     }
   ]
 }

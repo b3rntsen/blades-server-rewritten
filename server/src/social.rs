@@ -1016,6 +1016,54 @@ mod wire {
         assert_eq!(off.0[&slot].item.item_template_id.to_string(), CLONE);
     }
 
+    /// A guildmate viewing a Happy Hour winner's loadout (#731): with the shipped
+    /// flags each trophy goes out as its retail base, the stored row unchanged.
+    #[test]
+    fn social_loadout_shows_the_happy_hour_trophies_as_their_bases() {
+        use blades_lib::game_data::newblades_content::{
+            NewbladesContent, happy_hour_trophies as hh,
+        };
+        use blades_lib::user_data::{EquippedItems, Item, SingleEquippedItem};
+        let reg: NewbladesContent =
+            serde_json::from_str(include_str!("../../deploy/static/newblades_content.json"))
+                .unwrap();
+        let flags = reg.shown_as_base();
+        let stored = EquippedItems(
+            hh::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let slot = Uuid::from_u128(10 + i as u128);
+                    (
+                        slot,
+                        SingleEquippedItem {
+                            id: Uuid::from_u128(20 + i as u128),
+                            slot,
+                            item: Item {
+                                item_template_id: Uuid::parse_str(t).unwrap(),
+                                grade: None,
+                                tempering_level: 10,
+                                durability: 650.0,
+                                properties: blades_lib::user_data::ItemPropertiesAll::default(),
+                                arcane_tier: Some(2),
+                            },
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let body = serde_json::to_string(&stored.as_seen_by_others_with(&flags)).unwrap();
+        for t in hh::ALL {
+            assert!(!body.contains(t), "{t} leaked: {body}");
+            assert!(body.contains(flags[t].as_str()), "{t}'s base missing");
+        }
+        let own = serde_json::to_string(&stored).unwrap();
+        assert!(
+            hh::ALL.iter().all(|t| own.contains(t)),
+            "stored row keeps the clones"
+        );
+    }
+
     #[test]
     fn social_loadout_is_the_captured_projection() {
         use blades_lib::user_data::{Item, SingleEquippedItem};
