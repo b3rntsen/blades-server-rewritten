@@ -1207,18 +1207,6 @@ fn keeps_the_played_character(
     }
 }
 
-/// Is this the starter we mint for an unrecognised device, still untouched?
-///
-/// A device that sends `deviceId: null` gets a brand-new account and a level 1
-/// "Adventurer" on every launch. If the player then links their real account and
-/// the picker's answer reads as "keep the one I am playing", that answer names
-/// the throwaway starter — and the swap would park their real character on the
-/// throwaway account. That is what happened to WolfWalker (L89) on 2026-09-23.
-///
-/// Structural rather than a size or XP threshold: the server gave it this name,
-/// and it has not left level 1. #185's own case (a real character replacing a
-/// default on the linked account) never matches, because the PLAYED side there
-/// is the real one.
 /// Whether a forced link may move the linked account's character aside.
 ///
 /// Always for an unplayed starter. For a REAL character only when the account the
@@ -1245,8 +1233,28 @@ fn is_discord_owned(id: Uuid) -> bool {
     id.get_version_num() == 5
 }
 
+/// Is this the starter we mint for an unrecognised device, still untouched?
+///
+/// A device that sends `deviceId: null` gets a brand-new account and a level 1
+/// "Adventurer" on every launch. If the player then links their real account and
+/// the picker's answer reads as "keep the one I am playing", that answer names
+/// the throwaway starter — and the swap would park their real character on the
+/// throwaway account. That is what happened to WolfWalker (L89) on 2026-09-23.
+///
+/// Structural rather than a size or XP threshold: the server gave it this name,
+/// and it has not left level 1. "This name" is the placeholder "Adventurer" OR,
+/// since names became unique (2026-11-16), the generated "<Colour> <Adjective>
+/// <Creature>" name `settle_name` gives every starter instead. Keying on the
+/// literal "Adventurer" alone silently disabled this guard: on 2026-12-15 not one
+/// of the 1,047 level-1 starters on the box was still called that (tracker #872,
+/// where only a name-registry error kept a level 48 from being parked). #185's own case (a real character replacing a
+/// default on the linked account) never matches, because the PLAYED side there
+/// is the real one.
 fn is_unplayed_starter(name: Option<&str>, level: i32) -> bool {
-    name == Some(crate::character::STARTER_NAME) && level <= 1
+    level <= 1
+        && name.is_some_and(|n| {
+            n == crate::character::STARTER_NAME || crate::character_names::is_generated_name(n)
+        })
 }
 
 #[derive(diesel::QueryableByName)]
@@ -3735,6 +3743,31 @@ mod report185_link_choice_tests {
         assert!(is_unplayed_starter(Some("Adventurer"), 0));
     }
 
+    /// Tracker #872, 2026-12-13: since names are unique, a fresh starter is born
+    /// with a generated name ("Fern Vivid Friar"), never "Adventurer". It is the
+    /// same throwaway and must be recognised, or #348's guard is dead.
+    #[test]
+    fn a_starter_with_a_generated_name_is_recognised() {
+        assert!(is_unplayed_starter(Some("Fern Vivid Friar"), 1));
+        assert!(is_unplayed_starter(Some("Tin Noble Toad"), 0));
+        for seed in 0..64u64 {
+            let name = crate::character_names::combo_candidate(Uuid::from_u64_pair(seed, !seed), 0);
+            assert!(is_unplayed_starter(Some(&name), 1), "{name}");
+        }
+    }
+
+    /// CONTROLS for #872: a generated name that has levelled (the level 48
+    /// template imported as "Tin Dreamy Snail") is a real character, and a
+    /// player-chosen three-word name is not a generated one.
+    #[test]
+    fn a_levelled_or_hand_named_three_word_character_is_not_a_starter() {
+        assert!(!is_unplayed_starter(Some("Tin Dreamy Snail"), 48));
+        assert!(!is_unplayed_starter(Some("Fern Vivid Friar"), 2));
+        assert!(!is_unplayed_starter(Some("Kylar the Bold"), 1));
+        assert!(!is_unplayed_starter(Some("fern vivid friar"), 1));
+        assert!(!is_unplayed_starter(Some("Fern Vivid Friar 2"), 1));
+    }
+
     /// CONTROLS. A played character — even one still called "Adventurer" once
     /// it has levelled, or any level 1 the player named — is never treated as a
     /// throwaway. #185's default level 48 on the linked side is not one either.
@@ -4011,6 +4044,34 @@ mod report185_link_choice_tests {
         };
         assert_eq!(o.result, (1, (1, 1)));
         assert_eq!(o.linked_holds, o.played_character);
+    }
+
+    /// Tracker #872, 2026-12-13/14: the shape prod actually has now. The device's
+    /// fresh starter carries a generated name, the linked login holds the level 48
+    /// starter copy the website gave it. The account must keep its character —
+    /// before the fix this reached the swap and only a name-registry error
+    /// stopped it.
+    #[tokio::test]
+    async fn a_generated_name_starter_never_displaces_a_real_character() {
+        let Some(o) = forced_link_scenario(
+            serde_json::json!({"name": "Fern Vivid Friar", "level": 1, "experience": 1}),
+            serde_json::json!({"name": "Tin Dreamy Snail", "level": 48}),
+        )
+        .await
+        else {
+            return;
+        };
+        assert_eq!(
+            o.result,
+            (1, (0, 0)),
+            "devices still rebind; no character moves"
+        );
+        assert_eq!(
+            o.linked_holds, o.displaced_character,
+            "the real character stays put"
+        );
+        assert_eq!(o.source_holds, o.played_character);
+        assert_eq!(o.users_left, 2);
     }
 
     #[tokio::test]
