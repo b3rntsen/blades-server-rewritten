@@ -809,6 +809,11 @@ impl SessionStore {
         self.evict_other_sessions_for_user_keeping(user_id, &[keep])
     }
 
+    /// Drop every live session of `user_id`. See [`release_account_after_alt_switch`].
+    pub fn evict_all_sessions_for_user(&self, user_id: Uuid) -> Vec<Uuid> {
+        self.evict_other_sessions_for_user_keeping(user_id, &[])
+    }
+
     /// Like [`Self::evict_other_sessions_for_user`], but spares every session in `keep`.
     pub fn evict_other_sessions_for_user_keeping(&self, user_id: Uuid, keep: &[Uuid]) -> Vec<Uuid> {
         let mut locked = self.map.lock().unwrap();
@@ -1066,6 +1071,47 @@ pub async fn claim_account_for_this_device_keeping(
     }
 }
 
+/// Drop every live session of `user_id` after its live character row was swapped
+/// to another alt (`switch-alt`), in memory and in the `sessions` table.
+///
+/// Tracker #862: the switch rewrites the ONE live character row in place — same
+/// character id — while the game may still be running on the outgoing alt. That
+/// client keeps a valid token, so its next request went straight through: at
+/// 21:11 it POSTed `/data`, writing the outgoing alt's `new-flags` (quest state,
+/// session count) into the incoming alt, and the next three boots stalled after
+/// `globalgifts`. With the session gone, that request 401s instead and the client
+/// re-authenticates and reloads from the start on the alt now live — the same
+/// "displaced device" path a second phone takes ([`claim_account_for_this_device`]).
+///
+/// Best-effort on the DB for the same reason as the login path.
+pub async fn release_account_after_alt_switch(store: &SessionStore, db: &DbPool, user_id: Uuid) {
+    let evicted = store.evict_all_sessions_for_user(user_id);
+    use diesel_async::RunQueryDsl;
+    let mut conn = match db.get().await {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("session: could not drop sessions after an alt switch: {e}");
+            return;
+        }
+    };
+    match diesel::sql_query("DELETE FROM sessions WHERE user_id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(user_id)
+        .execute(&mut conn)
+        .await
+    {
+        Ok(rows) => {
+            if !evicted.is_empty() || rows > 0 {
+                log::info!(
+                    "session: user {user_id} switched alt — dropped {} live session(s) \
+                     ({rows} persisted); a running game reloads onto the new alt on its next request",
+                    evicted.len(),
+                );
+            }
+        }
+        Err(e) => log::warn!("session: could not drop sessions after an alt switch: {e}"),
+    }
+}
+
 /// One device owns the account.
 ///
 /// Owner's rule, 2026-09-23: "I can play on device 1, go to main menu, lock
@@ -1267,6 +1313,62 @@ mod one_device_owns_the_account {
             "every path that mints a session must claim the account for that device \
              ({mints} mint(s), {claims} claim(s))"
         );
+    }
+
+    /// Tracker #862: an alt switch drops EVERY session of that user — the running
+    /// game on the outgoing alt included — so its next request 401s and it reloads
+    /// onto the new alt instead of writing the old alt's state into it.
+    #[test]
+    fn an_alt_switch_drops_every_session_of_that_user_only() {
+        let s = store();
+        let (me, them) = (Uuid::new_v4(), Uuid::new_v4());
+        let their_session = add(&s, Uuid::new_v4(), them);
+        let running_game = add(&s, Uuid::new_v4(), me);
+        let second_phone = add(&s, Uuid::new_v4(), me);
+
+        let mut evicted = s.evict_all_sessions_for_user(me);
+        evicted.sort();
+        let mut expected = vec![running_game, second_phone];
+        expected.sort();
+
+        assert_eq!(evicted, expected);
+        assert!(!s.contains(running_game) && !s.contains(second_phone));
+        assert!(
+            s.contains(their_session),
+            "another player's session is never touched"
+        );
+    }
+
+    /// Control: a user with nothing live evicts nothing.
+    #[test]
+    fn an_alt_switch_with_no_game_open_evicts_nothing() {
+        let s = store();
+        let other = add(&s, Uuid::new_v4(), Uuid::new_v4());
+        assert!(s.evict_all_sessions_for_user(Uuid::new_v4()).is_empty());
+        assert!(s.contains(other));
+    }
+
+    /// THE SEAM for #862: the HTTP switch must call the release after a real
+    /// switch, and the release must clear the persisted rows too (sessions are
+    /// reloaded from that table after a restart).
+    #[test]
+    fn the_switch_alt_route_releases_the_account() {
+        let admin = include_str!("admin.rs");
+        let handler = admin
+            .split("pub async fn switch_alt(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(crate) async fn apply_switch_alt(").next())
+            .expect("the switch-alt handler exists");
+        assert!(handler.contains("release_account_after_alt_switch("));
+        assert!(handler.contains("if !out.noop"));
+
+        let src = include_str!("session.rs");
+        let body = src
+            .split("pub async fn release_account_after_alt_switch(")
+            .nth(1)
+            .expect("the helper exists");
+        assert!(body.contains("evict_all_sessions_for_user(user_id)"));
+        assert!(body.contains("DELETE FROM sessions WHERE user_id = $1\""));
     }
 
     /// The database half is not optional: sessions are repopulated from the
