@@ -67,8 +67,10 @@
 //! # What this module does NOT price
 //!
 //! `gemsPayment: true` on `/upgrade` — "pay gems to cover the gold/materials I am
-//! short of" — is a DIFFERENT and still-unsolved formula that depends on the
-//! resource shortfall at click time. Nothing here covers it.
+//! short of" — is a DIFFERENT formula that depends on the resource shortfall at
+//! click time: [`crate::economy::missing_resources`] prices it, as for crafting
+//! (tracker #847; retail captures 81496/81499 reproduce exactly). Nothing here
+//! covers it.
 
 use serde_json::Value;
 use uuid::Uuid;
