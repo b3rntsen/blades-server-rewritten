@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS arena_event_prizes (
     event_id TEXT NOT NULL,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     place SMALLINT NOT NULL,
+    -- Counted fights: the Champion's Breastplate needs 5 (Arwald, #731).
+    fights BIGINT NOT NULL DEFAULT 0,
     character_id UUID NOT NULL,
     source_alt_uuid UUID,
     -- 'knife' | 'blade' | 'claymore'

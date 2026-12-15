@@ -14,6 +14,9 @@
 //! * **Prizes:** 1st Champion's Breastplate + The Hero's Helm + a weapon of
 //!   choice + 150 Sigils; 2nd The Hero's Helm + a weapon of choice + 100
 //!   Sigils; 3rd a weapon of choice + 50 Sigils ([`PRIZES`]).
+//! * **The Champion's Breastplate needs 5 counted fights** (Arwald, 20:55);
+//!   a 1st place below that gets the rest of its prize. No other place has a
+//!   minimum ([`BREASTPLATE_MIN_FIGHTS`], [`Prize::for_fights`]).
 //! * **Weapon of choice:** The Hero's Knife, Blade or Claymore, chosen on the
 //!   website within [`CHOICE_WINDOW_SECS`] of the end of the event; without a
 //!   choice, the class the player fought with most in the event
@@ -64,6 +67,9 @@ pub const CHOICE_WINDOW_SECS: i64 = 3 * DAY_SECS;
 pub const DAY_SECS: i64 = 86_400;
 /// Fewest counted fights that can hold a prize place.
 pub const PRIZE_MIN_FIGHTS: i64 = 1;
+/// Fewest counted fights for the Champion's Breastplate (1st place): Arwald,
+/// #731 2026-12-15 20:55. Below it, 1st place gets the rest of its prize.
+pub const BREASTPLATE_MIN_FIGHTS: i64 = 5;
 
 /// The three weapons a winner chooses from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +147,17 @@ pub const PRIZES: [Prize; 3] = [
 
 pub fn prize(place: u8) -> Option<&'static Prize> {
     PRIZES.iter().find(|p| p.place == place)
+}
+
+impl Prize {
+    /// The prize as `fights` counted fights earn it: the Champion's
+    /// Breastplate only from [`BREASTPLATE_MIN_FIGHTS`].
+    pub fn for_fights(&self, fights: i64) -> Prize {
+        Prize {
+            breastplate: self.breastplate && fights >= BREASTPLATE_MIN_FIGHTS,
+            ..*self
+        }
+    }
 }
 
 fn line(template: Uuid, quantity: u64, arcane_tier: Option<u64>) -> GiftItem {
@@ -493,8 +510,8 @@ pub async fn finalize(
                 diesel::sql_query(
                     "INSERT INTO arena_event_prizes \
                      (event_id, user_id, place, character_id, source_alt_uuid, default_weapon, \
-                      choice_deadline, sigil_gift_id) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                      choice_deadline, sigil_gift_id, fights) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
                 )
                 .bind::<diesel::sql_types::Text, _>(event.id)
                 .bind::<diesel::sql_types::Uuid, _>(user_id)
@@ -504,6 +521,7 @@ pub async fn finalize(
                 .bind::<diesel::sql_types::Text, _>(default.as_str())
                 .bind::<diesel::sql_types::BigInt, _>(event.closes_at_secs + CHOICE_WINDOW_SECS)
                 .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(sigil_gift)
+                .bind::<diesel::sql_types::BigInt, _>(r.standing.fights)
                 .execute(conn)
                 .await?;
             }
@@ -529,6 +547,8 @@ pub struct PrizeRow {
     pub user_id: Uuid,
     #[diesel(sql_type = diesel::sql_types::SmallInt)]
     pub place: i16,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    pub fights: i64,
     #[diesel(sql_type = diesel::sql_types::Uuid)]
     pub character_id: Uuid,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
@@ -543,7 +563,7 @@ pub struct PrizeRow {
     pub hero_gift_id: Option<Uuid>,
 }
 
-const PRIZE_COLUMNS: &str = "event_id, user_id, place, character_id, source_alt_uuid, \
+const PRIZE_COLUMNS: &str = "event_id, user_id, place, fights, character_id, source_alt_uuid, \
                              weapon_choice, default_weapon, choice_deadline, hero_gift_id";
 
 impl PrizeRow {
@@ -589,7 +609,7 @@ pub async fn mint_due_hero_items(
         ) {
             continue;
         }
-        let lines = hero_lines(prize, p.weapon());
+        let lines = hero_lines(&prize.for_fights(p.fights), p.weapon());
         let done = conn
             .transaction::<_, anyhow::Error, _>(|conn| {
                 async move {
@@ -926,14 +946,18 @@ pub fn row_views(
                 win_pct: win_pct(s.wins, s.fights),
                 participation_weapons: participation_weapons(event, s.fights),
                 gems: participation_gems(event, s.fights),
-                prize: r.place.and_then(prize).map(|p| PrizeView {
-                    place: p.place,
-                    breastplate: p.breastplate,
-                    helm: p.helm,
-                    weapon: p.weapon,
-                    sigils: p.sigils,
-                    weapon_choice: choices.get(&s.user_id).map(|w| w.as_str()),
-                }),
+                prize: r
+                    .place
+                    .and_then(prize)
+                    .map(|p| p.for_fights(s.fights))
+                    .map(|p| PrizeView {
+                        place: p.place,
+                        breastplate: p.breastplate,
+                        helm: p.helm,
+                        weapon: p.weapon,
+                        sigils: p.sigils,
+                        weapon_choice: choices.get(&s.user_id).map(|w| w.as_str()),
+                    }),
             }
         })
         .collect()
@@ -1604,9 +1628,10 @@ mod tests {
                 *sigil.entry(p).or_insert(0) += t.sigil;
             }
         }
-        // Every counted fight paid one Sigil, from the first.
-        assert_eq!(sigil[&1], 16);
-        assert_eq!(sigil[&5], 3);
+        // Every counted fight paid the event Sigils from the first: 2 in
+        // December (3 with December's own per-fight Sigil).
+        assert_eq!(sigil[&1], 32);
+        assert_eq!(sigil[&5], 6);
 
         // Ann: participation (500 Gems) + 3 weapons (the cap), all waiting for
         // the end of the window; Eve (3 fights): nothing.
@@ -1674,6 +1699,7 @@ mod tests {
         // Defaults: Ann fought Heavy, Bob Light.
         let prizes = prizes_of(&mut conn, u(1)).await.unwrap();
         assert_eq!(prizes[0].default_weapon, "claymore");
+        assert_eq!(prizes[0].fights, 16);
         assert_eq!(prizes[0].character_id, u(11));
         assert_eq!(prizes[0].source_alt_uuid, Some(u(21)));
         assert_eq!(
@@ -1862,5 +1888,120 @@ mod tests {
         let mut seqs: Vec<i64> = pending.iter().map(|g| g.event().unwrap().1).collect();
         seqs.sort();
         assert_eq!(seqs, [1, 3]);
+    }
+
+    /// Arwald (#731, 2026-12-15 20:55): the Champion's Breastplate needs at
+    /// least 5 counted fights; the rest of 1st place, and 2nd and 3rd, have no
+    /// minimum.
+    #[test]
+    fn the_breastplate_needs_five_counted_fights() {
+        let first = prize(1).unwrap();
+        assert!(!first.for_fights(4).breastplate);
+        assert!(first.for_fights(5).breastplate);
+        let short = first.for_fights(1);
+        assert_eq!((short.helm, short.weapon, short.sigils), (true, true, 150));
+        let t = |id: &str| Uuid::parse_str(id).unwrap();
+        assert_eq!(
+            hero_lines(&short, HeroWeapon::Blade)
+                .iter()
+                .map(|l| l.item_template_id)
+                .collect::<Vec<_>>(),
+            [t(hh::HEROS_HELM), t(hh::HEROS_BLADE)]
+        );
+        for place in [2, 3] {
+            let p = prize(place).unwrap();
+            assert_eq!(p.for_fights(1), *p, "no minimum for place {place}");
+        }
+        // The public row says what the prize really is.
+        let e = first_event();
+        let rows = row_views(e, &rank(vec![s("Ann", 3, 1)]), &Default::default());
+        let pz = rows[0].prize.as_ref().unwrap();
+        assert_eq!(
+            (pz.place, pz.breastplate, pz.helm, pz.sigils),
+            (1, false, true, 150)
+        );
+        let rows = row_views(e, &rank(vec![s("Ann", 5, 1)]), &Default::default());
+        assert!(rows[0].prize.as_ref().unwrap().breastplate);
+    }
+
+    fn first_event() -> &'static ArenaEvent {
+        first()
+    }
+
+    /// Against Postgres: a winner on 3 counted fights gets 1st place's Helm,
+    /// weapon and 150 Sigils, but no Breastplate.
+    #[tokio::test]
+    async fn a_short_winner_gets_no_breastplate_against_postgres() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("SKIP: TEST_DATABASE_URL unset");
+            return;
+        };
+        let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+        conn.begin_test_transaction().await.unwrap();
+        setup(&mut conn).await;
+        let e = arena_event::event_by_id("free-for-all-2026-12-26").unwrap();
+        let u = |n: u128| Uuid::from_u128(n);
+        for (id, user) in [(11u128, 1u128), (1001, 501), (1002, 502), (1003, 503)] {
+            exec(
+                &mut conn,
+                &format!(
+                    "INSERT INTO users VALUES ('{}') ON CONFLICT DO NOTHING",
+                    u(user)
+                ),
+            )
+            .await;
+            exec(
+                &mut conn,
+                &format!(
+                    "INSERT INTO characters VALUES ('{}', '{}', NULL)",
+                    u(id),
+                    u(user)
+                ),
+            )
+            .await;
+        }
+        for i in 1..=3u128 {
+            let fight = CountedFight {
+                user_id: u(1),
+                character_id: u(11),
+                opponent_character_id: Some(u(1000 + i)),
+                game_session_id: Some(u(70_000 + i)),
+                now_secs: e.opens_at_secs + 60,
+                won: true,
+                weapon_class: Some(3),
+                name: "Ann".into(),
+                ..CountedFight::default()
+            };
+            record_event_fight(&mut conn, e, &fight)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(finalize(&mut conn, e, e.closes_at_secs).await.unwrap());
+        let p = &prizes_of(&mut conn, u(1)).await.unwrap()[0];
+        assert_eq!((p.place, p.fights), (1, 3));
+        let deadline = e.closes_at_secs + CHOICE_WINDOW_SECS;
+        assert_eq!(
+            mint_due_hero_items(&mut conn, deadline, true)
+                .await
+                .unwrap(),
+            1
+        );
+        let rows = gifts(&mut conn, u(1)).await;
+        let lines = |seq: i64| {
+            rows.iter()
+                .find(|g| g.milestone == e.milestone(seq))
+                .map(|g| arena_event::gift_lines(&g.item).unwrap())
+                .unwrap()
+        };
+        let t = |id: &str| Uuid::parse_str(id).unwrap();
+        assert_eq!(
+            lines(PRIZE_HERO_SEQ)
+                .iter()
+                .map(|l| l.item_template_id)
+                .collect::<Vec<_>>(),
+            [t(hh::HEROS_HELM), t(hh::HEROS_CLAYMORE)]
+        );
+        assert_eq!(lines(PRIZE_SIGIL_SEQ)[0].quantity, 150);
     }
 }

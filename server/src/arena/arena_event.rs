@@ -79,6 +79,10 @@ pub struct ArenaEvent {
     /// before it is paid with it): 5 for HauDrauf's Happy Hour, 1 for the Free
     /// for All ("every fight pays 1 Sigil").
     pub sigils_from_fight: i64,
+    /// Sigils each counted fight pays (on top of any other per-fight Sigil):
+    /// 1, but 2 for the Free for All in December 2026, so its fights pay 3 in
+    /// all with December's own (Arwald, #731 2026-12-15 20:55).
+    pub sigils_per_fight: u64,
     /// Most weapons one account can earn in the event (`None`: no limit).
     pub max_weapons: Option<i64>,
     /// Gems in the participation gift.
@@ -135,6 +139,7 @@ pub const HAPPY_HOUR_2026_11_28: ArenaEvent = ArenaEvent {
     decorations: &[(BEACON_DECORATION, 2)],
     gear_limit: GearLimit::FillPercent(95),
     sigils_from_fight: 5,
+    sigils_per_fight: 1,
     max_weapons: None,
     participation_gems: 0,
     gifts_after_close: false,
@@ -155,7 +160,8 @@ const WEEK_SECS: i64 = 7 * 86_400;
 /// HauDrauf's conditions carry over (#731, 2026-12-10): no AI opponents in the
 /// window, at most [`MAX_COUNTED_FIGHTS_PER_OPPONENT`] counted fights per
 /// opponent account, gear keeps 3 backpack slots free. Arwald's rules
-/// (2026-12-15 19:38): 1 Sigil per counted fight; 1 weapon per 5 counted
+/// (2026-12-15 19:38, 20:55): event Sigils on every counted fight (2 in
+/// December 2026, then 1; [`free_for_all_sigils_per_fight`]); 1 weapon per 5 counted
 /// fights, at most 3; 500 Gems for taking part. The weapons are HauDrauf's
 /// "weapons from the last event" (#857): the Divine Nordic Steel set of the
 /// 28 November Happy Hour, which is event-only from now on.
@@ -176,12 +182,27 @@ pub fn free_for_all(opens_at_secs: i64) -> ArenaEvent {
         decorations: &[],
         gear_limit: GearLimit::KeepFree(3),
         sigils_from_fight: 1,
+        sigils_per_fight: free_for_all_sigils_per_fight(opens_at_secs),
         max_weapons: Some(3),
         participation_gems: 500,
         gifts_after_close: true,
         prizes: true,
     }
 }
+
+/// The Free for All's event Sigils per counted fight: 2 in December 2026 —
+/// with December's own 1 Sigil per fight (#499) a fight pays 3 in all — and 1
+/// from January 2027 (Arwald, #731 2026-12-15 20:55).
+pub fn free_for_all_sigils_per_fight(opens_at_secs: i64) -> u64 {
+    if opens_at_secs < DECEMBER_2026_END_SECS {
+        2
+    } else {
+        1
+    }
+}
+
+/// 2027-01-01 00:00 UTC: where December's own per-fight Sigil (#499) ends.
+const DECEMBER_2026_END_SECS: i64 = super::arena_bonus_rewards::FIGHT_SIGIL_UNTIL_SECS;
 
 static EVENTS: std::sync::LazyLock<Vec<ArenaEvent>> = std::sync::LazyLock::new(|| {
     let mut all = vec![HAPPY_HOUR_2026_11_28];
@@ -204,7 +225,10 @@ pub fn event_by_id(id: &str) -> Option<&'static ArenaEvent> {
 /// Anti-farming (#526 review): at most this many fights against the same
 /// opponent ACCOUNT count toward one event per account, so two accounts of one
 /// person cannot farm each other for the whole hour.
-pub const MAX_COUNTED_FIGHTS_PER_OPPONENT: i64 = 3;
+///
+/// HauDrauf's rule, kept for the Free for All too (#731, Arwald 2026-12-15:
+/// "keep it for now"). To drop the cap, set this to `None`.
+pub const MAX_COUNTED_FIGHTS_PER_OPPONENT: Option<i64> = Some(3);
 
 /// Milestones of one event occupy `-(ordinal * MILESTONE_STRIDE + seq)`.
 const MILESTONE_STRIDE: i64 = 1_000_000;
@@ -287,12 +311,13 @@ impl ArenaEvent {
     /// reaches it, then one a fight.
     pub fn sigils_for_fight(&self, n: i64) -> u64 {
         let from = self.sigils_from_fight.max(1);
+        let each = self.sigils_per_fight;
         if n < from {
             0
         } else if n == from {
-            from as u64
+            from as u64 * each
         } else {
-            1
+            each
         }
     }
 
@@ -506,17 +531,19 @@ pub async fn record_event_fight(
     if opponent_user_id == user_id {
         return Ok(None);
     }
-    let Count { fights: met } = diesel::sql_query(
-        "SELECT count(*) AS fights FROM arena_event_fights \
-         WHERE event_id = $1 AND user_id = $2 AND opponent_user_id = $3",
-    )
-    .bind::<diesel::sql_types::Text, _>(event.id)
-    .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .bind::<diesel::sql_types::Uuid, _>(opponent_user_id)
-    .get_result(conn)
-    .await?;
-    if met >= MAX_COUNTED_FIGHTS_PER_OPPONENT {
-        return Ok(None);
+    if let Some(cap) = MAX_COUNTED_FIGHTS_PER_OPPONENT {
+        let Count { fights: met } = diesel::sql_query(
+            "SELECT count(*) AS fights FROM arena_event_fights \
+             WHERE event_id = $1 AND user_id = $2 AND opponent_user_id = $3",
+        )
+        .bind::<diesel::sql_types::Text, _>(event.id)
+        .bind::<diesel::sql_types::Uuid, _>(user_id)
+        .bind::<diesel::sql_types::Uuid, _>(opponent_user_id)
+        .get_result(conn)
+        .await?;
+        if met >= cap {
+            return Ok(None);
+        }
     }
     let session = game_session_id.unwrap_or_else(Uuid::new_v4);
     let logged = diesel::sql_query(
@@ -945,7 +972,7 @@ mod tests {
             .unwrap();
             counted += u32::from(t.is_some());
         }
-        assert_eq!(counted as i64, MAX_COUNTED_FIGHTS_PER_OPPONENT);
+        assert_eq!(Some(counted as i64), MAX_COUNTED_FIGHTS_PER_OPPONENT);
         assert_eq!(account_event_fights(&mut conn, E, farmer).await.unwrap(), 3);
         // A new opponent still counts; an unknown or own-account opponent never.
         assert!(
@@ -1082,8 +1109,36 @@ mod tests {
     #[test]
     fn free_for_all_rewards_per_fight() {
         let e = ffa();
+        // December 2026: 2 event Sigils a fight (3 with December's own 1).
         let paid: Vec<u64> = (1..=20).map(|n| e.sigils_for_fight(n)).collect();
-        assert_eq!(paid, [1; 20]);
+        assert_eq!(paid, [2; 20]);
+        assert_eq!(
+            event_by_id("free-for-all-2026-12-26")
+                .unwrap()
+                .sigils_per_fight,
+            2
+        );
+        // From January 2027: 1 a fight.
+        let jan = event_by_id("free-for-all-2027-01-02").unwrap();
+        assert_eq!(
+            (1..=20)
+                .map(|n| jan.sigils_for_fight(n))
+                .collect::<Vec<_>>(),
+            [1; 20]
+        );
+        assert_eq!(DECEMBER_2026_END_SECS, utc(2027, 1, 1, 0, 0));
+        // December's own Sigil is still paid during the December windows, so
+        // the card shows 3 a fight; January has neither the calendar Sigil nor
+        // the bonus beyond 1.
+        use crate::arena::arena_bonus_rewards::{MatchFinish, match_sigil};
+        assert_eq!(
+            match_sigil(MatchFinish::Won, e.opens_at_secs + 60) + paid[0],
+            3
+        );
+        assert_eq!(
+            match_sigil(MatchFinish::Won, jan.opens_at_secs + 60) + jan.sigils_for_fight(1),
+            1
+        );
         let weapons: Vec<(i64, i64)> = (1..=60)
             .filter_map(|n| e.weapon_due(n).map(|k| (n, k)))
             .collect();
