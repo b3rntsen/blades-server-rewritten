@@ -1867,6 +1867,7 @@ mod deferred_gear_tests {
                     quantity: 1,
                     arcane_tier: None,
                     enchanting: vec![],
+                    jewel_grade: None,
                 },
                 &repair(),
             );

@@ -259,6 +259,7 @@ impl ArenaEvent {
             quantity: 1,
             arcane_tier: Some(WEAPON_GIFT_ARCANE_TIER),
             enchanting: Vec::new(),
+            jewel_grade: None,
         }
     }
 
@@ -270,12 +271,14 @@ impl ArenaEvent {
             quantity: *q,
             arcane_tier: None,
             enchanting: Vec::new(),
+            jewel_grade: None,
         });
         let armour = PARTICIPATION_ARMOR_SET.iter().map(|(t, _)| GiftItem {
             item_template_id: *t,
             quantity: self.armor_sets,
             arcane_tier: Some(WEAPON_GIFT_ARCANE_TIER),
             enchanting: Vec::new(),
+            jewel_grade: None,
         });
         decorations.chain(armour).collect()
     }

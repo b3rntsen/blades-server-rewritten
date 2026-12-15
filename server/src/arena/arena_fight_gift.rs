@@ -733,6 +733,7 @@ pub fn roll_weapon(gift_id: Uuid, unix_secs: i64, classes: WeaponGiftClasses) ->
         quantity: 1,
         arcane_tier: Some(WEAPON_GIFT_ARCANE_TIER),
         enchanting,
+        jewel_grade: None,
     }
 }
 
@@ -803,6 +804,7 @@ fn gift_item_of(weapon: &RewardItem) -> GiftItem {
         quantity: 1,
         arcane_tier: weapon.item.arcane_tier,
         enchanting: weapon.item.properties.enchanting.clone(),
+        jewel_grade: None,
     }
 }
 
@@ -852,6 +854,9 @@ impl FightGiftRow {
         let items = super::arena_event::gift_lines(&self.item)?;
         let description = match self.event() {
             Some((event, seq)) => event.gift_description(seq),
+            None if crate::starter_pack::is_starter_milestone(self.milestone) => {
+                crate::starter_pack::description(self.milestone)
+            }
             None => WEAPON_GIFT_DESCRIPTION.into(),
         };
         Some(GiftDef {
@@ -1422,6 +1427,7 @@ mod tests {
                 quantity: 1,
                 arcane_tier: Some(WEAPON_GIFT_ARCANE_TIER),
                 enchanting: Vec::new(),
+                jewel_grade: None,
             };
             let row = FightGiftRow {
                 id: Uuid::from_u128(5),

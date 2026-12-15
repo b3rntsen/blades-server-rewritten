@@ -251,6 +251,7 @@ pub fn gift_def(gift_id: Uuid, shop_grants: &HashMap<Uuid, RewardGrant>) -> Opti
             quantity: quantity.saturating_mul(PACKS_PER_GIFT),
             arcane_tier: None,
             enchanting: Vec::new(),
+            jewel_grade: None,
         })
         .collect();
     items.sort_by_key(|i| i.item_template_id);

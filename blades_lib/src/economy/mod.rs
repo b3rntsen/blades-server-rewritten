@@ -819,6 +819,7 @@ mod tests {
             quantity: q,
             arcane_tier: None,
             enchanting: vec![],
+            jewel_grade: None,
         };
         let gems = Uuid::from_u128(0x6e);
         let def = GiftDef {

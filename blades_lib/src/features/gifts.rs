@@ -116,19 +116,29 @@ pub fn gear_instance(line: &crate::static_data::GiftItem, repair_data: &RepairDa
         id: Uuid::nil(),
         item: Item {
             item_template_id: line.item_template_id,
-            grade: None,
+            grade: line.jewel_grade.as_ref().map(|g| g.grade),
             tempering_level: 0,
             // A gift arrives new. Without the table we still hand over
             // something usable rather than an item at zero durability,
-            // which is what "broken on health status" looked like.
-            durability: repair_data
-                .max_durability(line.item_template_id, 0)
-                .unwrap_or(100.0),
+            // which is what "broken on health status" looked like. A graded
+            // line is a ring or necklace, and those carry no durability
+            // (absent on every captured instance).
+            durability: if line.jewel_grade.is_some() {
+                0.0
+            } else {
+                repair_data
+                    .max_durability(line.item_template_id, 0)
+                    .unwrap_or(100.0)
+            },
             // An authored enchant (e.g. a dual-enchant arcane weapon)
             // is stamped on every instance; plain gear stays plain.
             properties: ItemPropertiesAll {
                 enchanting: line.enchanting.clone(),
-                ..ItemPropertiesAll::default()
+                grading: line
+                    .jewel_grade
+                    .as_ref()
+                    .map(|g| g.grading.clone())
+                    .unwrap_or_default(),
             },
             arcane_tier: line.arcane_tier,
         },
@@ -292,12 +302,14 @@ mod tests {
                     quantity: 50000,
                     arcane_tier: None,
                     enchanting: vec![],
+                    jewel_grade: None,
                 },
                 GiftItem {
                     item_template_id: SIGIL,
                     quantity: 1000,
                     arcane_tier: None,
                     enchanting: vec![],
+                    jewel_grade: None,
                 },
             ],
             chests: vec![],
@@ -326,6 +338,7 @@ mod tests {
                 quantity: 5,
                 arcane_tier: None,
                 enchanting: vec![],
+                jewel_grade: None,
             }],
             chests: vec![],
             start_time: 0,
@@ -446,6 +459,7 @@ mod report194_gear_instance_tests {
                     tier: 10,
                 },
             ],
+            jewel_grade: None,
         }
     }
 
@@ -472,6 +486,7 @@ mod report194_gear_instance_tests {
                 quantity: 1,
                 arcane_tier: None,
                 enchanting: vec![],
+                jewel_grade: None,
             }]),
             &types(),
             &repair(),
@@ -519,6 +534,7 @@ mod report194_gear_instance_tests {
                 quantity: 1,
                 arcane_tier: None,
                 enchanting: vec![],
+                jewel_grade: None,
             }]),
             &types(),
             &repair(),
@@ -546,6 +562,7 @@ mod report194_gear_instance_tests {
                 quantity: 5,
                 arcane_tier: None,
                 enchanting: vec![],
+                jewel_grade: None,
             }]),
             &types(),
             &repair(),
@@ -564,6 +581,7 @@ mod report194_gear_instance_tests {
                 quantity: 50_000,
                 arcane_tier: None,
                 enchanting: vec![],
+                jewel_grade: None,
             }]),
             &types(),
             &repair(),
@@ -583,6 +601,7 @@ mod report194_gear_instance_tests {
                 quantity: 2,
                 arcane_tier: None,
                 enchanting: vec![],
+                jewel_grade: None,
             }]),
             &types(),
             &repair(),
@@ -601,6 +620,7 @@ mod report194_gear_instance_tests {
                 quantity: 3,
                 arcane_tier: None,
                 enchanting: vec![],
+                jewel_grade: None,
             }]),
             &types(),
             &repair(),

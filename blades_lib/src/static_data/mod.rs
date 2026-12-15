@@ -35,6 +35,19 @@ pub struct GiftItem {
     /// instance, primary first. Server-side only, like `arcane_tier`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enchanting: Vec<ItemSingleProperty>,
+    /// A ring or necklace's grade and GRADING properties, stamped on each
+    /// granted instance (the d215 starter-pack necklace). Server-side only, like
+    /// `arcane_tier`. `None` mints the piece ungraded, as every gift did before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jewel_grade: Option<JewelGrade>,
+}
+
+/// A jewel's `grade` and `properties.GRADING`, authored on a gift line.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct JewelGrade {
+    pub grade: u64,
+    pub grading: Vec<ItemSingleProperty>,
 }
 
 /// A chest in a global-gift override. Retail identifies these by rarity only;
@@ -71,6 +84,7 @@ impl GiftDef {
         for item in &mut def.items {
             item.arcane_tier = None;
             item.enchanting.clear();
+            item.jewel_grade = None;
         }
         def
     }
