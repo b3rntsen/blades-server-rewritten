@@ -2117,6 +2117,10 @@ pub struct Fighter {
     /// An attack press arrived during a maneuver and has not been released: its charge
     /// begins when the maneuver ends (tracker #562; `resolve::resume_held_attack`).
     pub attack_resume_pending: bool,
+    /// When this fighter's last stagger ran out (report #836). An attack press held
+    /// through a stagger begins its charge here, as one held through a maneuver
+    /// begins at the maneuver's end (`resolve::resume_held_attack`).
+    pub last_stagger_end: Option<Instant>,
     /// Report #689: an attack press arrived during the fighter's own swing, before the
     /// client's Recovery gate (`recoveryToComboTime`, or `recoveryToNeutralTime` on
     /// the same side). The client holds such a press and enters Charging only when
@@ -2704,6 +2708,7 @@ impl Fighter {
             guard_resume_pending: false,
             guard_gate_pending: false,
             attack_resume_pending: false,
+            last_stagger_end: None,
             charge_gate_pending: false,
             attack_released_at: None,
             charge_gate_pressed_at: None,
@@ -3437,6 +3442,7 @@ impl Fighter {
         if let Some(t) = self.staggered_until {
             if now >= t {
                 self.staggered_until = None;
+                self.last_stagger_end = Some(t);
                 // The weakness ends with the stagger that produced it.
                 self.weakness_rating = 0.0;
                 if self.actor_state == ActorStateType::Staggered {
