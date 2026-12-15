@@ -36,6 +36,7 @@ pub mod top100_boards;
 pub mod top100_renames;
 pub mod trophy_track;
 pub mod udp;
+pub mod weapon_gift_classes;
 pub mod ws_transport;
 
 use serde::Serialize;
