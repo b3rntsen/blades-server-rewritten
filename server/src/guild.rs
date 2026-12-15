@@ -2671,6 +2671,24 @@ pub(crate) async fn ensure_exchange_alt_column(pool: &crate::DbPool) {
     }
 }
 
+/// The trigger that re-files an alt's board entries when its live row learns
+/// its label in place (report #832), the same idempotent file as its
+/// migration. Run at startup for the reason [`EXCHANGE_ALT_DDL`] is.
+pub(crate) const ALT_KEY_LEARNT_DDL: &str =
+    include_str!("../../migrations/2026-12-10-000001-0000_guild_alt_key_learnt/up.sql");
+
+pub(crate) async fn ensure_alt_key_learnt_trigger(pool: &crate::DbPool) {
+    let Ok(mut conn) = pool.get().await else {
+        log::warn!("[guild] no connection to ensure the learnt-alt-key trigger");
+        return;
+    };
+    if let Err(e) =
+        diesel_async::SimpleAsyncConnection::batch_execute(&mut *conn, ALT_KEY_LEARNT_DDL).await
+    {
+        log::warn!("[guild] could not ensure the learnt-alt-key trigger: {e}");
+    }
+}
+
 /// The tables and columns this module needs from the 2026-11-23 migration, or
 /// the first one missing. Checked once at startup (main.rs): running without
 /// them would fail every guild read.
@@ -7116,5 +7134,202 @@ mod donate_to_a_filled_request {
             .await
             .unwrap_or_else(|_| panic!("15/20 is open"));
         assert_eq!(row.donation_sum, 15);
+    }
+}
+
+/// Report #832: an alt whose live row learns its label in place keeps its
+/// board entries. Before the trigger, every entry it had written under the bare
+/// character id was named by a member id no guild lists, which the game shows
+/// as "(Deleted character)" — Swanne's and Sheogorath's on production.
+#[cfg(test)]
+mod alt_labelled_in_place_keeps_its_board {
+    use super::*;
+    use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+
+    const G: &str = "b89b94cb03ec4e3383028bda";
+    const ACCOUNT: Uuid = Uuid::from_u128(0x1238);
+    const CHARACTER: Uuid = Uuid::from_u128(0xd9f6);
+    const LABEL: Uuid = Uuid::from_u128(0x6bb1);
+    const OTHER: Uuid = Uuid::from_u128(0x780d);
+    const OTHER_CHAR: Uuid = Uuid::from_u128(0xa789);
+
+    async fn fixture() -> Option<AsyncPgConnection> {
+        let Some(url) = std::env::var("TEST_DATABASE_URL").ok() else {
+            eprintln!("SKIP: TEST_DATABASE_URL unset — learnt alt key re-filing NOT verified");
+            return None;
+        };
+        let mut conn = AsyncPgConnection::establish(&url)
+            .await
+            .expect("TEST_DATABASE_URL is set but unreachable");
+        conn.begin_test_transaction().await.unwrap();
+        let schema = format!("t{}", Uuid::new_v4().simple());
+        conn.batch_execute(&format!(
+            "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema};"
+        ))
+        .await
+        .unwrap();
+        // Every migration, in order: the shipped schema and the shipped trigger.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../migrations");
+        let mut dirs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("up.sql").exists())
+            .collect();
+        dirs.sort();
+        for d in dirs {
+            let sql = std::fs::read_to_string(d.join("up.sql")).unwrap();
+            conn.batch_execute(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+        }
+        Some(conn)
+    }
+
+    /// Two members of one guild. The account's row has no label yet, so the
+    /// entries it writes are filed under its bare character id, exactly as
+    /// `append_message` files them.
+    async fn seed(c: &mut AsyncPgConnection) {
+        c.batch_execute(&format!(
+            "INSERT INTO users (id, secret_id, data) VALUES
+                 ('{ACCOUNT}', gen_random_uuid(), '{{}}'), ('{OTHER}', gen_random_uuid(), '{{}}');
+             INSERT INTO characters (id, user_id, character, data) VALUES
+                 ('{CHARACTER}', '{ACCOUNT}', '{{\"name\":\"Swanne\"}}', '{{}}'),
+                 ('{OTHER_CHAR}', '{OTHER}', '{{\"name\":\"Dwalin\"}}', '{{}}');
+             INSERT INTO guild_members (guild_id, user_id, character_id, rank, join_date) VALUES
+                 ('{G}', '{ACCOUNT}', '{CHARACTER}', 'MEMBER', 10),
+                 ('{G}', '{OTHER}', '{OTHER_CHAR}', 'MEMBER', 11);"
+        ))
+        .await
+        .unwrap();
+        // One entry by the account, one by the other member ABOUT the account.
+        append_message(
+            c,
+            G,
+            ACCOUNT,
+            CHARACTER,
+            "CLIENT",
+            json!({"type": "CLIENT", "text": "hi"}),
+        )
+        .await
+        .unwrap();
+        append_message(
+            c,
+            G,
+            OTHER,
+            OTHER_CHAR,
+            "DONATE",
+            json!({"type": "DONATE", "requesterUserId": ACCOUNT, "donatedAmount": 25}),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn label_in_place(c: &mut AsyncPgConnection) {
+        c.batch_execute(&format!(
+            "UPDATE characters SET source_alt_uuid = '{LABEL}' WHERE id = '{CHARACTER}'"
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// (author of the CLIENT entry, requester named by the DONATE entry).
+    async fn board(c: &mut AsyncPgConnection) -> (Uuid, Uuid) {
+        let all = MessageQuery {
+            oldest_creation_time: None,
+            newest_creation_time: None,
+        };
+        let rows = message_board(c, G, &all).await.unwrap();
+        let author = rows
+            .iter()
+            .find(|m| m.message_type == "CLIENT")
+            .unwrap()
+            .user_id;
+        let donate = rows.iter().find(|m| m.message_type == "DONATE").unwrap();
+        let requester = donate.type_specific_data["requesterUserId"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .unwrap();
+        (author, requester)
+    }
+
+    #[tokio::test]
+    async fn entries_still_name_the_account_after_the_row_is_labelled() {
+        let Some(mut c) = fixture().await else {
+            return;
+        };
+        seed(&mut c).await;
+        assert_eq!(
+            board(&mut c).await,
+            (ACCOUNT, ACCOUNT),
+            "before: the account"
+        );
+
+        label_in_place(&mut c).await;
+
+        assert_eq!(
+            board(&mut c).await,
+            (ACCOUNT, ACCOUNT),
+            "the same alt is still played: its entries must still name the account, \
+             which is a member, not an id no guild lists"
+        );
+    }
+
+    /// The control: without the trigger the same steps produce the bug, so the
+    /// test above can tell the fix from its absence.
+    #[tokio::test]
+    async fn without_the_trigger_the_entries_name_a_non_member() {
+        let Some(mut c) = fixture().await else {
+            return;
+        };
+        c.batch_execute("DROP TRIGGER guild_refile_learnt_alt_key ON characters")
+            .await
+            .unwrap();
+        seed(&mut c).await;
+        label_in_place(&mut c).await;
+
+        let (author, requester) = board(&mut c).await;
+        assert_ne!(
+            author, ACCOUNT,
+            "control: the author is re-addressed away from the account"
+        );
+        assert_ne!(requester, ACCOUNT, "control: so is the requester");
+    }
+
+    /// An alt that LEFT the row was re-filed by `park_alt_seat` before the
+    /// label arrived; the trigger must leave its entries alone.
+    #[tokio::test]
+    async fn entries_already_refiled_by_a_leaving_alt_are_left_alone() {
+        let Some(mut c) = fixture().await else {
+            return;
+        };
+        seed(&mut c).await;
+        let parked = Uuid::from_u128(0x9a4c);
+        c.batch_execute(&format!(
+            "UPDATE guild_messages SET alt_key = '{parked}'
+              WHERE alt_account = '{ACCOUNT}' AND alt_key = '{CHARACTER}';
+             UPDATE guild_messages SET target_alt_key = '{parked}'
+              WHERE target_account = '{ACCOUNT}' AND target_alt_key = '{CHARACTER}';"
+        ))
+        .await
+        .unwrap();
+        label_in_place(&mut c).await;
+
+        #[derive(QueryableByName)]
+        struct N {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            n: i64,
+        }
+        let n: N = diesel::sql_query(format!(
+            "SELECT count(*) AS n FROM guild_messages
+              WHERE alt_key = '{parked}' OR target_alt_key = '{parked}'"
+        ))
+        .get_result(&mut c)
+        .await
+        .unwrap();
+        assert_eq!(
+            n.n, 2,
+            "the outgoing alt's entries keep the key it was parked under"
+        );
     }
 }
