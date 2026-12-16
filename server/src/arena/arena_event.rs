@@ -1103,8 +1103,14 @@ mod tests {
         assert!(!ai_off_at(e.closes_at_secs));
         // The same edges on the wall clock (Arwald, 2026-12-16: 15:00–17:00 UTC).
         assert_eq!(counted_event(utc(2026, 12, 19, 15, 0), true, true), Some(e));
-        assert_eq!(counted_event(utc(2026, 12, 19, 15, 0) - 1, true, true), None);
-        assert_eq!(counted_event(utc(2026, 12, 19, 17, 0) - 1, true, true), Some(e));
+        assert_eq!(
+            counted_event(utc(2026, 12, 19, 15, 0) - 1, true, true),
+            None
+        );
+        assert_eq!(
+            counted_event(utc(2026, 12, 19, 17, 0) - 1, true, true),
+            Some(e)
+        );
         assert_eq!(counted_event(utc(2026, 12, 19, 17, 0), true, true), None);
         // The old 20:00–22:00 window is an ordinary Saturday evening now.
         assert_eq!(counted_event(utc(2026, 12, 19, 20, 30), true, true), None);
