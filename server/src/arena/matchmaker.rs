@@ -901,7 +901,8 @@ async fn load_character_loadout(
         let inherited_trophies = row.character.0.pvp_trophies;
         let inherited_matches = row.character.0.number_pvp_match_played;
         let mut aligned = row.character.0.clone();
-        if arena_season::roll_character_into(&mut aligned, &active_season.config()).reset {
+        let outcome = arena_season::roll_character_into(&mut aligned, &active_season.config());
+        if outcome.reset {
             let aligned_json = match serde_json::to_value(&aligned) {
                 Ok(value) => value,
                 Err(error) => {
@@ -924,8 +925,16 @@ async fn load_character_loadout(
             match updated {
                 Ok(_) => {
                     info!(
-                        "matchmaker: repaired stale season baseline for character {} — removed inherited cups {} and matches {} from live counters for season {}",
-                        row.id, inherited_trophies, inherited_matches, active_season.id,
+                        "matchmaker: repaired stale season baseline for character {} — removed inherited cups {} and matches {} from live counters for season {}{}",
+                        row.id,
+                        inherited_trophies,
+                        inherited_matches,
+                        active_season.id,
+                        if outcome.avatar_cleared {
+                            "; avatar cleared for a fresh pick"
+                        } else {
+                            ""
+                        },
                     );
                     row.character.0 = aligned;
                 }
