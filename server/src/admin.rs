@@ -276,9 +276,16 @@ fn align_import_with_active_season(
     character: &mut CompleteCharacter,
     active_season: Option<&season_store::SeasonRow>,
 ) -> bool {
-    active_season
+    // An import is not a season start: the player's chosen avatar (retail's
+    // one-time pick, or a saved alt's) comes in with the character. Only the
+    // season lifecycle and the matchmaker's late alignment reopen the picker
+    // (owner decision d222, see `roll_character_into`).
+    let avatar = character.avatar_icon_id;
+    let reset = active_season
         .map(|season| arena_season::roll_character_into(character, &season.config()).reset)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    character.avatar_icon_id = avatar;
+    reset
 }
 
 fn copy_current_season_progress(
@@ -3461,6 +3468,8 @@ pub struct EndSeasonResponse {
     /// Only set when a next season was opened.
     pub next_season_id: Option<Uuid>,
     pub characters_rolled: usize,
+    /// Of those, how many had their arena avatar cleared (owner decision d222).
+    pub avatars_cleared: usize,
 }
 
 /// `POST /…/api/dev/v1/arena-seasons/{id}/end` — close a season.
@@ -3510,6 +3519,9 @@ pub struct StartSeasonResponse {
     /// Characters whose stored JSON would not parse. Never silently zero: a
     /// character we cannot read is one we must not rewrite.
     pub characters_unreadable: usize,
+    /// Of the characters reset, how many had their arena avatar cleared so the
+    /// lobby picker reopens (owner decision d222).
+    pub avatars_cleared: usize,
 }
 
 #[post("/blades.bgs.services/api/dev/v1/arena-seasons/{season_id}/start")]
@@ -3566,6 +3578,7 @@ pub async fn start_arena_season(
         characters_reset: 0,
         characters_already_current: 0,
         characters_unreadable: 0,
+        avatars_cleared: 0,
     };
 
     // ONE TRANSACTION for the whole apply: every character's reset plus the
@@ -3633,11 +3646,15 @@ pub async fn start_arena_season(
                                 continue;
                             }
                         };
-                    if !arena_season::roll_character_into(&mut ch, &cfg).reset {
+                    let outcome = arena_season::roll_character_into(&mut ch, &cfg);
+                    if !outcome.reset {
                         resp.characters_already_current += 1;
                         continue;
                     }
                     resp.characters_reset += 1;
+                    if outcome.avatar_cleared {
+                        resp.avatars_cleared += 1;
+                    }
                     if !body.apply {
                         continue;
                     }
@@ -3678,10 +3695,11 @@ pub async fn start_arena_season(
                             )
                         })?;
                     log::info!(
-                        "season start: '{}' (#{}) is live — {} character(s) reset to zero cups",
+                        "season start: '{}' (#{}) is live — {} character(s) reset to zero cups, {} avatar(s) cleared for a fresh pick",
                         resp.season_name,
                         resp.season_number,
-                        resp.characters_reset
+                        resp.characters_reset,
+                        resp.avatars_cleared
                     );
                 }
 
@@ -3780,6 +3798,7 @@ pub async fn end_arena_season(
         // the season activated atomically with the close.
         next_season_id: requested_next,
         characters_rolled: 0,
+        avatars_cleared: 0,
     };
 
     if !body.apply {
@@ -3975,7 +3994,8 @@ pub async fn end_arena_season(
                             );
                             continue;
                         };
-                        if !arena_season::roll_character_into(&mut ch, &cfg).reset {
+                        let outcome = arena_season::roll_character_into(&mut ch, &cfg);
+                        if !outcome.reset {
                             continue;
                         }
                         let Ok(updated) = serde_json::to_value(&ch) else {
@@ -3999,7 +4019,15 @@ pub async fn end_arena_season(
                                 )
                             })?;
                         resp.characters_rolled += 1;
+                        if outcome.avatar_cleared {
+                            resp.avatars_cleared += 1;
+                        }
                     }
+                    log::info!(
+                        "season end: rolled {} character(s) into {next_id}, {} avatar(s) cleared for a fresh pick",
+                        resp.characters_rolled,
+                        resp.avatars_cleared
+                    );
 
                     diesel::update(s::arena_seasons.filter(s::id.eq(next_id)))
                         .set((
@@ -4497,6 +4525,9 @@ pub struct SeasonRolloverResponse {
     pub characters_unreadable: usize,
     /// The largest standing that was archived, as a sanity line for the operator.
     pub highest_archived_trophies: i64,
+    /// Characters whose arena avatar was (or would be) cleared so the lobby
+    /// picker reopens on their next visit (owner decision d222).
+    pub avatars_cleared: usize,
 }
 
 /// One match's trophy movement, oldest first.
@@ -4628,6 +4659,7 @@ pub async fn arena_season_rollover(
         cups_removed: 0,
         characters_unreadable: 0,
         highest_archived_trophies: 0,
+        avatars_cleared: 0,
     };
 
     for row in rows {
@@ -4706,6 +4738,9 @@ pub async fn arena_season_rollover(
         if outcome.reset {
             resp.characters_reset += 1;
         }
+        if outcome.avatar_cleared {
+            resp.avatars_cleared += 1;
+        }
         if outcome.archived_under.is_some() {
             resp.characters_archived += 1;
             resp.highest_archived_trophies = resp.highest_archived_trophies.max(standing);
@@ -4737,7 +4772,7 @@ pub async fn arena_season_rollover(
 
     log::info!(
         "arena season rollover ({}) into season {} (#{}) — seen {}, reset {}, archived {}, \
-         already current {}, played this season {}, unreadable {}",
+         already current {}, played this season {}, unreadable {}, avatars cleared {}",
         if body.apply { "APPLIED" } else { "dry run" },
         resp.season_id,
         resp.season_number,
@@ -4747,6 +4782,7 @@ pub async fn arena_season_rollover(
         resp.characters_already_current,
         resp.characters_played_this_season,
         resp.characters_unreadable,
+        resp.avatars_cleared,
     );
     Ok(Json(resp))
 }
@@ -5667,6 +5703,34 @@ mod tests {
                 .is_some(),
             "the inherited standings are archived rather than discarded"
         );
+    }
+
+    /// d222 clears the avatar when a character rolls into a new season, but an
+    /// import is not a season start: the chosen avatar travels with it.
+    #[test]
+    fn an_import_into_the_active_season_keeps_its_avatar() {
+        let season = season_store::SeasonRow {
+            id: Uuid::parse_str("bbbbbbbb-1111-2222-3333-444444444444").unwrap(),
+            number: 2,
+            name: "September 2026".into(),
+            starts_at: 1_788_220_800,
+            ends_at: 1_790_812_800,
+            status: "active".into(),
+            scoring: "shipped".into(),
+            reset_rule: "hard_reset".into(),
+            created_at: 1_788_220_700,
+            ended_at: None,
+        };
+        let avatar = Uuid::parse_str("b835baa3-ce6e-4e89-9240-fa4f37ccd977").unwrap();
+        let mut character = CompleteCharacter::default();
+        character.pvp_season_id = Uuid::parse_str("aaaaaaaa-1111-2222-3333-444444444444").unwrap();
+        character.avatar_icon_id = Some(avatar);
+
+        assert!(align_import_with_active_season(
+            &mut character,
+            Some(&season)
+        ));
+        assert_eq!(character.avatar_icon_id, Some(avatar));
     }
 
     #[test]
