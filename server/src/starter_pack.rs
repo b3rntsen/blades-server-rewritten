@@ -1,25 +1,64 @@
 //! The d215 starter pack — an **owner-approved deviation from retail** (decision
 //! d215, approved by the owner and HauDrauf, 2026-12-15).
 //!
-//! # Who gets it
+//! # Who gets it (d224, 2026-12-16 — supersedes d215's "once per account")
 //!
-//! Once per ACCOUNT (`users.id`), permanently, and only to new players:
+//! Once per CHARACTER — every alt counts on its own — for every character that
+//! was born on this server rather than imported from retail, at any level and
+//! whenever it was made. The owner (d224): "any non-imported (hence rich)
+//! character should get the starter pack, even if they passed the level 45
+//! line, or have played before the cut-off", and "I don't understand why alts
+//! should not get it. One cannot pass the good stuff between alts anyway."
 //!
-//! * a new account whose first character **starts at level 48** (the website's
-//!   level-48 starter clone) gets it at once;
-//! * a brand-new player who **starts at level 1** gets it on reaching level 45,
-//!   if that character is the account's first — no alts.
+//! * A born-here character at **level 45 or above** is paid on its next
+//!   `/announcements` (the next login): no mass write, a natural backfill.
+//! * One **below 45** is paid on reaching 45, as d215 did for a level-1 start.
+//!   Paying those at once would hand a pack to every unplayed level-1
+//!   "Adventurer" an unknown device is given (over a thousand on production)
+//!   and make a new alt an instant pack; 45 keeps it for characters someone
+//!   actually plays.
+//! * Never: a **retail import**, an **arena AI copy** (`arena_ai_copy_users`),
+//!   an operator **test character** (`test_characters`; its level is set by hand).
 //!
-//! "New" means the account had no character when this shipped: the migration
-//! records every such account as `existing` in `starter_pack_accounts`, so a
-//! veteran is never paid and nothing is backfilled. "Starts at" is the level the
-//! character had the first time this module saw it (`starter_pack_alt_seen`,
-//! recorded on every `/announcements`): 1 for a fresh character, 48 for the
-//! starter clone. A retail import arrives at its own level — anything else — and
-//! is not a starter, so it is never paid. Another alt that has been played
-//! (level above 1) means the character is not the account's first; an unplayed
-//! level-1 "Adventurer" (the throwaway an unknown device is handed) does not
-//! count. Arena AI copies are never paid.
+//! "A character" is its alt key, `COALESCE(source_alt_uuid, characters.id)` —
+//! the identity every per-alt table here uses — and the ledger is
+//! `starter_pack_characters`, one row per (account, alt key), ever.
+//!
+//! # The import rule ([`origin`])
+//!
+//! The arena keeps no "imported" flag; the website decides what it sends, and
+//! the alt id it sends says where the character came from:
+//!
+//! * `source_alt_uuid` is a **version-5** uuid: a character the website BUILT —
+//!   its starter clone (`uuidv5("starter:<discord>[:n]")`) or a level-1
+//!   character (`uuidv5("level1:<discord>[:n]")`), `web/lib/arena-transfer.ts`.
+//!   Born here.
+//! * any **other** `source_alt_uuid`: the retail character's own id, which the
+//!   website sends for a captured alt and for a save-file recovery (retail ids
+//!   are version 4). A retail import.
+//! * **no** `source_alt_uuid` (a row from before alts were stamped): born here
+//!   when its `tagId` is the arena's default character's (`"1234"`,
+//!   `CompleteCharacter::default`, the character an unknown device is handed),
+//!   or the website's per-account starter tag ([`starter_tag_id`], which every
+//!   starter clone is given). Any other tag is a retail import.
+//!
+//! On production (2026-12-16, live rows of players, AI copies left out) this
+//! splits cleanly: 82 of the 83 v5 alts carry the starter tag, 1,137 unstamped
+//! rows carry `1234`, 35 unstamped rows at 45-52 carry the starter tag (the
+//! pre-#318 starter clones), and the 16 other unstamped rows carry retail tags.
+//!
+//! # A character that is stamped later
+//!
+//! An unstamped row is keyed by its row id, and its parts carry no alt (the
+//! gift feed offers such a row to whichever alt is live). When that character
+//! later leaves the row, the snapshot taken of it is filed under the alt id the
+//! website names for it, and it comes back under that id. So every check first
+//! adopts the account's unstamped grants whose row's FIRST snapshot after the
+//! grant is labelled: the ledger row is re-keyed to that alt and its unclaimed
+//! parts are bound to it. Same character, one pack, and no other alt can
+//! claim its parts. (The one d215 grant on production is such a row: its
+//! character left the row 226 seconds after the grant, filed under its own
+//! alt id, with part 1 unclaimed.)
 //!
 //! # What it is
 //!
@@ -40,11 +79,18 @@
 //! # Delivery
 //!
 //! Through the arena gift channel: each part is a row of `arena_fight_gifts`
-//! with its own small negative milestone ([`milestone`]: -1, -2, -3), so the
-//! banner, the gift view and the claim are the weapon gift's own paths, and
-//! `UNIQUE (user_id, milestone)` is a second guard against paying twice. The
-//! events' milestones are at most -1,000,000 (`arena_event`), so they can never
-//! collide.
+//! with its own small negative milestone, so the banner, the gift view and the
+//! claim are the weapon gift's own paths, and `UNIQUE (user_id, milestone)` is
+//! a second guard against paying twice. Each paid character of an account gets
+//! a `slot` (0, 1, 2, ...) in the ledger, and slot `s` owns milestones
+//! `-(3s+1)..=-(3s+3)` ([`milestone`]); slot 0 is d215's -1, -2, -3, so the one
+//! pack paid under d215 keeps its rows. The events' milestones are at most
+//! -1,000,000 (`arena_event`), so they can never collide.
+//!
+//! A part is minted for the live row and stamped with the live alt
+//! (`source_alt_uuid`), and the gift feed offers a stamped row only to that alt
+//! (`arena_fight_gift::pending_rows`), so an alt's pack never lands on another
+//! alt. A part is only ever minted while its own alt is the one being played.
 //!
 //! The parts are offered ONE AFTER ANOTHER: the next is minted once the previous
 //! is claimed. Every part is a handful of lines (at most 8). Stackables and
@@ -65,13 +111,13 @@ use uuid::Uuid;
 
 use crate::arena::combat::gamedata::GRADE_PROPERTIES;
 
-/// The level a fresh character starts at.
-pub const LEVEL_1_START: i32 = 1;
-/// The level the website's starter clone starts at (152 of the character
-/// versions between levels 44 and 52 on production are at exactly 48).
-pub const LEVEL_48_START: i32 = 48;
-/// The level a level-1 starter must reach.
-pub const LEVEL_1_GRANT_AT: i32 = 45;
+/// The level a born-here character must have (or reach) to be paid. The
+/// website's starter clone starts at 48, above it, so it is paid at once.
+pub const GRANT_AT_LEVEL: i32 = 45;
+
+/// The `tagId` of the arena's default character (`CompleteCharacter::default`
+/// in `blades_lib::user_data`) — the one an unknown device is handed.
+pub const ARENA_DEFAULT_TAG: &str = "1234";
 
 /// Ebony Faerite Necklace — the top-tier necklace, required level 45 (so a
 /// level-45 and a level-48 player can both wear it), the necklace the Sigil
@@ -183,19 +229,50 @@ pub const CURRENCIES: [(Uuid, u64); 3] = [(GEMS, 500), (SIGIL, 250), (GOLD, 1_50
 /// How many gifts the pack is split into.
 pub const PARTS: usize = 3;
 
-/// The `arena_fight_gifts.milestone` of part `part` (0-based): -1, -2, -3.
-pub const fn milestone(part: usize) -> i64 {
-    -(part as i64) - 1
+/// The lowest milestone a starter-pack part may use. An arena event's
+/// milestones are `-(ordinal * 1_000_000 + seq)` with a date ordinal, so they
+/// are all at most -1,000,000.
+pub const MILESTONE_FLOOR: i64 = -999_999;
+
+/// The highest ledger slot: one account cannot have more paid characters than
+/// fit above [`MILESTONE_FLOOR`] (333,333 — `MAX_ALTS_PER_USER` is 10).
+pub const MAX_SLOT: i64 = (-MILESTONE_FLOOR) / PARTS as i64 - 1;
+
+/// The `arena_fight_gifts.milestone` of part `part` (0-based) of the pack in
+/// ledger slot `slot`: slot 0 is -1, -2, -3 (d215's), slot 1 is -4, -5, -6, ...
+pub const fn milestone(slot: i64, part: usize) -> i64 {
+    -(slot * PARTS as i64) - part as i64 - 1
 }
 
 /// Whether an `arena_fight_gifts` milestone is a starter-pack part.
 pub fn is_starter_milestone(milestone: i64) -> bool {
-    (-(PARTS as i64)..=-1).contains(&milestone)
+    (MILESTONE_FLOOR..=-1).contains(&milestone)
+}
+
+/// The 0-based part a starter-pack milestone is.
+pub fn part_of_milestone(milestone: i64) -> usize {
+    ((-milestone - 1) % PARTS as i64) as usize
 }
 
 /// The gift's server-side description.
 pub fn description(milestone: i64) -> String {
-    format!("Starter pack ({} of {PARTS})", -milestone)
+    format!(
+        "Starter pack ({} of {PARTS})",
+        part_of_milestone(milestone) + 1
+    )
+}
+
+/// The website's per-account starter `tagId` (`starterTagId` in
+/// `web/lib/arena-starter.ts`): a 31-polynomial hash of the arena user id's
+/// lowercase hyphenated text, mod 10,000, as four digits. Every starter clone
+/// of the account carries it.
+pub fn starter_tag_id(user_id: Uuid) -> String {
+    let h = user_id
+        .hyphenated()
+        .to_string()
+        .bytes()
+        .fold(0u32, |h, b| (h * 31 + u32::from(b)) % 10_000);
+    format!("{h:04}")
 }
 
 fn line(item_template_id: Uuid, quantity: u64) -> GiftItem {
@@ -262,60 +339,72 @@ pub fn part_lines<R: Rng + ?Sized>(part: usize, rng: &mut R) -> Vec<GiftItem> {
     }
 }
 
-/// Why an account is paid.
+/// Where a character came from — the import rule (see the module doc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Path {
-    /// A new account whose first character started at level 48.
-    Level48Start,
-    /// A brand-new level-1 character that reached level 45.
-    Level1ReachedLevel45,
+pub enum Origin {
+    /// A character the website built: a version-5 alt id (starter clone or
+    /// level-1 character).
+    WebsiteBuilt,
+    /// An unstamped row carrying the arena default character's tag.
+    ArenaDefault,
+    /// An unstamped row carrying the account's starter tag: a starter clone
+    /// from before starter clones had an alt id.
+    LegacyStarterClone,
+    /// Anything else: a retail character, by its retail alt id or its tag.
+    RetailImport,
 }
 
-impl Path {
+impl Origin {
     pub fn as_str(self) -> &'static str {
         match self {
-            Path::Level48Start => "level48_start",
-            Path::Level1ReachedLevel45 => "level1_reached_45",
+            Origin::WebsiteBuilt => "website_built",
+            Origin::ArenaDefault => "arena_default",
+            Origin::LegacyStarterClone => "legacy_starter_clone",
+            Origin::RetailImport => "retail_import",
         }
+    }
+
+    pub fn born_here(self) -> bool {
+        self != Origin::RetailImport
     }
 }
 
-/// What the rule looks at, for an account with no ledger row.
+/// The import rule: where the character in a row with this alt id and tag,
+/// on account `user_id`, came from.
+pub fn origin(user_id: Uuid, source_alt_uuid: Option<Uuid>, tag_id: Option<&str>) -> Origin {
+    match source_alt_uuid {
+        Some(alt) if alt.get_version_num() == 5 => Origin::WebsiteBuilt,
+        Some(_) => Origin::RetailImport,
+        None => match tag_id {
+            Some(ARENA_DEFAULT_TAG) => Origin::ArenaDefault,
+            Some(t) if t == starter_tag_id(user_id) => Origin::LegacyStarterClone,
+            _ => Origin::RetailImport,
+        },
+    }
+}
+
+/// What the rule looks at, for a character with no ledger row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Facts {
     /// The live character's level now.
     pub level: i32,
-    /// Its level the first time this module saw it.
-    pub first_seen_level: i32,
-    /// The account has another alt that has been played (level above 1).
-    pub other_played_alt: bool,
+    pub origin: Origin,
     /// The account is an arena AI copy.
     pub ai_copy: bool,
+    /// The alt is an operator test character.
+    pub test_character: bool,
 }
 
-/// The rule (see the module doc). Accounts already in the ledger — `existing`
-/// at deploy, or paid — never reach it.
-pub fn eligible(f: &Facts) -> Option<Path> {
-    if f.ai_copy || f.other_played_alt {
-        return None;
-    }
-    if f.first_seen_level == LEVEL_48_START && f.level >= LEVEL_48_START {
-        return Some(Path::Level48Start);
-    }
-    if f.first_seen_level <= LEVEL_1_START && f.level >= LEVEL_1_GRANT_AT {
-        return Some(Path::Level1ReachedLevel45);
-    }
-    None
+/// The rule (see the module doc). A character already in the ledger never
+/// reaches it.
+pub fn eligible(f: &Facts) -> bool {
+    !f.ai_copy && !f.test_character && f.origin.born_here() && f.level >= GRANT_AT_LEVEL
 }
 
 #[derive(diesel::QueryableByName)]
 struct Ledger {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    status: String,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
-    character_id: Option<Uuid>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
-    alt_uuid: Option<Uuid>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    slot: i32,
 }
 
 #[derive(diesel::QueryableByName)]
@@ -326,18 +415,14 @@ struct Live {
     source_alt_uuid: Option<Uuid>,
     #[diesel(sql_type = diesel::sql_types::Integer)]
     level: i32,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    tag_id: Option<String>,
 }
 
 #[derive(diesel::QueryableByName)]
 struct Flag {
     #[diesel(sql_type = diesel::sql_types::Bool)]
     flag: bool,
-}
-
-#[derive(diesel::QueryableByName)]
-struct FirstLevel {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    first_level: i32,
 }
 
 #[derive(diesel::QueryableByName)]
@@ -353,14 +438,15 @@ struct Part {
 pub enum Outcome {
     /// Nothing: not eligible (yet), or nothing new to mint.
     Nothing,
-    /// The account was just found eligible; part 1 was minted under this id.
-    Granted(Path, Uuid),
+    /// The character was just found eligible; part 1 was minted under this id.
+    Granted(Origin, Uuid),
     /// The next part of an already granted pack was minted under this id.
     NextPart(i64, Uuid),
 }
 
-/// Check the account playing `character_id` and mint what is due: the first
-/// part on becoming eligible, the next part once the previous one is claimed.
+/// Check the character playing in row `character_id` and mint what is due:
+/// the first part on becoming eligible, the next part once the previous one is
+/// claimed.
 ///
 /// Called on every `/announcements` before the pending arena gifts are read, so
 /// a part minted here is advertised by the same response. One transaction; the
@@ -383,7 +469,8 @@ async fn ensure_in(
 ) -> Result<Outcome> {
     let Some(live) = diesel::sql_query(
         "SELECT user_id, source_alt_uuid, \
-                COALESCE((\"character\"->>'level')::int, 0) AS level \
+                COALESCE((\"character\"->>'level')::int, 0) AS level, \
+                \"character\"->>'tagId' AS tag_id \
          FROM characters WHERE id = $1",
     )
     .bind::<diesel::sql_types::Uuid, _>(character_id)
@@ -394,124 +481,163 @@ async fn ensure_in(
         return Ok(Outcome::Nothing);
     };
     let user_id = live.user_id;
-
-    let ledger: Option<Ledger> = diesel::sql_query(
-        "SELECT status, character_id, alt_uuid FROM starter_pack_accounts WHERE user_id = $1",
-    )
-    .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .get_result(conn)
-    .await
-    .optional()?;
-    match ledger {
-        Some(l) if l.status == "granted" => {
-            let Some(paid_character) = l.character_id else {
-                return Ok(Outcome::Nothing);
-            };
-            return next_part(conn, user_id, paid_character, l.alt_uuid, now_secs).await;
-        }
-        Some(_) => return Ok(Outcome::Nothing),
-        None => {}
-    }
-
     let alt_key = live.source_alt_uuid.unwrap_or(character_id);
-    diesel::sql_query(
-        "INSERT INTO starter_pack_alt_seen (user_id, alt_key, first_level, first_seen_at) \
-         VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, alt_key) DO NOTHING",
-    )
-    .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .bind::<diesel::sql_types::Uuid, _>(alt_key)
-    .bind::<diesel::sql_types::Integer, _>(live.level)
-    .bind::<diesel::sql_types::BigInt, _>(now_secs)
-    .execute(conn)
-    .await?;
-    let FirstLevel { first_level } = diesel::sql_query(
-        "SELECT first_level FROM starter_pack_alt_seen WHERE user_id = $1 AND alt_key = $2",
-    )
-    .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .bind::<diesel::sql_types::Uuid, _>(alt_key)
-    .get_result(conn)
-    .await?;
 
-    let Flag {
-        flag: other_played_alt,
-    } = diesel::sql_query(
-        "SELECT EXISTS (SELECT 1 FROM character_versions v \
-                         WHERE v.user_id = $1 \
-                           AND COALESCE(v.source_alt_uuid, v.character_id) <> $2 \
-                           AND v.level > 1) \
-             OR EXISTS (SELECT 1 FROM starter_pack_alt_seen s \
-                         WHERE s.user_id = $1 AND s.alt_key <> $2 AND s.first_level > 1) \
-             AS flag",
-    )
-    .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .bind::<diesel::sql_types::Uuid, _>(alt_key)
-    .get_result(conn)
-    .await?;
     let Flag { flag: ai_copy } = diesel::sql_query(
         "SELECT EXISTS (SELECT 1 FROM arena_ai_copy_users WHERE user_id = $1) AS flag",
     )
     .bind::<diesel::sql_types::Uuid, _>(user_id)
     .get_result(conn)
     .await?;
+    if ai_copy {
+        return Ok(Outcome::Nothing);
+    }
 
+    adopt_unstamped_grants(conn, user_id).await?;
+    let slot = ledger_slot(conn, user_id, alt_key).await?;
+    if let Some(slot) = slot {
+        return next_part(conn, &live, character_id, slot, now_secs).await;
+    }
+
+    let Flag {
+        flag: test_character,
+    } = diesel::sql_query(
+        "SELECT EXISTS (SELECT 1 FROM test_characters WHERE alt_uuid = $1) AS flag",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(alt_key)
+    .get_result(conn)
+    .await?;
     let facts = Facts {
         level: live.level,
-        first_seen_level: first_level,
-        other_played_alt,
+        origin: origin(user_id, live.source_alt_uuid, live.tag_id.as_deref()),
         ai_copy,
+        test_character,
     };
-    let Some(path) = eligible(&facts) else {
+    if !eligible(&facts) {
         return Ok(Outcome::Nothing);
-    };
+    }
     let recorded = diesel::sql_query(
-        "INSERT INTO starter_pack_accounts \
-             (user_id, status, path, character_id, alt_uuid, level, recorded_at) \
-         VALUES ($1, 'granted', $2, $3, $4, $5, $6) ON CONFLICT (user_id) DO NOTHING",
+        "INSERT INTO starter_pack_characters \
+             (user_id, alt_key, slot, origin, character_id, alt_uuid, level, recorded_at) \
+         SELECT $1, $2, COALESCE(MAX(slot) + 1, 0), $3, $4, $5, $6, $7 \
+           FROM starter_pack_characters WHERE user_id = $1 \
+         ON CONFLICT DO NOTHING \
+         RETURNING slot",
     )
     .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .bind::<diesel::sql_types::Text, _>(path.as_str())
+    .bind::<diesel::sql_types::Uuid, _>(alt_key)
+    .bind::<diesel::sql_types::Text, _>(facts.origin.as_str())
     .bind::<diesel::sql_types::Uuid, _>(character_id)
     .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(live.source_alt_uuid)
     .bind::<diesel::sql_types::Integer, _>(live.level)
     .bind::<diesel::sql_types::BigInt, _>(now_secs)
-    .execute(conn)
-    .await?;
-    if recorded != 1 {
+    .get_result::<Ledger>(conn)
+    .await
+    .optional()?;
+    let Some(Ledger { slot }) = recorded else {
         return Ok(Outcome::Nothing);
-    }
-    let id = mint(
-        conn,
-        user_id,
-        character_id,
-        live.source_alt_uuid,
-        0,
-        now_secs,
-    )
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("starter pack part 1 already exists for {user_id}"))?;
+    };
+    let slot = i64::from(slot);
+    anyhow::ensure!(
+        slot <= MAX_SLOT,
+        "starter pack: account {user_id} has no slot left"
+    );
+    let id = mint(conn, &live, character_id, slot, 0, now_secs)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!("starter pack slot {slot} part 1 already exists for {user_id}")
+        })?;
     log::info!(
-        "starter pack (d215): account {user_id} eligible ({}) at level {} on character \
-         {character_id}; part 1 gift {id}",
-        path.as_str(),
+        "starter pack (d224): character {alt_key} of account {user_id} eligible ({}) at \
+         level {} in row {character_id}; slot {slot}, part 1 gift {id}",
+        facts.origin.as_str(),
         live.level
     );
-    Ok(Outcome::Granted(path, id))
+    Ok(Outcome::Granted(facts.origin, id))
 }
 
-/// Mint the next part of a granted pack once every earlier part is claimed.
-async fn next_part(
+async fn ledger_slot(
     conn: &mut AsyncPgConnection,
     user_id: Uuid,
+    alt_key: Uuid,
+) -> Result<Option<i64>> {
+    let row: Option<Ledger> = diesel::sql_query(
+        "SELECT slot FROM starter_pack_characters WHERE user_id = $1 AND alt_key = $2",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(user_id)
+    .bind::<diesel::sql_types::Uuid, _>(alt_key)
+    .get_result(conn)
+    .await
+    .optional()?;
+    Ok(row.map(|r| i64::from(r.slot)))
+}
+
+/// Grants made to an UNSTAMPED row whose character has since left it (see the
+/// module doc): the earliest snapshot of that row taken at or after the grant
+/// is the character itself, filed under the alt id it will come back as. Each
+/// such ledger row is re-keyed to that alt and its unclaimed parts are bound to
+/// it, so neither a second pack for it nor another alt claiming its parts is
+/// possible. Runs on every check, whichever alt is live. A snapshot with no
+/// label (a caller from before alt ids) leaves the grant as it is.
+async fn adopt_unstamped_grants(conn: &mut AsyncPgConnection, user_id: Uuid) -> Result<()> {
+    #[derive(diesel::QueryableByName)]
+    struct Adopted {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        slot: i32,
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        alt_key: Uuid,
+    }
+    let adopted: Vec<Adopted> = diesel::sql_query(
+        "UPDATE starter_pack_characters p SET alt_key = f.label, alt_uuid = f.label \
+           FROM (SELECT q.alt_key AS old_key, \
+                        (SELECT v.source_alt_uuid FROM character_versions v \
+                          WHERE v.user_id = q.user_id AND v.character_id = q.character_id \
+                            AND v.saved_at >= q.recorded_at \
+                          ORDER BY v.saved_at, v.id LIMIT 1) AS label \
+                   FROM starter_pack_characters q \
+                  WHERE q.user_id = $1 AND q.alt_uuid IS NULL) f \
+          WHERE p.user_id = $1 AND p.alt_key = f.old_key AND f.label IS NOT NULL \
+            AND NOT EXISTS (SELECT 1 FROM starter_pack_characters o \
+                             WHERE o.user_id = $1 AND o.alt_key = f.label) \
+         RETURNING p.slot, p.alt_key",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(user_id)
+    .load(conn)
+    .await?;
+    for Adopted { slot, alt_key: alt } in adopted {
+        let slot = i64::from(slot);
+        diesel::sql_query(
+            "UPDATE arena_fight_gifts SET source_alt_uuid = $2 \
+              WHERE user_id = $1 AND source_alt_uuid IS NULL AND granted_at IS NULL \
+                AND milestone BETWEEN $3 AND $4",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(user_id)
+        .bind::<diesel::sql_types::Uuid, _>(alt)
+        .bind::<diesel::sql_types::BigInt, _>(milestone(slot, PARTS - 1))
+        .bind::<diesel::sql_types::BigInt, _>(milestone(slot, 0))
+        .execute(conn)
+        .await?;
+        log::info!("starter pack (d224): account {user_id} slot {slot} bound to alt {alt}");
+    }
+    Ok(())
+}
+
+/// Mint the next part of the pack in `slot` once every earlier part is
+/// claimed. Only reached while the slot's own alt is live.
+async fn next_part(
+    conn: &mut AsyncPgConnection,
+    live: &Live,
     character_id: Uuid,
-    alt: Option<Uuid>,
+    slot: i64,
     now_secs: i64,
 ) -> Result<Outcome> {
     let parts: Vec<Part> = diesel::sql_query(
         "SELECT milestone, granted_at FROM arena_fight_gifts \
-         WHERE user_id = $1 AND milestone BETWEEN $2 AND -1",
+         WHERE user_id = $1 AND milestone BETWEEN $2 AND $3",
     )
-    .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .bind::<diesel::sql_types::BigInt, _>(milestone(PARTS - 1))
+    .bind::<diesel::sql_types::Uuid, _>(live.user_id)
+    .bind::<diesel::sql_types::BigInt, _>(milestone(slot, PARTS - 1))
+    .bind::<diesel::sql_types::BigInt, _>(milestone(slot, 0))
     .load(conn)
     .await?;
     let next = parts.len();
@@ -520,20 +646,20 @@ async fn next_part(
     }
     debug_assert!(parts.iter().all(|p| is_starter_milestone(p.milestone)));
     Ok(
-        match mint(conn, user_id, character_id, alt, next, now_secs).await? {
-            Some(id) => Outcome::NextPart(milestone(next), id),
+        match mint(conn, live, character_id, slot, next, now_secs).await? {
+            Some(id) => Outcome::NextPart(milestone(slot, next), id),
             None => Outcome::Nothing,
         },
     )
 }
 
-/// Insert part `part` as a claimable gift for `character_id` / `alt`. `None`
-/// when the part already exists.
+/// Insert part `part` of slot `slot` as a claimable gift for the live row,
+/// stamped with the live alt. `None` when the part already exists.
 async fn mint(
     conn: &mut AsyncPgConnection,
-    user_id: Uuid,
+    live: &Live,
     character_id: Uuid,
-    alt: Option<Uuid>,
+    slot: i64,
     part: usize,
     now_secs: i64,
 ) -> Result<Option<Uuid>> {
@@ -546,10 +672,10 @@ async fn mint(
          ON CONFLICT (user_id, milestone) DO NOTHING",
     )
     .bind::<diesel::sql_types::Uuid, _>(id)
-    .bind::<diesel::sql_types::Uuid, _>(user_id)
+    .bind::<diesel::sql_types::Uuid, _>(live.user_id)
     .bind::<diesel::sql_types::Uuid, _>(character_id)
-    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(alt)
-    .bind::<diesel::sql_types::BigInt, _>(milestone(part))
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(live.source_alt_uuid)
+    .bind::<diesel::sql_types::BigInt, _>(milestone(slot, part))
     .bind::<diesel::sql_types::Jsonb, _>(serde_json::to_value(&lines)?)
     .bind::<diesel::sql_types::BigInt, _>(now_secs)
     .execute(conn)
@@ -583,12 +709,17 @@ mod tests {
         )
     }
 
-    fn facts(first_seen_level: i32, level: i32) -> Facts {
+    /// A version-5 alt id (what the website mints for its starter and level-1
+    /// characters) and a version-4 one (a retail character's own id).
+    const WEB_ALT: Uuid = Uuid::from_u128(0x1234_5678_9abc_5def_8123_4567_89ab_cdef);
+    const RETAIL_ALT: Uuid = Uuid::from_u128(0x0f0e_0d0c_0b0a_4908_a29a_0667_d0b0_7179);
+
+    fn facts(origin: Origin, level: i32) -> Facts {
         Facts {
             level,
-            first_seen_level,
-            other_played_alt: false,
+            origin,
             ai_copy: false,
+            test_character: false,
         }
     }
 
@@ -597,50 +728,113 @@ mod tests {
         (0..PARTS).flat_map(|p| part_lines(p, &mut rng)).collect()
     }
 
+    // ------------------------------------------------------- the import rule
+
+    /// The website's starter tag, checked against `starterTagId` in
+    /// `web/lib/arena-starter.ts` (values computed with that function).
+    #[test]
+    fn the_starter_tag_matches_the_website() {
+        assert_eq!(starter_tag_id(Uuid::nil()), "8096");
+        assert_eq!(starter_tag_id(Uuid::max()), "5664");
+        assert_eq!(starter_tag_id(WEB_ALT), "7127");
+    }
+
+    #[test]
+    fn a_v5_alt_is_website_built_and_any_other_alt_id_is_a_retail_import() {
+        let user = Uuid::nil();
+        assert_eq!(WEB_ALT.get_version_num(), 5);
+        assert_eq!(RETAIL_ALT.get_version_num(), 4);
+        // The tag does not matter once the row carries an alt id.
+        for tag in [None, Some("1234"), Some("8096"), Some("0042")] {
+            assert_eq!(origin(user, Some(WEB_ALT), tag), Origin::WebsiteBuilt);
+            assert_eq!(origin(user, Some(RETAIL_ALT), tag), Origin::RetailImport);
+        }
+        let v7 = Uuid::now_v7();
+        assert_eq!(origin(user, Some(v7), None), Origin::RetailImport);
+    }
+
+    #[test]
+    fn an_unstamped_row_is_told_by_its_tag() {
+        let user = Uuid::nil();
+        assert_eq!(origin(user, None, Some("1234")), Origin::ArenaDefault);
+        assert_eq!(
+            origin(user, None, Some("8096")),
+            Origin::LegacyStarterClone,
+            "this account's starter tag"
+        );
+        assert_eq!(
+            origin(Uuid::max(), None, Some("8096")),
+            Origin::RetailImport,
+            "another account's starter tag"
+        );
+        assert_eq!(origin(user, None, Some("0042")), Origin::RetailImport);
+        assert_eq!(origin(user, None, None), Origin::RetailImport);
+    }
+
     // ------------------------------------------------------------ eligibility
 
-    /// A character first seen at level 48 (the starter clone) is paid at once.
+    /// A born-here character at 45 or above is paid, whatever its level and
+    /// however it was born.
     #[test]
-    fn a_level_48_start_is_paid_at_once() {
-        assert_eq!(eligible(&facts(48, 48)), Some(Path::Level48Start));
-        assert_eq!(eligible(&facts(48, 52)), Some(Path::Level48Start));
-    }
-
-    /// A level-1 start is paid at 45, not a level earlier.
-    #[test]
-    fn a_level_1_start_is_paid_on_reaching_45() {
-        for level in 1..45 {
-            assert_eq!(eligible(&facts(1, level)), None, "level {level}");
-        }
-        assert_eq!(eligible(&facts(1, 45)), Some(Path::Level1ReachedLevel45));
-        assert_eq!(eligible(&facts(1, 60)), Some(Path::Level1ReachedLevel45));
-    }
-
-    /// A character that arrived at any other level is an import, not a start:
-    /// never paid, whatever level it reaches.
-    #[test]
-    fn an_import_at_its_own_level_is_never_paid() {
-        for first in [2, 10, 44, 45, 47, 49, 60, 80] {
-            assert_eq!(eligible(&facts(first, 90)), None, "first seen at {first}");
+    fn a_born_here_character_at_45_or_above_is_paid() {
+        for o in [
+            Origin::WebsiteBuilt,
+            Origin::ArenaDefault,
+            Origin::LegacyStarterClone,
+        ] {
+            for level in [45, 48, 52, 60, 100] {
+                assert!(eligible(&facts(o, level)), "{o:?} at {level}");
+            }
+            for level in [0, 1, 10, 44] {
+                assert!(!eligible(&facts(o, level)), "{o:?} at {level}");
+            }
         }
     }
 
-    /// Another played alt means this is not the account's first character.
+    /// A retail import is never paid, at any level.
     #[test]
-    fn an_account_with_another_played_alt_is_never_paid() {
-        let mut f = facts(48, 48);
-        f.other_played_alt = true;
-        assert_eq!(eligible(&f), None);
-        let mut f = facts(1, 45);
-        f.other_played_alt = true;
-        assert_eq!(eligible(&f), None);
+    fn a_retail_import_is_never_paid() {
+        for level in [1, 44, 45, 48, 60, 100] {
+            assert!(!eligible(&facts(Origin::RetailImport, level)), "{level}");
+        }
     }
 
     #[test]
-    fn an_ai_copy_is_never_paid() {
-        let mut f = facts(48, 48);
+    fn an_ai_copy_or_a_test_character_is_never_paid() {
+        let mut f = facts(Origin::WebsiteBuilt, 48);
         f.ai_copy = true;
-        assert_eq!(eligible(&f), None);
+        assert!(!eligible(&f));
+        let mut f = facts(Origin::WebsiteBuilt, 48);
+        f.test_character = true;
+        assert!(!eligible(&f));
+    }
+
+    /// Slot 0 is d215's -1..-3, so the pack d215 paid keeps its rows; every
+    /// slot's parts are their own, and none reaches an event's milestones.
+    #[test]
+    fn every_slot_has_its_own_milestones() {
+        assert_eq!(
+            (0..PARTS).map(|p| milestone(0, p)).collect::<Vec<_>>(),
+            [-1, -2, -3]
+        );
+        assert_eq!(
+            (0..PARTS).map(|p| milestone(1, p)).collect::<Vec<_>>(),
+            [-4, -5, -6]
+        );
+        let mut seen = HashSet::new();
+        for slot in (0..50).chain([MAX_SLOT]) {
+            for p in 0..PARTS {
+                let m = milestone(slot, p);
+                assert!(is_starter_milestone(m), "{slot}/{p}");
+                assert_eq!(part_of_milestone(m), p);
+                assert!(seen.insert(m));
+                assert!(crate::arena::arena_event::event_of_milestone(m).is_none());
+            }
+        }
+        assert!(milestone(MAX_SLOT, PARTS - 1) >= MILESTONE_FLOOR);
+        assert!(!is_starter_milestone(MILESTONE_FLOOR - 1));
+        assert_eq!(description(-4), "Starter pack (1 of 3)");
+        assert_eq!(description(-6), "Starter pack (3 of 3)");
     }
 
     // --------------------------------------------------------------- contents
@@ -699,14 +893,13 @@ mod tests {
                 "part {p}: {}",
                 lines.len()
             );
-            let m = milestone(p);
+            let m = milestone(0, p);
             assert!(m < 0 && is_starter_milestone(m));
             assert!(crate::arena::arena_event::event_of_milestone(m).is_none());
             assert!(seen.insert(m));
         }
         assert!(part_lines(PARTS, &mut rng).is_empty());
         assert!(!is_starter_milestone(0) && !is_starter_milestone(25));
-        assert!(!is_starter_milestone(milestone(PARTS)));
         for e in crate::arena::arena_event::events() {
             assert!(!is_starter_milestone(e.milestone(0)));
         }
@@ -825,11 +1018,14 @@ mod tests {
         // #731: when a gift becomes claimable.
         "\nALTER TABLE arena_fight_gifts ADD COLUMN IF NOT EXISTS available_from BIGINT;\n"
     );
-    const STARTER_UP: &str =
+    const D215_UP: &str =
         include_str!("../../migrations/2026-12-15-170300-0000_d215_starter_pack/up.sql");
+    const D224_UP: &str = include_str!(
+        "../../migrations/2026-12-16-230000-0000_d224_starter_pack_per_character/up.sql"
+    );
 
-    /// A fresh schema with the tables the rule reads. `before` runs before the
-    /// starter-pack migration — the accounts that exist at deploy.
+    /// A fresh schema with the tables the rule reads, and d215's migration
+    /// applied (as on production) unless `d215` is false.
     async fn fixture() -> Option<AsyncPgConnection> {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
             eprintln!("TEST_DATABASE_URL unset; skipping");
@@ -844,7 +1040,7 @@ mod tests {
             format!("CREATE SCHEMA {name}"),
             format!("SET LOCAL search_path TO {name}"),
             "CREATE TABLE users (id UUID PRIMARY KEY)".into(),
-            "CREATE TABLE characters (id UUID PRIMARY KEY, user_id UUID NOT NULL, \
+            "CREATE TABLE characters (id UUID PRIMARY KEY, user_id UUID NOT NULL UNIQUE, \
              character JSONB NOT NULL, source_alt_uuid UUID)"
                 .into(),
             "CREATE TABLE character_versions (id UUID PRIMARY KEY, character_id UUID NOT NULL, \
@@ -852,6 +1048,8 @@ mod tests {
              saved_at BIGINT NOT NULL DEFAULT 0)"
                 .into(),
             "CREATE TABLE arena_ai_copy_users (user_id UUID PRIMARY KEY)".into(),
+            "CREATE TABLE test_characters (alt_uuid UUID PRIMARY KEY, user_id UUID NOT NULL)"
+                .into(),
         ] {
             exec(&mut conn, &s).await;
         }
@@ -861,31 +1059,59 @@ mod tests {
         Some(conn)
     }
 
-    async fn migrate(conn: &mut AsyncPgConnection) {
-        for s in statements(STARTER_UP) {
+    async fn run(conn: &mut AsyncPgConnection, sql: &str) {
+        for s in statements(sql) {
             exec(conn, &s).await;
         }
     }
 
-    /// An account with a live character at `level`; returns (user, character).
-    async fn account(conn: &mut AsyncPgConnection, level: i32, alt: Option<Uuid>) -> (Uuid, Uuid) {
-        let (user, character) = (Uuid::new_v4(), Uuid::new_v4());
+    /// Production's order: d215 ran on 2026-12-15 (marking every account that
+    /// had a character `existing`), d224 after it.
+    async fn migrate(conn: &mut AsyncPgConnection) {
+        run(conn, D215_UP).await;
+        run(conn, D224_UP).await;
+    }
+
+    async fn new_user(conn: &mut AsyncPgConnection) -> Uuid {
+        let user = Uuid::new_v4();
         diesel::sql_query("INSERT INTO users (id) VALUES ($1)")
             .bind::<diesel::sql_types::Uuid, _>(user)
             .execute(conn)
             .await
             .unwrap();
+        user
+    }
+
+    /// An account whose live row holds a character at `level` with tag `tag`
+    /// and alt `alt`; returns (user, row id).
+    async fn account(
+        conn: &mut AsyncPgConnection,
+        level: i32,
+        alt: Option<Uuid>,
+        tag: &str,
+    ) -> (Uuid, Uuid) {
+        let user = new_user(conn).await;
+        let character = Uuid::new_v4();
         diesel::sql_query(
             "INSERT INTO characters (id, user_id, character, source_alt_uuid) VALUES ($1, $2, $3, $4)",
         )
         .bind::<diesel::sql_types::Uuid, _>(character)
         .bind::<diesel::sql_types::Uuid, _>(user)
-        .bind::<diesel::sql_types::Jsonb, _>(serde_json::json!({"name": "Hero", "level": level}))
+        .bind::<diesel::sql_types::Jsonb, _>(
+            serde_json::json!({"name": "Hero", "level": level, "tagId": tag}),
+        )
         .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(alt)
         .execute(conn)
         .await
         .unwrap();
         (user, character)
+    }
+
+    /// A v5 alt id, as the website mints for its starter and level-1 alts.
+    fn web_alt() -> Uuid {
+        uuid::Builder::from_random_bytes(*Uuid::new_v4().as_bytes())
+            .with_version(uuid::Version::Sha1)
+            .into_uuid()
     }
 
     async fn set_level(conn: &mut AsyncPgConnection, character: Uuid, level: i32) {
@@ -900,64 +1126,116 @@ mod tests {
         .unwrap();
     }
 
-    async fn park_alt(conn: &mut AsyncPgConnection, user: Uuid, character: Uuid, level: i32) {
+    /// Switch the row to another alt, as `switch-alt` does: the outgoing
+    /// character is snapshotted under `outgoing_label` at `at`, and the row
+    /// takes the incoming alt and its level.
+    async fn switch(
+        conn: &mut AsyncPgConnection,
+        user: Uuid,
+        character: Uuid,
+        outgoing_label: Option<Uuid>,
+        incoming: Option<Uuid>,
+        level: i32,
+        at: i64,
+    ) {
         diesel::sql_query(
-            "INSERT INTO character_versions (id, character_id, user_id, source_alt_uuid, level) \
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO character_versions \
+             (id, character_id, user_id, source_alt_uuid, level, saved_at) \
+             SELECT $1, id, user_id, $2, (character->>'level')::int, $3 FROM characters \
+              WHERE id = $4",
         )
         .bind::<diesel::sql_types::Uuid, _>(Uuid::new_v4())
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(outgoing_label)
+        .bind::<diesel::sql_types::BigInt, _>(at)
         .bind::<diesel::sql_types::Uuid, _>(character)
-        .bind::<diesel::sql_types::Uuid, _>(user)
-        .bind::<diesel::sql_types::Uuid, _>(Uuid::new_v4())
-        .bind::<diesel::sql_types::Integer, _>(level)
         .execute(conn)
         .await
         .unwrap();
+        diesel::sql_query("UPDATE characters SET source_alt_uuid = $2 WHERE id = $1")
+            .bind::<diesel::sql_types::Uuid, _>(character)
+            .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(incoming)
+            .execute(conn)
+            .await
+            .unwrap();
+        set_level(conn, character, level).await;
+        let _ = user;
     }
 
-    async fn rows(conn: &mut AsyncPgConnection, user: Uuid) -> Vec<(i64, bool)> {
-        let parts: Vec<Part> = diesel::sql_query(
-            "SELECT milestone, granted_at FROM arena_fight_gifts WHERE user_id = $1 \
-             ORDER BY milestone DESC",
+    #[derive(diesel::QueryableByName, Debug, PartialEq)]
+    struct GiftRow {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        milestone: i64,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
+        source_alt_uuid: Option<Uuid>,
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        granted: bool,
+    }
+
+    async fn rows(conn: &mut AsyncPgConnection, user: Uuid) -> Vec<GiftRow> {
+        diesel::sql_query(
+            "SELECT milestone, source_alt_uuid, granted_at IS NOT NULL AS granted \
+             FROM arena_fight_gifts WHERE user_id = $1 ORDER BY milestone DESC",
         )
         .bind::<diesel::sql_types::Uuid, _>(user)
         .load(conn)
         .await
-        .unwrap();
-        parts
-            .into_iter()
-            .map(|p| (p.milestone, p.granted_at.is_some()))
-            .collect()
+        .unwrap()
     }
 
-    async fn claim_all(conn: &mut AsyncPgConnection, character: Uuid) {
-        for row in crate::arena::arena_fight_gift::pending_for_live_alt(conn, character)
+    async fn claim_all(conn: &mut AsyncPgConnection, character: Uuid) -> usize {
+        let pending = crate::arena::arena_fight_gift::pending_for_live_alt(conn, character)
             .await
-            .unwrap()
-        {
+            .unwrap();
+        for row in &pending {
             assert!(
                 crate::arena::arena_fight_gift::mark_granted(conn, row.id, NOW)
                     .await
                     .unwrap()
             );
         }
+        pending.len()
     }
 
-    /// The whole life of a level-48 start: paid at first sight, the parts one
-    /// after another as each is claimed, offered to the alt that earned it,
-    /// and then never again.
+    /// Claim every part of the pack the live alt is offered, one after another.
+    async fn take_whole_pack(conn: &mut AsyncPgConnection, character: Uuid) {
+        for _ in 0..PARTS {
+            assert_eq!(claim_all(conn, character).await, 1);
+            ensure(conn, character, NOW).await.unwrap();
+        }
+        assert_eq!(claim_all(conn, character).await, 0);
+    }
+
+    async fn ledger_count(conn: &mut AsyncPgConnection, user: Uuid) -> i64 {
+        #[derive(diesel::QueryableByName)]
+        struct N {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            n: i64,
+        }
+        let N { n } = diesel::sql_query(
+            "SELECT count(*) AS n FROM starter_pack_characters WHERE user_id = $1",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(user)
+        .get_result(conn)
+        .await
+        .unwrap();
+        n
+    }
+
+    /// A born-here character above 45 is paid at first sight, the parts one
+    /// after another as each is claimed, offered to its own alt, and then
+    /// never again.
     #[tokio::test]
-    async fn a_new_level_48_account_gets_every_part_once() {
+    async fn a_fresh_character_above_45_gets_every_part_once() {
         let Some(mut conn) = fixture().await else {
             return;
         };
         migrate(&mut conn).await;
-        let alt = Uuid::new_v4();
-        let (user, character) = account(&mut conn, 48, Some(alt)).await;
+        let alt = web_alt();
+        let (user, character) = account(&mut conn, 60, Some(alt), "0007").await;
 
         let out = ensure(&mut conn, character, NOW).await.unwrap();
         assert!(
-            matches!(out, Outcome::Granted(Path::Level48Start, _)),
+            matches!(out, Outcome::Granted(Origin::WebsiteBuilt, _)),
             "{out:?}"
         );
         let pending = crate::arena::arena_fight_gift::pending_for_live_alt(&mut conn, character)
@@ -976,8 +1254,6 @@ mod tests {
                 Outcome::Nothing
             );
         }
-        assert_eq!(rows(&mut conn, user).await, vec![(-1, false)]);
-
         for (k, m) in [(1usize, -2i64), (2, -3)] {
             claim_all(&mut conn, character).await;
             let out = ensure(&mut conn, character, NOW).await.unwrap();
@@ -987,27 +1263,76 @@ mod tests {
             );
         }
         claim_all(&mut conn, character).await;
-        for level in [48, 49, 60] {
+        for level in [60, 61, 80] {
             set_level(&mut conn, character, level).await;
             assert_eq!(
                 ensure(&mut conn, character, NOW).await.unwrap(),
                 Outcome::Nothing
             );
         }
+        let got: Vec<_> = rows(&mut conn, user)
+            .await
+            .into_iter()
+            .map(|r| (r.milestone, r.source_alt_uuid, r.granted))
+            .collect();
         assert_eq!(
-            rows(&mut conn, user).await,
-            vec![(-1, true), (-2, true), (-3, true)]
+            got,
+            vec![
+                (-1, Some(alt), true),
+                (-2, Some(alt), true),
+                (-3, Some(alt), true)
+            ]
         );
+        assert_eq!(ledger_count(&mut conn, user).await, 1);
     }
 
-    /// A level-1 start: nothing until 45, then the pack.
+    /// A character that existed before d215 shipped (its account marked
+    /// `existing`) is paid now: the cut-off is gone. So is a character that
+    /// passed 45 long ago, and the level-48 starter clone.
     #[tokio::test]
-    async fn a_new_level_1_account_is_paid_at_45() {
+    async fn a_pre_cutoff_fresh_character_gets_it() {
+        let Some(mut conn) = fixture().await else {
+            return;
+        };
+        let (old_default, c1) = account(&mut conn, 52, None, ARENA_DEFAULT_TAG).await;
+        let (old_clone, c2) = account(&mut conn, 48, None, "0000").await;
+        let tag = starter_tag_id(old_clone);
+        diesel::sql_query(
+            "UPDATE characters SET character = jsonb_set(character, '{tagId}', to_jsonb($2::text)) \
+             WHERE id = $1",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(c2)
+        .bind::<diesel::sql_types::Text, _>(tag)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let (old_web, c3) = account(&mut conn, 45, Some(web_alt()), "0001").await;
+        migrate(&mut conn).await;
+        // Re-running the idempotent migrations changes nothing.
+        migrate(&mut conn).await;
+
+        for (user, c, want) in [
+            (old_default, c1, Origin::ArenaDefault),
+            (old_clone, c2, Origin::LegacyStarterClone),
+            (old_web, c3, Origin::WebsiteBuilt),
+        ] {
+            let out = ensure(&mut conn, c, NOW).await.unwrap();
+            assert!(
+                matches!(out, Outcome::Granted(o, _) if o == want),
+                "{out:?}"
+            );
+            assert_eq!(rows(&mut conn, user).await.len(), 1);
+        }
+    }
+
+    /// A born-here character below 45 waits for 45.
+    #[tokio::test]
+    async fn a_fresh_character_below_45_is_paid_on_reaching_45() {
         let Some(mut conn) = fixture().await else {
             return;
         };
         migrate(&mut conn).await;
-        let (user, character) = account(&mut conn, 1, None).await;
+        let (user, character) = account(&mut conn, 1, Some(web_alt()), "0003").await;
         for level in [1, 10, 44] {
             set_level(&mut conn, character, level).await;
             assert_eq!(
@@ -1015,111 +1340,46 @@ mod tests {
                 Outcome::Nothing
             );
         }
+        assert!(rows(&mut conn, user).await.is_empty());
+        assert_eq!(ledger_count(&mut conn, user).await, 0);
         set_level(&mut conn, character, 45).await;
-        let out = ensure(&mut conn, character, NOW).await.unwrap();
-        assert!(
-            matches!(out, Outcome::Granted(Path::Level1ReachedLevel45, _)),
-            "{out:?}"
-        );
-        assert_eq!(rows(&mut conn, user).await, vec![(-1, false)]);
-    }
-
-    /// An account that had a character when the migration ran is `existing`:
-    /// never paid, not on the level-48 path nor the level-1 one.
-    #[tokio::test]
-    async fn an_existing_account_is_never_paid() {
-        let Some(mut conn) = fixture().await else {
-            return;
-        };
-        let (old48, c48) = account(&mut conn, 48, None).await;
-        let (old1, c1) = account(&mut conn, 1, None).await;
-        // An account whose only character is parked counts too.
-        let parked = Uuid::new_v4();
-        diesel::sql_query("INSERT INTO users (id) VALUES ($1)")
-            .bind::<diesel::sql_types::Uuid, _>(parked)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        park_alt(&mut conn, parked, Uuid::new_v4(), 30).await;
-        migrate(&mut conn).await;
-        // Re-running the idempotent migration changes nothing.
-        migrate(&mut conn).await;
-
-        assert_eq!(ensure(&mut conn, c48, NOW).await.unwrap(), Outcome::Nothing);
-        for level in [1, 45, 50] {
-            set_level(&mut conn, c1, level).await;
-            assert_eq!(ensure(&mut conn, c1, NOW).await.unwrap(), Outcome::Nothing);
-        }
-        assert!(rows(&mut conn, old48).await.is_empty());
-        assert!(rows(&mut conn, old1).await.is_empty());
-        #[derive(diesel::QueryableByName)]
-        struct N {
-            #[diesel(sql_type = diesel::sql_types::BigInt)]
-            n: i64,
-        }
-        let N { n } = diesel::sql_query(
-            "SELECT count(*) AS n FROM starter_pack_accounts WHERE status = 'existing'",
-        )
-        .get_result(&mut conn)
-        .await
-        .unwrap();
-        assert_eq!(n, 3);
-    }
-
-    /// Alts: a played alt anywhere on the account excludes it; an unplayed
-    /// level-1 throwaway does not.
-    #[tokio::test]
-    async fn a_played_alt_excludes_the_account_and_a_throwaway_does_not() {
-        let Some(mut conn) = fixture().await else {
-            return;
-        };
-        migrate(&mut conn).await;
-
-        let (played, c) = account(&mut conn, 48, Some(Uuid::new_v4())).await;
-        park_alt(&mut conn, played, c, 20).await;
-        assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
-        assert!(rows(&mut conn, played).await.is_empty());
-
-        let (thrown, c) = account(&mut conn, 48, Some(Uuid::new_v4())).await;
-        park_alt(&mut conn, thrown, c, 1).await;
         assert!(matches!(
-            ensure(&mut conn, c, NOW).await.unwrap(),
-            Outcome::Granted(Path::Level48Start, _)
+            ensure(&mut conn, character, NOW).await.unwrap(),
+            Outcome::Granted(Origin::WebsiteBuilt, _)
         ));
-
-        // A level-1 character seen earlier as a different alt: the account's
-        // first alt was played to 30 and is now parked; the new level-1 alt that
-        // reaches 45 is not the account's first character.
-        let (second, c) = account(&mut conn, 30, Some(Uuid::new_v4())).await;
-        assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
-        diesel::sql_query("UPDATE characters SET source_alt_uuid = $2 WHERE id = $1")
-            .bind::<diesel::sql_types::Uuid, _>(c)
-            .bind::<diesel::sql_types::Uuid, _>(Uuid::new_v4())
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        set_level(&mut conn, c, 1).await;
-        assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
-        set_level(&mut conn, c, 45).await;
-        assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
-        assert!(rows(&mut conn, second).await.is_empty());
     }
 
-    /// A retail import onto a new account arrives at its own level: never paid.
-    /// An AI copy is never paid.
+    /// A retail import is never paid, at any level, whether its row carries
+    /// the retail alt id or (from before alt ids) only a retail tag.
     #[tokio::test]
-    async fn an_import_and_an_ai_copy_are_never_paid() {
+    async fn an_imported_character_is_never_paid_at_any_level() {
         let Some(mut conn) = fixture().await else {
             return;
         };
         migrate(&mut conn).await;
-        let (imported, c) = account(&mut conn, 70, Some(Uuid::new_v4())).await;
-        assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
-        set_level(&mut conn, c, 71).await;
-        assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
-        assert!(rows(&mut conn, imported).await.is_empty());
+        let (stamped, c) = account(&mut conn, 1, Some(Uuid::new_v4()), "0420").await;
+        for level in [1, 44, 45, 48, 60, 100] {
+            set_level(&mut conn, c, level).await;
+            assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
+        }
+        assert!(rows(&mut conn, stamped).await.is_empty());
 
-        let (ai, c) = account(&mut conn, 48, Some(Uuid::new_v4())).await;
+        let (unstamped, c) = account(&mut conn, 48, None, "0420").await;
+        assert_ne!(starter_tag_id(unstamped), "0420");
+        for level in [48, 90] {
+            set_level(&mut conn, c, level).await;
+            assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
+        }
+        assert!(rows(&mut conn, unstamped).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ai_copy_and_a_test_character_are_never_paid() {
+        let Some(mut conn) = fixture().await else {
+            return;
+        };
+        migrate(&mut conn).await;
+        let (ai, c) = account(&mut conn, 48, Some(web_alt()), "0001").await;
         diesel::sql_query("INSERT INTO arena_ai_copy_users (user_id) VALUES ($1)")
             .bind::<diesel::sql_types::Uuid, _>(ai)
             .execute(&mut conn)
@@ -1127,6 +1387,185 @@ mod tests {
             .unwrap();
         assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
         assert!(rows(&mut conn, ai).await.is_empty());
+
+        let alt = web_alt();
+        let (tester, c) = account(&mut conn, 60, Some(alt), "0002").await;
+        diesel::sql_query("INSERT INTO test_characters (alt_uuid, user_id) VALUES ($1, $2)")
+            .bind::<diesel::sql_types::Uuid, _>(alt)
+            .bind::<diesel::sql_types::Uuid, _>(tester)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(ensure(&mut conn, c, NOW).await.unwrap(), Outcome::Nothing);
+        assert!(rows(&mut conn, tester).await.is_empty());
+    }
+
+    /// Each alt of an account gets its own pack once, on its own milestones,
+    /// and a pack is only ever offered to — and continued for — its own alt.
+    #[tokio::test]
+    async fn each_alt_gets_its_own_pack_once_and_it_lands_on_that_alt() {
+        let Some(mut conn) = fixture().await else {
+            return;
+        };
+        migrate(&mut conn).await;
+        let (a, b) = (web_alt(), web_alt());
+        let (user, row) = account(&mut conn, 48, Some(a), "0005").await;
+
+        // Alt A is paid part 1, then the player switches to B without claiming.
+        assert!(matches!(
+            ensure(&mut conn, row, NOW).await.unwrap(),
+            Outcome::Granted(..)
+        ));
+        switch(&mut conn, user, row, Some(a), Some(b), 50, NOW + 10).await;
+
+        // B does not see A's part, and gets its own pack on slot 1.
+        let out = ensure(&mut conn, row, NOW).await.unwrap();
+        assert!(matches!(out, Outcome::Granted(..)), "{out:?}");
+        let pending = crate::arena::arena_fight_gift::pending_for_live_alt(&mut conn, row)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].source_alt_uuid, Some(b));
+        assert_eq!(pending[0].milestone, -4);
+        take_whole_pack(&mut conn, row).await;
+
+        // While B is live, A's pack does not advance.
+        assert_eq!(ensure(&mut conn, row, NOW).await.unwrap(), Outcome::Nothing);
+
+        // Back on A: its own part 1 is waiting, and the rest follows.
+        switch(&mut conn, user, row, Some(b), Some(a), 48, NOW + 20).await;
+        assert_eq!(ensure(&mut conn, row, NOW).await.unwrap(), Outcome::Nothing);
+        take_whole_pack(&mut conn, row).await;
+
+        // Never again for either.
+        for (alt, label) in [(b, a), (a, b)] {
+            switch(&mut conn, user, row, Some(label), Some(alt), 60, NOW + 30).await;
+            assert_eq!(ensure(&mut conn, row, NOW).await.unwrap(), Outcome::Nothing);
+        }
+        let got: Vec<_> = rows(&mut conn, user)
+            .await
+            .into_iter()
+            .map(|r| (r.milestone, r.source_alt_uuid, r.granted))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (-1, Some(a), true),
+                (-2, Some(a), true),
+                (-3, Some(a), true),
+                (-4, Some(b), true),
+                (-5, Some(b), true),
+                (-6, Some(b), true),
+            ]
+        );
+        assert_eq!(ledger_count(&mut conn, user).await, 2);
+    }
+
+    /// The account paid under d215 keeps its pack on slot 0 and that
+    /// character is not paid again; another alt on the account now is.
+    #[tokio::test]
+    async fn a_d215_grant_is_carried_over_and_never_paid_twice() {
+        let Some(mut conn) = fixture().await else {
+            return;
+        };
+        run(&mut conn, D215_UP).await;
+        let a = web_alt();
+        let (user, row) = account(&mut conn, 48, Some(a), "0006").await;
+        // d215 pays it (inserted as d215's ensure did) ...
+        diesel::sql_query(
+            "INSERT INTO starter_pack_accounts \
+             (user_id, status, path, character_id, alt_uuid, level, recorded_at) \
+             VALUES ($1, 'granted', 'level48_start', $2, $3, 48, $4)",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(user)
+        .bind::<diesel::sql_types::Uuid, _>(row)
+        .bind::<diesel::sql_types::Uuid, _>(a)
+        .bind::<diesel::sql_types::BigInt, _>(NOW - 100)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        diesel::sql_query(
+            "INSERT INTO arena_fight_gifts \
+             (id, user_id, character_id, source_alt_uuid, milestone, item, created_at, granted_at) \
+             VALUES ($1, $2, $3, $4, -1, '[]'::jsonb, $5, $5)",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(Uuid::new_v4())
+        .bind::<diesel::sql_types::Uuid, _>(user)
+        .bind::<diesel::sql_types::Uuid, _>(row)
+        .bind::<diesel::sql_types::Uuid, _>(a)
+        .bind::<diesel::sql_types::BigInt, _>(NOW - 100)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        // ... then d224 ships.
+        run(&mut conn, D224_UP).await;
+
+        // The carried-over pack continues with part 2, not a new pack.
+        let out = ensure(&mut conn, row, NOW).await.unwrap();
+        assert!(matches!(out, Outcome::NextPart(-2, _)), "{out:?}");
+        assert_eq!(claim_all(&mut conn, row).await, 1);
+        let out = ensure(&mut conn, row, NOW).await.unwrap();
+        assert!(matches!(out, Outcome::NextPart(-3, _)), "{out:?}");
+        assert_eq!(claim_all(&mut conn, row).await, 1);
+        assert_eq!(ensure(&mut conn, row, NOW).await.unwrap(), Outcome::Nothing);
+
+        // A second alt of that account is paid now, on slot 1.
+        let b = web_alt();
+        switch(&mut conn, user, row, Some(a), Some(b), 49, NOW + 10).await;
+        let out = ensure(&mut conn, row, NOW).await.unwrap();
+        assert!(matches!(out, Outcome::Granted(..)), "{out:?}");
+        assert_eq!(rows(&mut conn, user).await.last().unwrap().milestone, -4);
+    }
+
+    /// An unstamped character paid under its row id and later stamped with an
+    /// alt id is the same character: no second pack, and its unclaimed parts
+    /// follow it to the alt id. An alt that merely lived in the same row
+    /// afterwards is a different character and gets its own.
+    #[tokio::test]
+    async fn an_unstamped_character_stamped_later_is_not_paid_twice() {
+        let Some(mut conn) = fixture().await else {
+            return;
+        };
+        migrate(&mut conn).await;
+        let (user, row) = account(&mut conn, 46, None, ARENA_DEFAULT_TAG).await;
+        assert!(matches!(
+            ensure(&mut conn, row, NOW).await.unwrap(),
+            Outcome::Granted(Origin::ArenaDefault, _)
+        ));
+        // It leaves (filed under S, the id the website names for it), alt B
+        // is played and leaves too, and the character comes back as S.
+        let (s, b) = (web_alt(), web_alt());
+        switch(&mut conn, user, row, Some(s), Some(b), 47, NOW + 10).await;
+        // Before the check, B would be offered the unstamped part 1 ...
+        let before = crate::arena::arena_fight_gift::pending_for_live_alt(&mut conn, row)
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].source_alt_uuid, None);
+        // ... B's first check binds it to S and pays B its own.
+        assert!(matches!(
+            ensure(&mut conn, row, NOW + 11).await.unwrap(),
+            Outcome::Granted(..)
+        ));
+        let pending = crate::arena::arena_fight_gift::pending_for_live_alt(&mut conn, row)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1, "only B's own part 1");
+        assert_eq!(pending[0].source_alt_uuid, Some(b));
+        assert_eq!(pending[0].milestone, -4);
+        switch(&mut conn, user, row, Some(b), Some(s), 46, NOW + 20).await;
+
+        let out = ensure(&mut conn, row, NOW + 21).await.unwrap();
+        assert_eq!(out, Outcome::Nothing, "the same character: no new pack");
+        let pending = crate::arena::arena_fight_gift::pending_for_live_alt(&mut conn, row)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].milestone, -1);
+        assert_eq!(pending[0].source_alt_uuid, Some(s), "bound to the alt now");
+        take_whole_pack(&mut conn, row).await;
+        assert_eq!(ledger_count(&mut conn, user).await, 2);
+        assert_eq!(rows(&mut conn, user).await.len(), 4, "3 + B's part 1");
     }
 
     /// Before the migration is applied the check fails and pays nothing.
@@ -1135,7 +1574,8 @@ mod tests {
         let Some(mut conn) = fixture().await else {
             return;
         };
-        let (user, c) = account(&mut conn, 48, None).await;
+        run(&mut conn, D215_UP).await;
+        let (user, c) = account(&mut conn, 48, Some(web_alt()), "0001").await;
         // Inside the test transaction a failed statement aborts it, so check
         // the error and the absence of rows through a savepoint.
         let res = conn
