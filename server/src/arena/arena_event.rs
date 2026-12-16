@@ -147,15 +147,17 @@ pub const HAPPY_HOUR_2026_11_28: ArenaEvent = ArenaEvent {
 };
 
 /// Arwald's Saturday Free for All (tracker #731; approved by HauDrauf, prizes by
-/// the owner, d206/d221): every Saturday 20:00–22:00 UTC from 19 December 2026.
-pub const FREE_FOR_ALL_FIRST_OPEN_SECS: i64 = 1_797_710_400;
+/// the owner, d206/d221): every Saturday 15:00–17:00 UTC from 19 December 2026 —
+/// the original Free for All window. Moved from 20:00–22:00 UTC before the
+/// first one opened (Arwald, #731 2026-12-16 11:02).
+pub const FREE_FOR_ALL_FIRST_OPEN_SECS: i64 = 1_797_692_400;
 /// The Free for All's window: two hours.
 pub const FREE_FOR_ALL_WINDOW_SECS: i64 = 2 * 3_600;
 /// Weekly windows compiled in: two years of Saturdays.
 pub const FREE_FOR_ALL_WEEKS: i64 = 104;
 const WEEK_SECS: i64 = 7 * 86_400;
 
-/// The Free for All opening at `opens_at_secs` (a Saturday 20:00 UTC).
+/// The Free for All opening at `opens_at_secs` (a Saturday 15:00 UTC).
 ///
 /// HauDrauf's conditions carry over (#731, 2026-12-10): no AI opponents in the
 /// window, at most [`MAX_COUNTED_FIGHTS_PER_OPPONENT`] counted fights per
@@ -1043,20 +1045,20 @@ mod tests {
         event_by_id("free-for-all-2026-12-19").unwrap()
     }
 
-    /// #731: every Saturday 20:00–22:00 UTC from 19 December 2026, weekly; the
+    /// #731: every Saturday 15:00–17:00 UTC from 19 December 2026, weekly; the
     /// Happy Hour of 28 November is still known; ids and ordinals unique.
     #[test]
-    fn the_free_for_all_is_every_saturday_20_to_22_utc() {
+    fn the_free_for_all_is_every_saturday_15_to_17_utc() {
         use chrono::{Datelike, Timelike};
         let e = ffa();
-        assert_eq!(e.opens_at_secs, utc(2026, 12, 19, 20, 0));
-        assert_eq!(e.closes_at_secs, utc(2026, 12, 19, 22, 0));
+        assert_eq!(e.opens_at_secs, utc(2026, 12, 19, 15, 0));
+        assert_eq!(e.closes_at_secs, utc(2026, 12, 19, 17, 0));
         let all: Vec<_> = events().iter().filter(|e| e.prizes).collect();
         assert_eq!(all.len() as i64, FREE_FOR_ALL_WEEKS);
         for (i, e) in all.iter().enumerate() {
             let open = chrono::DateTime::from_timestamp(e.opens_at_secs, 0).unwrap();
             assert_eq!(open.weekday(), chrono::Weekday::Sat, "{}", e.id);
-            assert_eq!((open.hour(), open.minute()), (20, 0), "{}", e.id);
+            assert_eq!((open.hour(), open.minute()), (15, 0), "{}", e.id);
             assert_eq!(e.closes_at_secs - e.opens_at_secs, 7_200);
             assert_eq!(e.id, format!("free-for-all-{}", open.format("%Y-%m-%d")));
             if i > 0 {
@@ -1067,7 +1069,7 @@ mod tests {
             event_by_id("free-for-all-2026-12-26")
                 .unwrap()
                 .opens_at_secs,
-            utc(2026, 12, 26, 20, 0)
+            utc(2026, 12, 26, 15, 0)
         );
         assert_eq!(event_by_id(E.id), Some(&events()[0]));
         let ids: BTreeSet<_> = events().iter().map(|e| e.id).collect();
@@ -1076,7 +1078,7 @@ mod tests {
         assert_eq!(ordinals.len(), events().len());
     }
 
-    /// Window edges: a fight paired at 20:00:00 counts, at 22:00:00 not; one
+    /// Window edges: a fight paired at 15:00:00 counts, at 17:00:00 not; one
     /// against the AI never; AI is switched off exactly inside the window.
     #[test]
     fn free_for_all_window_edges_and_no_ai() {
@@ -1099,9 +1101,19 @@ mod tests {
         assert!(ai_off_at(e.opens_at_secs));
         assert!(ai_off_at(e.closes_at_secs - 1));
         assert!(!ai_off_at(e.closes_at_secs));
-        assert!(ai_off_at(utc(2027, 3, 6, 21, 59)), "a later Saturday");
-        assert!(!ai_off_at(utc(2027, 3, 6, 19, 59)));
-        assert!(!ai_off_at(utc(2027, 3, 7, 20, 30)), "a Sunday");
+        // The same edges on the wall clock (Arwald, 2026-12-16: 15:00–17:00 UTC).
+        assert_eq!(counted_event(utc(2026, 12, 19, 15, 0), true, true), Some(e));
+        assert_eq!(counted_event(utc(2026, 12, 19, 15, 0) - 1, true, true), None);
+        assert_eq!(counted_event(utc(2026, 12, 19, 17, 0) - 1, true, true), Some(e));
+        assert_eq!(counted_event(utc(2026, 12, 19, 17, 0), true, true), None);
+        // The old 20:00–22:00 window is an ordinary Saturday evening now.
+        assert_eq!(counted_event(utc(2026, 12, 19, 20, 30), true, true), None);
+        assert!(!ai_off_at(utc(2026, 12, 19, 20, 30)), "old window");
+        assert!(ai_off_at(utc(2027, 3, 6, 16, 59)), "a later Saturday");
+        assert!(ai_off_at(utc(2027, 3, 6, 15, 0)));
+        assert!(!ai_off_at(utc(2027, 3, 6, 14, 59)));
+        assert!(!ai_off_at(utc(2027, 3, 6, 17, 0)));
+        assert!(!ai_off_at(utc(2027, 3, 7, 15, 30)), "a Sunday");
     }
 
     /// 1 Sigil per counted fight from the first; a weapon at 5, 10 and 15 and
