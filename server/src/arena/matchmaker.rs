@@ -5524,8 +5524,20 @@ async fn resolve(
         let human_skill = tickets.first().and_then(|t| t.skill);
         let human_live_trophies = loadouts.get(0).and_then(live_pvp_trophies_from_loadout);
         while loadouts.len() < tickets.len() + bots {
-            let bot = match tokio::time::timeout(
-                std::time::Duration::from_millis(1500),
+            // Report #827: a draw that does not finish inside its budget is retried
+            // once before the ticket is failed. Successful draws take ~0.07 s (p99
+            // 0.11 s over 5 days of prod logs), but about one in ten stalled past the
+            // 1.5 s cap and the player got "matchmaking failed" for a fight the next
+            // search started fine. A stall is not a verdict on the roster.
+            let busy = registry.characters_in_live_matches();
+            let bot = match first_within(BOT_LOAD_ATTEMPTS, BOT_LOAD_BUDGET, |attempt| {
+                if attempt > 0 {
+                    warn!(
+                        "matchmaker: bot loadout load timed out — retrying (attempt {} of {})",
+                        attempt + 1,
+                        BOT_LOAD_ATTEMPTS
+                    );
+                }
                 load_bot_loadout(
                     db,
                     &human_char_uuid,
@@ -5534,15 +5546,15 @@ async fn resolve(
                     &ranking_config,
                     human_live_trophies,
                     game_session_id,
-                    &registry.characters_in_live_matches(),
-                ),
-            )
+                    &busy,
+                )
+            })
             .await
             {
-                Ok(b) => b,
-                Err(_) => {
+                Some(b) => b,
+                None => {
                     warn!(
-                        "matchmaker: bot loadout load timed out — returning the empty sentinel for rejection"
+                        "matchmaker: bot loadout load timed out {BOT_LOAD_ATTEMPTS} times — returning the empty sentinel for rejection"
                     );
                     crate::arena::combat::loadout::starter()
                 }
@@ -6110,8 +6122,78 @@ pub async fn cancel_match(
         .body("null"))
 }
 
+/// How long one bot draw may take before it is abandoned (report #827).
+const BOT_LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How many times a bot draw is tried before the ticket fails (report #827).
+const BOT_LOAD_ATTEMPTS: u32 = 2;
+
+/// Run `attempt(n)` up to `tries` times, each bounded by `per_try`, and return the
+/// first result that arrives in time; `None` when every try timed out.
+///
+/// The matchmaker is a single actor, so every await in it is bounded. One stalled
+/// draw used to fail the player's search outright (report #827); a second bounded
+/// try recovers the stall without ever waiting unbounded.
+async fn first_within<T, F, Fut>(
+    tries: u32,
+    per_try: std::time::Duration,
+    mut attempt: F,
+) -> Option<T>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    for n in 0..tries {
+        if let Ok(v) = tokio::time::timeout(per_try, attempt(n)).await {
+            return Some(v);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    /// Report #827: a stalled first bot draw is retried instead of failing the search.
+    #[tokio::test]
+    async fn a_stalled_bot_draw_is_retried_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = AtomicU32::new(0);
+        let got = first_within(2, std::time::Duration::from_millis(50), |n| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                n
+            }
+        })
+        .await;
+        assert_eq!(got, Some(1), "the second, prompt try is used");
+        assert_eq!(AtomicU32::load(&calls, Ordering::SeqCst), 2);
+
+        let calls = AtomicU32::new(0);
+        let never = first_within(2, std::time::Duration::from_millis(50), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(never, None, "two stalls still fail, bounded");
+        assert_eq!(AtomicU32::load(&calls, Ordering::SeqCst), 2);
+
+        let calls = AtomicU32::new(0);
+        let fast = first_within(2, std::time::Duration::from_millis(50), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { 7 }
+        })
+        .await;
+        assert_eq!(fast, Some(7));
+        assert_eq!(
+            AtomicU32::load(&calls, Ordering::SeqCst),
+            1,
+            "a prompt draw is not repeated"
+        );
+    }
 
     fn advertise_test_config() -> ArenaConfig {
         ArenaConfig {
