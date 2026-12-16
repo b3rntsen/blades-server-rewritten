@@ -1244,7 +1244,7 @@ mod tests {
     }
 
     fn first() -> &'static ArenaEvent {
-        arena_event::event_by_id("free-for-all-2026-12-19").unwrap()
+        arena_event::events().iter().find(|e| e.prizes).unwrap()
     }
 
     /// Most fights wins; places 1-3; nobody past 3rd gets a prize.
@@ -1468,15 +1468,15 @@ mod tests {
         let before = listed_events(e.opens_at_secs - 1, 8);
         assert_eq!(before.iter().map(|e| e.id).collect::<Vec<_>>(), [e.id]);
         let later = listed_events(e.opens_at_secs + 15 * 86_400, 8);
-        assert_eq!(
-            later.iter().map(|e| e.id).collect::<Vec<_>>(),
-            [
-                "free-for-all-2027-01-09",
-                "free-for-all-2027-01-02",
-                "free-for-all-2026-12-26",
-                "free-for-all-2026-12-19"
-            ]
-        );
+        // The first four windows, newest first.
+        let mut first4: Vec<_> = arena_event::events()
+            .iter()
+            .filter(|e| e.prizes)
+            .take(4)
+            .map(|e| e.id)
+            .collect();
+        first4.reverse();
+        assert_eq!(later.iter().map(|e| e.id).collect::<Vec<_>>(), first4);
         assert_eq!(event_view(e, e.opens_at_secs, false).status, "live");
         assert_eq!(event_view(e, e.closes_at_secs, false).status, "closed");
         assert_eq!(event_view(e, e.closes_at_secs, true).status, "final");
@@ -1629,9 +1629,10 @@ mod tests {
             }
         }
         // Every counted fight paid the event Sigils from the first: 2 in
-        // December (3 with December's own per-fight Sigil).
-        assert_eq!(sigil[&1], 32);
-        assert_eq!(sigil[&5], 6);
+        // December (3 with December's own per-fight Sigil), 1 from January.
+        let per = e.sigils_per_fight;
+        assert_eq!(sigil[&1], 16 * per);
+        assert_eq!(sigil[&5], 3 * per);
 
         // Ann: participation (500 Gems) + 3 weapons (the cap), all waiting for
         // the end of the window; Eve (3 fights): nothing.
@@ -1939,7 +1940,11 @@ mod tests {
         let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
         conn.begin_test_transaction().await.unwrap();
         setup(&mut conn).await;
-        let e = arena_event::event_by_id("free-for-all-2026-12-26").unwrap();
+        let e = arena_event::events()
+            .iter()
+            .filter(|e| e.prizes)
+            .nth(1)
+            .unwrap();
         let u = |n: u128| Uuid::from_u128(n);
         for (id, user) in [(11u128, 1u128), (1001, 501), (1002, 502), (1003, 503)] {
             exec(
