@@ -98,10 +98,10 @@ pub async fn get_announcements(
     // A row with no room in the backpack for any of its gear is left out until
     // there is room (tracker #651): it would hand over nothing.
     //
-    // The d215 starter pack rides the same rows: an account that has just
-    // qualified (or claimed the previous part) gets its next part minted here,
-    // so this very response advertises it. A failure (the table not yet
-    // migrated) pays nothing and costs nothing else.
+    // The starter pack (d215, per character since d224) rides the same rows: a
+    // character that has just qualified (or claimed the previous part) gets its
+    // next part minted here, so this very response advertises it. A failure
+    // (the table not yet migrated) pays nothing and costs nothing else.
     if let Err(e) = crate::starter_pack::ensure(&mut conn, character_id, now).await {
         log::warn!("announcements: starter pack check failed for {character_id}: {e}");
     }
