@@ -44,6 +44,7 @@ mod character_data;
 mod character_name_lookup;
 mod character_names;
 mod character_ops;
+mod chest_autosell;
 mod chests;
 mod community_hunt;
 mod craft;
@@ -881,6 +882,8 @@ async fn main() -> Result<()> {
                     .service(arena::weapon_gift_classes::set_weapon_gift_classes_route)
                     .service(arena::quick_ai::get_quick_ai_route)
                     .service(arena::quick_ai::set_quick_ai_route)
+                    .service(chest_autosell::get_chest_autosell_route)
+                    .service(chest_autosell::set_chest_autosell_route)
                     .service(arena::gear_calc::gear_calc_catalogue)
                     .service(arena::gear_calc::gear_calc_calculate)
                     .service(arena::gear_calc::gear_calc_loadouts)

@@ -243,6 +243,8 @@ pub async fn collect_daily_reward(
     let user_id = session.session.user_id;
     let character_id = path.into_inner();
     let globals = app_state.get_ref().clone();
+    // "Auto-sell gear from chests" (#882), read outside the transaction below.
+    let autosell = crate::chest_autosell::enabled_for(&app_state.db_pool, user_id).await;
     let mut conn = app_state.db_pool.get().await.unwrap();
 
     conn.transaction(move |mut conn| {
@@ -293,6 +295,15 @@ pub async fn collect_daily_reward(
                     &mut collect_reward.stackable_items,
                     i64::from(entry.character.0.level),
                     blades_lib::features::beginner_economy::key_seed(&roll_key),
+                );
+                // A chest day's gear, sold for gold with the switch on (#882).
+                // Every item here is chest loot: a day's own payload carries
+                // stackables only. Also on a repeat collect, so the status
+                // echoes what the first collect paid.
+                crate::chest_autosell::apply(
+                    crate::chest_autosell::seller(&globals, autosell).as_ref(),
+                    &mut collect_reward,
+                    &format!("daily reward of {character_id}"),
                 );
                 status_reward = collect_reward.clone();
                 if !already {
