@@ -35,4 +35,5 @@ pub mod salvage;
 pub mod sigil_grades;
 pub mod smithing_inputs;
 pub mod store_bundles;
+pub mod supporter_agents;
 pub mod tempering_inputs;

@@ -872,6 +872,7 @@ mod tests {
                 quantity: 200,
                 arcane_tier: None,
                 enchanting: vec![],
+                jewel_grade: None,
             }]),
             chests: JsonDbWrapper(Vec::new()),
             start_time: 100,

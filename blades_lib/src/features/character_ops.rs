@@ -440,6 +440,7 @@ pub fn apply_equipment_updates(
         })
         .map(|(slot, target)| (*slot, *target))
         .collect();
+    let accepted = refuse_second_artifact_copies(inv, accepted, tracker);
     let written: std::collections::HashSet<Uuid> = accepted.iter().map(|(s, _)| *s).collect();
 
     // Report #356: a slot whose target is the item ALREADY worn there is kept, not
@@ -516,6 +517,57 @@ pub fn apply_equipment_updates(
         }
         // else: unknown id (stale client) — skip silently, as before.
     }
+}
+
+/// #705 (Wuuthrad): an artifact is unique, so two copies of one are never worn at
+/// once. Retail could not get there (a character never owned two copies); a
+/// character that holds a second copy here anyway must not wear both, or the
+/// arena would also count the pair for Enchantment Synergy.
+///
+/// Works on the loadout the request WOULD produce: a written slot whose target is
+/// an artifact already worn in another slot of that result is refused before
+/// anything is unequipped, so the slot keeps what it had. A copy worn in a slot the
+/// request leaves alone wins; between two written slots the lower slot id wins,
+/// so the outcome does not depend on `HashMap` order.
+///
+/// A refused slot is still listed in the response's `equippedItems` /
+/// `unequippedItemSlots`, restating what it really holds, so the client does not
+/// keep showing the refused copy as worn.
+fn refuse_second_artifact_copies(
+    inv: &CompleteInventory,
+    mut accepted: Vec<(Uuid, Option<Uuid>)>,
+    tracker: &mut InventoryChangeTracker,
+) -> Vec<(Uuid, Option<Uuid>)> {
+    use crate::features::store_bundles::is_artifact;
+    let template_of = |id: &Uuid| owned_gear_item(inv, id).map(|i| i.item_template_id);
+    accepted.sort_by_key(|(slot, _)| *slot);
+    let written: std::collections::HashSet<Uuid> = accepted.iter().map(|(s, _)| *s).collect();
+    // Artifacts worn in slots the request leaves alone (an item the request moves
+    // out of its slot is no longer there, so it does not count).
+    let moved: std::collections::HashSet<Uuid> = accepted.iter().filter_map(|(_, t)| *t).collect();
+    let mut worn: std::collections::HashSet<Uuid> = inv
+        .loadout
+        .equipped_items
+        .0
+        .iter()
+        .filter(|(slot, e)| !written.contains(*slot) && !moved.contains(&e.id))
+        .map(|(_, e)| e.item.item_template_id)
+        .filter(is_artifact)
+        .collect();
+    accepted.retain(|(slot, target)| {
+        let Some(template) = target.as_ref().and_then(template_of) else {
+            return true;
+        };
+        if !is_artifact(&template) || worn.insert(template) {
+            return true;
+        }
+        tracker
+            .modified_loadout
+            .modified_equipped_items
+            .insert(*slot);
+        false
+    });
+    accepted
 }
 
 fn equip_into(
@@ -1007,6 +1059,106 @@ mod tests {
         );
         assert_eq!(worn(&inv, weapon_slot), Some(dagger));
         assert_eq!(worn(&inv, s1), Some(ring));
+    }
+
+    /// #705 (Wuuthrad): an artifact is unique. Retail never let a character hold two
+    /// copies (`LootEnhancementData._artifactFallbackRarityLevel`, the store's
+    /// `ContainsDuplicateArtifact`), so two Warlock's Rings were never worn together.
+    /// A character that holds a second copy anyway must not be able to wear both.
+    const WARLOCKS_RING: Uuid = Uuid::from_u128(0x23607f09_a103_4ed3_a0de_33e0498f8018);
+
+    fn artifact_game_data() -> crate::game_data::GameData {
+        let mut gd = slot_test_game_data();
+        gd.items_template.insert(
+            WARLOCKS_RING,
+            crate::game_data::GameDataItem {
+                name: String::new(),
+                r#type: 10,
+            },
+        );
+        gd
+    }
+
+    #[test]
+    fn a_second_copy_of_a_worn_artifact_is_not_equipped() {
+        let gd = artifact_game_data();
+        let (s1, s2): (Uuid, Uuid) = (RING_SLOT_1.parse().unwrap(), RING_SLOT_2.parse().unwrap());
+        let (a, b) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
+        let mut inv = inv();
+        wear(&mut inv, s1, a, WARLOCKS_RING);
+        inv.backpack.items.0.insert(b, item_of(WARLOCKS_RING));
+        let mut t = InventoryChangeTracker::default();
+        apply_equipment_updates(&mut inv, &HashMap::from([(s2, Some(b))]), &mut t, Some(&gd));
+        assert_eq!(worn(&inv, s1), Some(a), "the worn copy stays");
+        assert_eq!(worn(&inv, s2), None, "the second copy is refused");
+        assert!(
+            inv.backpack.items.0.contains_key(&b),
+            "and stays in the backpack"
+        );
+        // The response restates the refused slot (empty), so the client does not
+        // keep showing the refused copy as worn.
+        let update = inv.loadout.generate_client_update(&t.modified_loadout);
+        assert!(
+            update.unequipped_item_slots.contains(&s2),
+            "the refused slot is reported back"
+        );
+    }
+
+    #[test]
+    fn two_copies_of_one_artifact_named_together_are_worn_once() {
+        let gd = artifact_game_data();
+        let (s1, s2): (Uuid, Uuid) = (RING_SLOT_1.parse().unwrap(), RING_SLOT_2.parse().unwrap());
+        let (a, b) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
+        for _ in 0..32 {
+            let mut inv = inv();
+            inv.backpack.items.0.insert(a, item_of(WARLOCKS_RING));
+            inv.backpack.items.0.insert(b, item_of(WARLOCKS_RING));
+            let mut t = InventoryChangeTracker::default();
+            apply_equipment_updates(
+                &mut inv,
+                &HashMap::from([(s1, Some(a)), (s2, Some(b))]),
+                &mut t,
+                Some(&gd),
+            );
+            let worn_copies = [worn(&inv, s1), worn(&inv, s2)]
+                .iter()
+                .filter(|w| w.is_some())
+                .count();
+            assert_eq!(worn_copies, 1, "exactly one Warlock's Ring is worn");
+            assert_eq!(
+                inv.backpack.items.0.len(),
+                1,
+                "the other stays in the backpack"
+            );
+        }
+    }
+
+    #[test]
+    fn swapping_one_artifact_copy_for_the_other_in_its_own_slot_is_allowed() {
+        let gd = artifact_game_data();
+        let s1: Uuid = RING_SLOT_1.parse().unwrap();
+        let (a, b) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
+        let mut inv = inv();
+        wear(&mut inv, s1, a, WARLOCKS_RING);
+        inv.backpack.items.0.insert(b, item_of(WARLOCKS_RING));
+        let mut t = InventoryChangeTracker::default();
+        apply_equipment_updates(&mut inv, &HashMap::from([(s1, Some(b))]), &mut t, Some(&gd));
+        assert_eq!(worn(&inv, s1), Some(b));
+        assert!(inv.backpack.items.0.contains_key(&a));
+    }
+
+    #[test]
+    fn two_copies_of_an_ordinary_ring_can_still_be_worn() {
+        let gd = artifact_game_data();
+        let (s1, s2): (Uuid, Uuid) = (RING_SLOT_1.parse().unwrap(), RING_SLOT_2.parse().unwrap());
+        let (a, b) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
+        let mut inv = inv();
+        wear(&mut inv, s1, a, RING);
+        inv.backpack.items.0.insert(b, item_of(RING));
+        let mut t = InventoryChangeTracker::default();
+        apply_equipment_updates(&mut inv, &HashMap::from([(s2, Some(b))]), &mut t, Some(&gd));
+        assert_eq!(worn(&inv, s1), Some(a));
+        assert_eq!(worn(&inv, s2), Some(b));
     }
 
     const WEAPON: Uuid = Uuid::from_u128(0x11);

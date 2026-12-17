@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use actix_web::{
+    http::StatusCode,
     post,
     web::{self, Json},
 };
@@ -49,7 +50,10 @@ pub async fn set_avatar(
                 .await?
                 .into_iter()
                 .next()
-                .expect("TODO: proper error handling for not found/not permitted");
+                // A character that is not this session's (or no longer exists)
+                // used to `expect` here and panic the worker. Answer 404 like the
+                // other character routes instead.
+                .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))?;
 
             character.character.0.avatar_icon_id = Some(body.avatar_icon_id);
 

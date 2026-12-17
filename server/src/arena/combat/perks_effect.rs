@@ -171,6 +171,8 @@ fn augmented_flames_raises_a_fire_spell() {
         element_fortify: &[],
         adrenaline_physical: 0.0,
         adrenaline_elemental: 0.0,
+        opportunist_physical: 0.0,
+        opportunist_elemental: 0.0,
     };
 
     let with = m.resolve_ability(
@@ -217,6 +219,8 @@ fn maximum_power_pays_only_at_full_magicka() {
         element_fortify: &[],
         adrenaline_physical: 0.0,
         adrenaline_elemental: 0.0,
+        opportunist_physical: 0.0,
+        opportunist_elemental: 0.0,
     };
     let ravaged = CasterPerks {
         perks: &bonuses,
@@ -227,6 +231,8 @@ fn maximum_power_pays_only_at_full_magicka() {
         element_fortify: &[],
         adrenaline_physical: 0.0,
         adrenaline_elemental: 0.0,
+        opportunist_physical: 0.0,
+        opportunist_elemental: 0.0,
     };
 
     let a = comp(

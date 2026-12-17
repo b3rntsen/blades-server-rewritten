@@ -164,6 +164,20 @@ pub(crate) fn norm(name: &str) -> String {
         .to_lowercase()
 }
 
+/// Exactly a name [`combo`] can produce: "<Colour> <Adjective> <Creature>",
+/// one word from each list, in that order, case as generated. This is the name
+/// a starter is born with once "Adventurer" is taken, so "the server named it"
+/// checks must accept it too (tracker #872).
+pub(crate) fn is_generated_name(name: &str) -> bool {
+    let mut words = name.split(' ');
+    let (Some(c), Some(a), Some(n), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return false;
+    };
+    COLOURS.contains(&c) && ADJECTIVES.contains(&a) && CREATURES.contains(&n)
+}
+
 /// The starter placeholder: "Adventurer", and the website's "Adventurer 2", …
 pub(crate) fn is_default_name(name: &str) -> bool {
     let n = norm(name);

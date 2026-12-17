@@ -264,6 +264,34 @@ pub struct EquippedItems(
     pub HashMap<Uuid, SingleEquippedItem>,
 );
 
+impl EquippedItems {
+    /// This equipment as ANOTHER player's client is sent it: clones flagged
+    /// `showToOthersAsBase` shown as their retail base (see
+    /// [`crate::game_data::newblades_content::template_seen_by_others`]). The
+    /// owner's own views keep the stored items.
+    pub fn as_seen_by_others(&self) -> EquippedItems {
+        self.map_templates(crate::game_data::newblades_content::template_seen_by_others)
+    }
+
+    /// [`Self::as_seen_by_others`] against an explicit clone -> base map.
+    pub fn as_seen_by_others_with(
+        &self,
+        shown_as_base: &std::collections::HashMap<String, String>,
+    ) -> EquippedItems {
+        self.map_templates(|t| {
+            crate::game_data::newblades_content::template_seen_by_others_with(t, shown_as_base)
+        })
+    }
+
+    fn map_templates(&self, f: impl Fn(Uuid) -> Uuid) -> EquippedItems {
+        let mut out = self.clone();
+        for e in out.0.values_mut() {
+            e.item.item_template_id = f(e.item.item_template_id);
+        }
+        out
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Loadout {

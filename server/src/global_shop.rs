@@ -667,13 +667,23 @@ const SIGIL_CURRENCY: &str = "c64bcb53-41f4-41ba-892a-fe2cca423caa";
 /// offers plus the two highlights: 66 or 67 a day. 6 days would be 77-78 a day and
 /// 8 days 58-59. Seven is also a week, so an offer comes back on the same weekday.
 ///
-/// The highlights cycle on their own, two a day (see [`sigil_rotation_day`]): 41
-/// of them cannot fill two slots on each of 7 days without leaving 27 out, and
-/// cannot share one cycle with the rest at about 66 a day (that needs 20.5 days).
+/// The highlights cycle on their own, in one lane per level bracket, two a day
+/// each (see [`sigil_rotation_day`]); 41 of them cannot share one cycle with the
+/// rest at about 66 a day (that needs 20.5 days).
+///
+/// #746 (HauDrauf, Dagmar): the regular offers are dealt bracket by bracket, so
+/// every level gets its own share of each day, and the 14 lower-level
+/// `LTUltimate` highlights have a lane of their own. With all 41 in one list the
+/// 14 came as one run of 7 days, then none for 13: a level 25-34 player saw no
+/// highlight at all for 13 days in 20, and a level 56+ player none for 7.
+/// The catalogue now lists 65 or 64 regular offers and four highlights a day,
+/// 68 or 69 in all, but the client shows each player only the offers inside
+/// their level gate: at most 48 a day (levels 45-55), 41-42 at 56+, 13-15 at
+/// 25-34, 7-8 below 15 (no highlight is gated below 25).
 pub(crate) const SIGIL_ROTATION_DAYS: i64 = 7;
 
-/// Highlight (Ultimate) offers on sale each day of the #700 rotation, listed
-/// first. Retail showed two at a time as well.
+/// Highlight (Ultimate) offers on sale each day of the #700 rotation from each
+/// level lane (#746), listed first. Retail ran one per lane at a time.
 pub(crate) const SIGIL_HIGHLIGHTS_PER_DAY: usize = 2;
 
 /// Day 0 of the #700 rotation: 2026-07-01 16:00 UTC ([`CALENDAR_END`]). Fixed so
@@ -712,10 +722,60 @@ fn sigil_rotation_from_env(raw: Option<String>) -> bool {
 #[derive(Debug)]
 pub(crate) struct SigilPool {
     /// The Ultimate offers (`SigilShop_Ultimate_*`, `SigilShop_LTUltimate_*`),
-    /// the ones retail scheduled in its separate 05:00 slot.
+    /// the ones retail scheduled in its separate 05:00 slot, every lane in order.
     pub highlights: Vec<String>,
-    /// Every other Sigil offer.
+    /// The same highlights split by APK level gate, lowest bracket first (#746):
+    /// `LTUltimate` (levels 25-55), then `Ultimate` (35-100). Each lane cycles on
+    /// its own, as retail's 05:00 slot always ran one of each side by side.
+    pub highlight_lanes: Vec<Vec<String>>,
+    /// Every other Sigil offer, by (level gate, [`variety_group`], name).
     pub regular: Vec<String>,
+}
+
+impl SigilPool {
+    /// Highlights on sale each rotation day: [`SIGIL_HIGHLIGHTS_PER_DAY`] per
+    /// lane, or the whole lane if it is shorter.
+    #[cfg(test)]
+    pub(crate) fn highlights_per_day(&self) -> usize {
+        self.highlight_lanes
+            .iter()
+            .map(|l| l.len().min(SIGIL_HIGHLIGHTS_PER_DAY))
+            .sum()
+    }
+}
+
+/// The client's purchase gate for a catalogue product,
+/// `GlobalShopProduct._min/_maxPlayerLevelAllowedForPurchase` (APK, via
+/// `script/extract_economy_audit_apk.py`): the client lists an offer only to a
+/// character whose level is inside it, and `(0, 0)` means no gate. The override
+/// the server serves (`GlobalShopOverride`) has no level field, and
+/// `GET /catalogoverrides/globalshop` is the same for every character, so this
+/// gate is how retail sold each level its own variant (#746).
+pub(crate) fn offer_level_gate(product: &str) -> (u64, u64) {
+    static GATES: std::sync::OnceLock<HashMap<String, (u64, u64)>> = std::sync::OnceLock::new();
+    let gates = GATES.get_or_init(|| {
+        let raw: Value = serde_json::from_str(include_str!("../data/economy_audit_apk.json"))
+            .unwrap_or(Value::Null);
+        raw.get("offerLevelGates")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(id, g)| {
+                let n = |k: &str| g.get(k).and_then(Value::as_u64).unwrap_or(0);
+                (id.to_ascii_lowercase(), (n("min"), n("max")))
+            })
+            .collect()
+    });
+    gates
+        .get(&product.to_ascii_lowercase())
+        .copied()
+        .unwrap_or((0, 0))
+}
+
+/// Whether the client lists an offer with `gate` to a character of `level`.
+#[cfg(test)]
+pub(crate) fn level_gate_admits(gate: (u64, u64), level: u64) -> bool {
+    gate == (0, 0) || (gate.0 <= level && level <= gate.1)
 }
 
 /// Group key that interleaves categories across the days: `Weapon`, `Armor`,
@@ -730,12 +790,48 @@ fn sigil_category(editor_name: &str) -> &str {
     rest.split('_').next().unwrap_or(rest)
 }
 
+/// The item group an offer is dealt by: weapon class, armour slot or shield for
+/// gear (read from the item template), else its [`sigil_category`] (`Jewelry`,
+/// `SoulGem`, `Jewel`, `TownMaterials`, ...).
+///
+/// NOT RETAIL (the order, not the pool). Tracker #841 (HauDrauf, 2026-12-11):
+/// "Can we make the shop offer more varied? Today there are many light weapons
+/// and two-handers." Dealt by `sigil_category`, every weapon was one `Weapon`
+/// group and every Divine item one `Divine` group, sorted by name, so `i mod 7`
+/// fell on weapon classes and armour slots unevenly: a level-60 character got
+/// 9 light weapons, 8 two-handers and 3 versatile weapons one day, 2 light and
+/// 1 two-hander another, and 9 shields with 1 helmet on a third. Dealt by this
+/// group, each (level gate, group) stratum is contiguous in the pool, so every
+/// day holds its even share of it, give or take one. Same offers, same prices,
+/// same once-a-week cycle; only which day each offer falls on moves.
+/// Shipped under the owner's standing rule for HauDrauf's reversible
+/// common-good economy requests. To revert, deal by `sigil_category(name)`
+/// again in [`sigil_pool`].
+pub(crate) fn variety_group(contents: &OfferContents) -> String {
+    use crate::arena::combat::gamedata::{ARMORS, SHIELDS, WEAPONS};
+    // UFCS: diesel's `RunQueryDsl::first` is in scope and shadows the slice method.
+    if let Some(entry) = <[_]>::first(&contents.contents) {
+        // The three tables are sorted by their lowercase uuid strings.
+        let t = entry.item_template_id.to_string();
+        if let Ok(i) = WEAPONS.binary_search_by(|w| w.uuid.cmp(t.as_str())) {
+            return format!("Weapon{:?}", WEAPONS[i].weapon_class);
+        }
+        if let Ok(i) = ARMORS.binary_search_by(|a| a.uuid.cmp(t.as_str())) {
+            return format!("ArmorSlot{}", ARMORS[i].equipment_slot);
+        }
+        if SHIELDS.binary_search_by(|s| s.uuid.cmp(t.as_str())).is_ok() {
+            return "Shield".to_string();
+        }
+    }
+    sigil_category(&contents.editor_name).to_string()
+}
+
 /// Every offer retail ever priced in Sigils whose contents are known (it has a
 /// `global_shop_offer_contents` entry, so its purchase can be delivered). Nothing
 /// outside retail's own calendar enters, so nothing new is given away.
 pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> SigilPool {
-    let mut highlights: Vec<(&str, String)> = Vec::new();
-    let mut regular: Vec<(&str, &str, String)> = Vec::new();
+    let mut highlights: Vec<((u64, u64), &str, String)> = Vec::new();
+    let mut regular: Vec<((u64, u64), String, &str, String)> = Vec::new();
     let Some(calendar) = static_data
         .global_shop_windows
         .get("globalShopWindows")
@@ -743,6 +839,7 @@ pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> S
     else {
         return SigilPool {
             highlights: Vec::new(),
+            highlight_lanes: Vec::new(),
             regular: Vec::new(),
         };
     };
@@ -764,36 +861,51 @@ pub(crate) fn sigil_pool(static_data: &blades_lib::static_data::StaticData) -> S
             continue;
         }
         let name = contents.editor_name.as_str();
+        let gate = offer_level_gate(id);
         if name.contains("Ultimate") {
-            highlights.push((name, id.clone()));
+            highlights.push((gate, name, id.clone()));
         } else {
-            regular.push((sigil_category(name), name, id.clone()));
+            regular.push((gate, variety_group(contents), name, id.clone()));
         }
     }
     highlights.sort();
     regular.sort();
+    let mut highlight_lanes: Vec<Vec<String>> = Vec::new();
+    let mut lane_gate = None;
+    for (gate, _, id) in &highlights {
+        if lane_gate != Some(*gate) {
+            highlight_lanes.push(Vec::new());
+            lane_gate = Some(*gate);
+        }
+        if let Some(lane) = highlight_lanes.last_mut() {
+            lane.push(id.clone());
+        }
+    }
     SigilPool {
-        highlights: highlights.into_iter().map(|h| h.1).collect(),
-        regular: regular.into_iter().map(|r| r.2).collect(),
+        highlights: highlights.into_iter().map(|h| h.2).collect(),
+        highlight_lanes,
+        regular: regular.into_iter().map(|r| r.3).collect(),
     }
 }
 
 /// The offers on sale on rotation day `day` (days since [`SIGIL_ROTATION_EPOCH`]),
 /// highlights first.
 ///
-/// Regular offers are dealt round-robin in the pool's (category, name) order:
-/// offer `i` is on day `i mod 7` of every cycle, so each day gets a mix of every
-/// category and the day sizes differ by at most one. Highlights take two
-/// consecutive places of their own list per day, wrapping: day `d` shows
-/// highlights `2d` and `2d+1` (mod 41). Over any 41 days each highlight is shown
-/// exactly twice, and never on two days running.
+/// Regular offers are dealt round-robin in the pool's (level gate,
+/// [`variety_group`], name) order: offer `i` is on day `i mod 7` of every cycle,
+/// so the day sizes differ by at most one, and so do the days of every level
+/// bracket (#746) and of every item group within a bracket (#841: weapon class,
+/// armour slot, shields, jewellery, each material kind). Highlights take two consecutive places of their
+/// own lane per day, wrapping: day `d` shows places `2d` and `2d+1` of each
+/// lane. The 14 `LTUltimate` offers so come round once a week, and each of the 27
+/// `Ultimate` offers twice in 27 days; none is ever shown two days running.
 pub(crate) fn sigil_rotation_day(pool: &SigilPool, day: i64) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
-    let h = pool.highlights.len() as i64;
-    if h > 0 {
+    for lane in &pool.highlight_lanes {
+        let h = lane.len() as i64;
         for j in 0..(SIGIL_HIGHLIGHTS_PER_DAY as i64).min(h) {
             let i = (day * SIGIL_HIGHLIGHTS_PER_DAY as i64 + j).rem_euclid(h);
-            out.push(pool.highlights[i as usize].as_str());
+            out.push(lane[i as usize].as_str());
         }
     }
     let slot = day.rem_euclid(SIGIL_ROTATION_DAYS);
@@ -836,8 +948,9 @@ fn apply_sigil_rotation(
     };
     let today = (now - SIGIL_ROTATION_EPOCH).div_euclid(DAY);
     // Long enough for every regular offer (7 days) and every highlight (each is
-    // shown twice in `highlights.len()` days).
-    let horizon = SIGIL_ROTATION_DAYS.max(pool.highlights.len() as i64) + 1;
+    // shown twice in its lane's length in days).
+    let longest_lane = pool.highlight_lanes.iter().map(Vec::len).max().unwrap_or(0);
+    let horizon = SIGIL_ROTATION_DAYS.max(longest_lane as i64) + 1;
     let mut first_day: HashMap<&str, i64> = HashMap::new();
     for d in today..today + horizon {
         for id in sigil_rotation_day(&pool, d) {
@@ -928,6 +1041,17 @@ pub(crate) const TOWN_LEVEL_UP_OFFERS: &[(u64, Uuid)] = &[
 /// REVERT SWITCH: `false` serves Guffaw again and stops selling the Heart.
 pub(crate) const HEART_REPLACES_GUFFAW_638: bool = true;
 
+/// HauDrauf's rule (tracker #773, 2026-12-05, reversible common-good rule):
+/// Guffaw goes back on sale now that each player decides on the website whether
+/// it reaches them at all ([`crate::arena::hide_guffaw`], #678: it plays between
+/// two players only when both switched it on). The Heart stays exactly as #638
+/// made it: [`swap_guffaw_for_heart`] COPIES Guffaw's rows to the Heart instead
+/// of moving them, so both are sold in the same windows, each counted under its
+/// own tracking ids.
+///
+/// REVERT SWITCH: `false` takes Guffaw out of the shop again (the #638 state).
+pub(crate) const GUFFAW_BACK_IN_SHOP_773: bool = true;
+
 /// `IAP_Emote_Guffaw` / `EmoteOffer_Guffaw`, the product the replay serves.
 pub(crate) const GUFFAW_EMOTE_OFFER: Uuid = uuid::uuid!("23931dab-b680-4eb4-900e-1e0e5180bc55");
 
@@ -985,10 +1109,12 @@ pub(crate) fn heart_offer_grant() -> RewardGrant {
     }
 }
 
-/// Hand Guffaw's catalogue rows to the Heart (#638), once, as the static data
-/// loads: the key under `wrapper` (`globalShopWindows` holds a list of windows
-/// per product, `globalShopOverrides` one entry), and every string inside the
-/// moved rows that names Guffaw, i.e. the top-level and `maxPurchaseLimits`
+/// Give the Heart a copy of Guffaw's catalogue rows (#638), once, as the static
+/// data loads. Guffaw keeps its own rows while [`GUFFAW_BACK_IN_SHOP_773`] is on;
+/// with it off they are moved, which takes Guffaw out of the shop. In the
+/// Heart's copy the key under `wrapper` is renamed (`globalShopWindows` holds a
+/// list of windows per product, `globalShopOverrides` one entry), and so is every
+/// string inside the copied rows that names Guffaw, i.e. the top-level and `maxPurchaseLimits`
 /// tracking ids, so the caps count Heart purchases and never Guffaw's.
 ///
 /// At load rather than per request so the calendar the replay reads and the
@@ -1003,7 +1129,12 @@ pub(crate) fn swap_guffaw_for_heart(catalog: &mut Value, wrapper: &str) {
     };
     let guffaw = GUFFAW_EMOTE_OFFER.to_string();
     let heart = HEART_EMOTE_OFFER.to_string();
-    let Some(mut rows) = map.remove(&guffaw) else {
+    let rows = if GUFFAW_BACK_IN_SHOP_773 {
+        map.get(&guffaw).cloned()
+    } else {
+        map.remove(&guffaw)
+    };
+    let Some(mut rows) = rows else {
         return;
     };
     fn rename(v: &mut Value, from: &str, to: &str) {
@@ -1957,10 +2088,32 @@ pub(crate) fn purchase_reward(
             roll_nonce,
         )
     };
-    match captured_grant_for_product(static_data, product_id) {
+    let mut reward = match captured_grant_for_product(static_data, product_id) {
         Some(r) if !rolls_jewelry_per_purchase(static_data, items, product_id) => Some(r.clone()),
         Some(r) => Some(rolled().unwrap_or_else(|| r.clone())),
         None => rolled(),
+    };
+    if let Some(r) = reward.as_mut() {
+        add_grant_extra_enchanting(r);
+    }
+    reward
+}
+
+/// Give every ready-made weapon in `reward` the extra ENCHANTING a rule grants it
+/// (#494, see [`crate::fixed_templates::grant_extra_enchanting`]), once.
+///
+/// Done here, on whatever `purchase_reward` resolved, because the captured
+/// retail grant wins over the APK contents: Witsplinter's offer has one, so the
+/// rule — applied only while building from the contents — never reached a
+/// single purchase (#824).
+fn add_grant_extra_enchanting(reward: &mut RewardGrant) {
+    for granted in &mut reward.items {
+        let item = &mut granted.item;
+        for extra in crate::fixed_templates::grant_extra_enchanting(item.item_template_id) {
+            if !item.properties.enchanting.iter().any(|p| p.id == extra.id) {
+                item.properties.enchanting.push(extra);
+            }
+        }
     }
 }
 
@@ -2379,7 +2532,7 @@ pub async fn purchase_global_shop(
                     &product_id,
                     u64::from(entry.character.0.level),
                     roll_nonce,
-                    &entry.inventory.0.item_templates(),
+                    &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
                     Some(&globals.static_data.chest_loots),
                 )
                 .unwrap_or(reward)
@@ -2945,7 +3098,7 @@ mod replay_tests {
     /// catalogue.  The new product ids have no APK bundle or captured purchase,
     /// but retail gives each the same bare purchase-tracking id and the same price
     /// as an earlier window whose response we did capture.  Resolve those exact
-    /// siblings, and assert that every one of the 546 valid served products now has a
+    /// siblings, and assert that every one of the valid served products now has a
     /// reward.  This is deliberately corpus-wide: fixing only the reporter's next
     /// failed item would leave two indistinguishable 400s behind.
     #[test]
@@ -2960,7 +3113,8 @@ mod replay_tests {
             // typo and can never arrive in this UUID-typed purchase handler.
             .filter_map(|raw| Uuid::parse_str(raw).ok())
             .collect();
-        assert_eq!(ids.len(), 546, "the valid captured storefront population");
+        // 546 captured products, plus the Heart sold beside Guffaw (#638, #773).
+        assert_eq!(ids.len(), 547, "the valid captured storefront population");
 
         let rd = repair_data();
         let mut aliases = Vec::new();
@@ -7174,7 +7328,8 @@ mod last_chance_tests {
     }
 }
 
-/// Tracker #638 (HauDrauf): Guffaw leaves the shop and the Heart takes its slot.
+/// Tracker #638 (HauDrauf): the Heart is sold in Guffaw's slot; since #773 Guffaw
+/// is sold there again beside it.
 /// Every assertion on the served catalogue is paired with a control on the
 /// unswapped replay, so none can pass because the probe looked at the wrong time.
 #[cfg(test)]
@@ -7256,17 +7411,29 @@ mod report638_heart_emote_tests {
         assert!(!offers(&replayed).contains_key(&HEART_EMOTE_OFFER.to_string()));
     }
 
+    /// #773 (HauDrauf, 2026-12-05): with each player choosing on the website
+    /// whether Guffaw reaches them (#678), Guffaw is back on sale in its own
+    /// replayed windows, with its own tracking ids. The Heart stays exactly as #638
+    /// made it: same windows, same once-per-character cap, its own tracking ids.
     #[test]
-    fn the_shop_serves_the_heart_and_not_guffaw() {
+    fn the_shop_serves_both_the_heart_and_guffaw() {
         let served = served_catalog(&shipped(), GUFFAW_LIVE);
         let map = offers(&served);
+        let guffaw = map
+            .get(&GUFFAW_EMOTE_OFFER.to_string())
+            .expect("#773: Guffaw is back in the shop");
+        assert_eq!(
+            guffaw["maxPurchases"], 1,
+            "once per character, as retail sold it"
+        );
+        assert_eq!(guffaw["purchaseTrackingId"], GUFFAW_EMOTE_OFFER.to_string());
         assert!(
-            !map.contains_key(&GUFFAW_EMOTE_OFFER.to_string()),
-            "Guffaw must be out of the shop"
+            !guffaw.to_string().contains(&HEART_EMOTE_OFFER.to_string()),
+            "Guffaw's caps must not count Heart purchases"
         );
         let heart = map
             .get(&HEART_EMOTE_OFFER.to_string())
-            .expect("the Heart is on sale in Guffaw's window");
+            .expect("the Heart is still on sale in Guffaw's window");
         assert_eq!(heart["maxPurchases"], 1, "once per character, like Guffaw");
         let text = heart.to_string();
         assert!(
@@ -7276,17 +7443,47 @@ mod report638_heart_emote_tests {
         assert_eq!(heart["purchaseTrackingId"], HEART_EMOTE_OFFER.to_string());
     }
 
+    /// Over a whole replay cycle Guffaw and the Heart are on sale on exactly the
+    /// same days: the Heart was given Guffaw's windows, and #773 hands them back to
+    /// Guffaw without taking them from the Heart.
     #[test]
-    fn guffaw_is_out_of_the_shop_for_a_whole_replay_cycle() {
+    fn guffaw_and_the_heart_share_every_day_of_a_replay_cycle() {
         let sd = shipped();
-        let mut heart_days = 0;
+        let (mut guffaw_days, mut heart_days) = (0, 0);
         for day in 0..REPLAY_PERIOD_DAYS {
             let now = CALENDAR_START + day * DAY + 12 * 3_600;
             let served = served_catalog(&sd, now);
-            assert!(!offers(&served).contains_key(&GUFFAW_EMOTE_OFFER.to_string()));
-            heart_days += offers(&served).contains_key(&HEART_EMOTE_OFFER.to_string()) as i32;
+            let g = offers(&served).contains_key(&GUFFAW_EMOTE_OFFER.to_string());
+            let h = offers(&served).contains_key(&HEART_EMOTE_OFFER.to_string());
+            assert_eq!(g, h, "day {day}: Guffaw {g}, Heart {h}");
+            guffaw_days += g as i32;
+            heart_days += h as i32;
         }
-        assert!(heart_days > 0, "the Heart must appear in the cycle");
+        assert!(guffaw_days > 0, "Guffaw must appear in the cycle");
+        assert_eq!(guffaw_days, heart_days);
+    }
+
+    /// Guffaw sells as retail sold it at the end: 1 Gem, once, one Guffaw emote.
+    #[test]
+    fn guffaw_costs_one_gem_and_grants_guffaw() {
+        let sd = shipped();
+        assert_eq!(
+            authoritative_prices(&sd, GUFFAW_EMOTE_OFFER, GUFFAW_LIVE),
+            Some(one_gem())
+        );
+        assert!(validate_purchase_prices(&sd, GUFFAW_EMOTE_OFFER, &one_gem(), GUFFAW_LIVE).is_ok());
+        assert_eq!(
+            lifetime_purchase_cap(&sd, GUFFAW_EMOTE_OFFER, GUFFAW_LIVE),
+            Some(1)
+        );
+        let reward = purchase_reward(&sd, &repair_data(), item_table(), GUFFAW_EMOTE_OFFER, 0)
+            .expect("the Guffaw offer must grant");
+        assert_eq!(
+            reward.stackable_items,
+            HashMap::from([(GUFFAW_EMOTE_TEMPLATE, 1)]),
+            "{reward:?}"
+        );
+        assert!(reward.items.is_empty() && reward.currencies.is_empty());
     }
 
     #[test]
@@ -7425,18 +7622,21 @@ mod report700_sigil_rotation {
     }
 
     #[test]
-    fn about_66_sigil_offers_are_live_every_day() {
+    fn about_68_sigil_offers_are_live_every_day() {
         let sd = sd();
         let mut sizes = Vec::new();
         for d in 0..SIGIL_ROTATION_DAYS {
             let t = day_time(d);
             let n = live_sigil(&rotation(&sd, t), t).len();
-            assert!((66..=67).contains(&n), "day {d}: {n} live Sigil offers");
+            // 65 or 64 regular offers and two highlights from each of the two
+            // level lanes (#746).
+            assert!((68..=69).contains(&n), "day {d}: {n} live Sigil offers");
             sizes.push(n);
         }
+        assert_eq!(sigil_pool(&sd).highlights_per_day(), 4);
         assert_eq!(
             sizes.iter().sum::<usize>(),
-            452 + SIGIL_ROTATION_DAYS as usize * SIGIL_HIGHLIGHTS_PER_DAY,
+            452 + SIGIL_ROTATION_DAYS as usize * 4,
             "{sizes:?}"
         );
     }
@@ -7460,48 +7660,58 @@ mod report700_sigil_rotation {
             );
         }
         // The next cycle repeats the first.
+        let h = pool.highlights_per_day();
         for d in 0..SIGIL_ROTATION_DAYS {
             assert_eq!(
-                sigil_rotation_day(&pool, d)[SIGIL_HIGHLIGHTS_PER_DAY..],
-                sigil_rotation_day(&pool, d + SIGIL_ROTATION_DAYS)[SIGIL_HIGHLIGHTS_PER_DAY..]
+                sigil_rotation_day(&pool, d)[h..],
+                sigil_rotation_day(&pool, d + SIGIL_ROTATION_DAYS)[h..]
             );
         }
     }
 
     #[test]
-    fn every_highlight_is_shown_twice_in_41_days_and_never_two_days_running() {
+    fn every_highlight_is_shown_twice_per_lane_cycle_and_never_two_days_running() {
         let sd = sd();
         let pool = sigil_pool(&sd);
-        let h = pool.highlights.len() as i64;
-        let mut seen: HashMap<&str, usize> = HashMap::new();
-        let mut yesterday: Vec<&str> = Vec::new();
-        for d in 0..h {
-            let today: Vec<&str> =
-                sigil_rotation_day(&pool, d)[..SIGIL_HIGHLIGHTS_PER_DAY].to_vec();
-            assert_ne!(today[0], today[1]);
-            assert!(
-                today.iter().all(|x| !yesterday.contains(x)),
-                "day {d} repeats"
-            );
-            for x in &today {
-                *seen.entry(x).or_default() += 1;
+        assert_eq!(pool.highlight_lanes.len(), 2);
+        let mut offset = 0;
+        for lane in &pool.highlight_lanes {
+            let h = lane.len() as i64;
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            let mut yesterday: Vec<&str> = Vec::new();
+            for d in 0..h {
+                let today: Vec<&str> = sigil_rotation_day(&pool, d)
+                    [offset..offset + SIGIL_HIGHLIGHTS_PER_DAY]
+                    .to_vec();
+                assert_ne!(today[0], today[1]);
+                assert!(today.iter().all(|x| lane.iter().any(|l| l == x)));
+                assert!(
+                    today.iter().all(|x| !yesterday.contains(x)),
+                    "day {d} repeats"
+                );
+                for x in &today {
+                    *seen.entry(x).or_default() += 1;
+                }
+                yesterday = today;
             }
-            yesterday = today;
+            assert_eq!(seen.len(), lane.len());
+            assert!(seen.values().all(|&n| n == 2), "{seen:?}");
+            offset += SIGIL_HIGHLIGHTS_PER_DAY;
         }
-        assert_eq!(seen.len(), pool.highlights.len());
-        assert!(seen.values().all(|&n| n == 2));
     }
 
     #[test]
-    fn two_highlights_are_live_each_day_and_listed_first() {
+    fn two_highlights_per_lane_are_live_each_day_and_listed_first() {
         let sd = sd();
         let pool = sigil_pool(&sd);
         let highlights: HashSet<&str> = pool.highlights.iter().map(String::as_str).collect();
+        let h = pool.highlights_per_day();
+        assert_eq!(h, 2 * SIGIL_HIGHLIGHTS_PER_DAY);
         for d in 0..SIGIL_ROTATION_DAYS {
             let day = sigil_rotation_day(&pool, d);
-            assert!(day[..2].iter().all(|id| highlights.contains(id)), "day {d}");
+            assert!(day[..h].iter().all(|id| highlights.contains(id)), "day {d}");
             assert!(
-                day[2..].iter().all(|id| !highlights.contains(id)),
+                day[h..].iter().all(|id| !highlights.contains(id)),
                 "day {d}"
             );
             let t = day_time(d);
@@ -7510,7 +7720,7 @@ mod report700_sigil_rotation {
                 .iter()
                 .filter(|(id, _)| highlights.contains(id.as_str()))
                 .count();
-            assert_eq!(n, SIGIL_HIGHLIGHTS_PER_DAY, "day {d}");
+            assert_eq!(n, h, "day {d}");
         }
     }
 
@@ -7659,5 +7869,398 @@ mod report700_sigil_rotation {
             .map(String::from)
             .collect();
         assert_eq!(live, day0);
+    }
+
+    // ---- #746: every level sees its own variants ------------------------------
+
+    /// `SigilShop_Ultimate_FrostWarAxe`: Baridan's Axe (item level 45).
+    const BARIDANS_AXE: &str = "463b1ebf-bb69-4350-a4dd-73107b583db7";
+    /// `SigilShop_LTUltimate_FrostWarAxe`: Axe of the Frost Gladiator (item
+    /// level 30), the variant Dagmar (level 35) was waiting for.
+    const FROST_GLADIATOR_AXE: &str = "d77644b0-7c30-4a9b-a6fc-fc1c85de2a2a";
+
+    /// Days that cover every lane's cycle and the regular week many times over.
+    const SPAN: i64 = 7 * 27 * 2;
+
+    /// The rotation day's offers a character of `level` is shown: the client
+    /// lists only those inside their APK purchase gate.
+    fn shown<'a>(pool: &'a SigilPool, day: i64, level: u64) -> Vec<&'a str> {
+        sigil_rotation_day(pool, day)
+            .into_iter()
+            .filter(|id| level_gate_admits(offer_level_gate(id), level))
+            .collect()
+    }
+
+    /// The gate data the rotation reads is the APK's, and it is where retail's
+    /// level variants come from: the two Frost War Axes are separate products
+    /// with overlapping brackets, and every Sigil offer carries a gate.
+    #[test]
+    fn every_sigil_offer_has_its_apk_level_gate() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        assert_eq!(offer_level_gate(BARIDANS_AXE), (35, 100));
+        assert_eq!(offer_level_gate(FROST_GLADIATOR_AXE), (25, 55));
+        assert_eq!(
+            offer_level_gate("not-an-offer"),
+            (0, 0),
+            "unknown = ungated"
+        );
+        for id in pool.highlights.iter().chain(&pool.regular) {
+            assert_ne!(offer_level_gate(id), (0, 0), "{id} has no APK gate");
+        }
+    }
+
+    /// Identity test for the lanes: the low lane is exactly the `LTUltimate`
+    /// offers, gated 25-55, and the high lane exactly the `Ultimate` ones, 35-100.
+    #[test]
+    fn the_highlight_lanes_are_the_lt_and_full_ultimates() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let name = |id: &String| {
+            sd.global_shop_offer_contents[&Uuid::parse_str(id).unwrap()]
+                .editor_name
+                .clone()
+        };
+        let [low, high] = &pool.highlight_lanes[..] else {
+            panic!("{} lanes", pool.highlight_lanes.len());
+        };
+        assert_eq!(low.len(), 14);
+        assert_eq!(high.len(), 27);
+        for id in low {
+            assert!(
+                name(id).starts_with("SigilShop_LTUltimate_"),
+                "{}",
+                name(id)
+            );
+            assert_eq!(offer_level_gate(id), (25, 55));
+        }
+        for id in high {
+            assert!(name(id).starts_with("SigilShop_Ultimate_"), "{}", name(id));
+            assert_eq!(offer_level_gate(id), (35, 100));
+        }
+        assert!(low.iter().any(|id| id == FROST_GLADIATOR_AXE));
+        assert!(high.iter().any(|id| id == BARIDANS_AXE));
+    }
+
+    /// Fails on the single 41-long highlight list: levels 25-34 then saw no
+    /// highlight for 13 days running, and levels 56+ none for 7.
+    #[test]
+    fn every_level_that_can_buy_a_highlight_sees_one_every_day() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let highlights: HashSet<&str> = pool.highlights.iter().map(String::as_str).collect();
+        for level in 25..=100 {
+            for d in 0..SPAN {
+                let n = shown(&pool, d, level)
+                    .iter()
+                    .filter(|id| highlights.contains(*id))
+                    .count();
+                assert!(n >= 2, "level {level}, day {d}: {n} highlights shown");
+            }
+        }
+    }
+
+    /// HauDrauf: low levels get everything quickly too. Every lower-level
+    /// highlight is on sale at least once in ANY 7 days, so a level-35 player
+    /// sees the Axe of the Frost Gladiator within a week, not up to 34 days later.
+    #[test]
+    fn every_lower_level_highlight_comes_back_within_a_week() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        for id in &pool.highlight_lanes[0] {
+            for start in 0..SPAN {
+                assert!(
+                    (start..start + 7).any(|d| shown(&pool, d, 35).contains(&id.as_str())),
+                    "{id} missing for 7 days from day {start}"
+                );
+            }
+        }
+        for id in &pool.highlight_lanes[1] {
+            for start in 0..SPAN {
+                assert!(
+                    (start..start + 14).any(|d| shown(&pool, d, 60).contains(&id.as_str())),
+                    "{id} missing for 14 days from day {start}"
+                );
+            }
+        }
+    }
+
+    /// Fails on the (category, name) deal: a level-30 player got 7 regular offers
+    /// one day and 15 another, a level-35 one 8 and 16. Dealt bracket by bracket,
+    /// every level's days differ by at most two, and every regular offer a level
+    /// can buy still comes once a week.
+    #[test]
+    fn every_level_sees_an_even_share_of_regular_offers_every_day() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let regular: HashSet<&str> = pool.regular.iter().map(String::as_str).collect();
+        for level in 1..=100 {
+            let per_day: Vec<usize> = (0..SIGIL_ROTATION_DAYS)
+                .map(|d| {
+                    shown(&pool, d, level)
+                        .iter()
+                        .filter(|id| regular.contains(*id))
+                        .count()
+                })
+                .collect();
+            let (lo, hi) = (
+                *per_day.iter().min().unwrap(),
+                *per_day.iter().max().unwrap(),
+            );
+            assert!(lo > 0, "level {level}: {per_day:?}");
+            assert!(hi - lo <= 2, "level {level}: {per_day:?}");
+            let buyable = pool
+                .regular
+                .iter()
+                .filter(|id| level_gate_admits(offer_level_gate(id), level))
+                .count();
+            assert_eq!(per_day.iter().sum::<usize>(), buyable, "level {level}");
+        }
+    }
+
+    /// The display: whatever the catalogue lists, no character is shown more than
+    /// HauDrauf's ~66 a day. Pinned at the measured maximum of 48 (levels 45-55).
+    #[test]
+    fn no_character_is_shown_more_than_66_offers_a_day() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let mut most = (0, 0);
+        for level in 1..=100 {
+            for d in 0..SIGIL_ROTATION_DAYS {
+                let n = shown(&pool, d, level).len();
+                if n > most.0 {
+                    most = (n, level);
+                }
+            }
+        }
+        assert!(most.0 <= 66, "{most:?}");
+        assert_eq!(most.0, 48, "{most:?}");
+    }
+
+    // ---- #841: no item group crowds a day -----------------------------------
+
+    fn group_of(sd: &blades_lib::static_data::StaticData, id: &str) -> String {
+        variety_group(&sd.global_shop_offer_contents[&Uuid::parse_str(id).unwrap()])
+    }
+
+    /// Per rotation day, how many regular offers of each group `level` is shown.
+    fn groups_per_day(
+        sd: &blades_lib::static_data::StaticData,
+        pool: &SigilPool,
+        level: u64,
+    ) -> HashMap<String, Vec<usize>> {
+        let regular: HashSet<&str> = pool.regular.iter().map(String::as_str).collect();
+        let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+        for id in &pool.regular {
+            out.entry(group_of(sd, id))
+                .or_insert_with(|| vec![0; SIGIL_ROTATION_DAYS as usize]);
+        }
+        for d in 0..SIGIL_ROTATION_DAYS {
+            for id in shown(pool, d, level) {
+                if regular.contains(id) {
+                    out.get_mut(&group_of(sd, id)).unwrap()[d as usize] += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn is_gear(group: &str) -> bool {
+        group.starts_with("Weapon") || group.starts_with("ArmorSlot") || group == "Shield"
+    }
+
+    /// The group comes from the item template, not the name: every weapon,
+    /// armour and shield offer (named `Weapon_`, `Armor_`, `Shield_` or
+    /// `Divine...`) resolves to a weapon class, an armour slot or `Shield`.
+    #[test]
+    fn every_gear_offer_is_grouped_by_weapon_class_or_armour_slot() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let mut groups: HashMap<String, usize> = HashMap::new();
+        for id in &pool.regular {
+            let name = &sd.global_shop_offer_contents[&Uuid::parse_str(id).unwrap()].editor_name;
+            let g = group_of(&sd, id);
+            if matches!(
+                sigil_category(name),
+                "Weapon" | "Armor" | "Shield" | "Divine"
+            ) {
+                assert!(is_gear(&g), "{name} grouped as {g}");
+            }
+            *groups.entry(g).or_default() += 1;
+        }
+        for g in [
+            "WeaponLight",
+            "WeaponVersatile",
+            "WeaponHeavy",
+            "Shield",
+            "ArmorSlot1",
+            "ArmorSlot3",
+            "ArmorSlot4",
+            "ArmorSlot7",
+        ] {
+            assert!(groups.get(g).is_some_and(|&n| n >= 35), "{g}: {groups:?}");
+        }
+    }
+
+    /// The structural guarantee: within one level bracket, every group is spread
+    /// over the seven days as evenly as it can be (counts differ by at most one).
+    #[test]
+    fn every_group_of_every_bracket_is_spread_evenly_over_the_week() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        let mut per: HashMap<((u64, u64), String), Vec<usize>> = HashMap::new();
+        for (i, id) in pool.regular.iter().enumerate() {
+            per.entry((offer_level_gate(id), group_of(&sd, id)))
+                .or_insert_with(|| vec![0; SIGIL_ROTATION_DAYS as usize])
+                [i % SIGIL_ROTATION_DAYS as usize] += 1;
+        }
+        for (k, days) in &per {
+            let (lo, hi) = (days.iter().min().unwrap(), days.iter().max().unwrap());
+            assert!(hi - lo <= 1, "{k:?}: {days:?}");
+        }
+    }
+
+    /// Fails on the (gate, category, name) deal, where a level-60 character got
+    /// 9 light weapons and 8 two-handers on one day and 2 and 1 on others (gear
+    /// spread 7). What a character is shown overlaps several brackets, so their
+    /// +1s can meet on one day; measured worst is 3 at any level, 2 from 50.
+    #[test]
+    fn no_weapon_class_or_armour_slot_crowds_a_day_841() {
+        let sd = sd();
+        let pool = sigil_pool(&sd);
+        for level in 1..=100 {
+            for (g, days) in groups_per_day(&sd, &pool, level) {
+                if !is_gear(&g) {
+                    continue;
+                }
+                let (lo, hi) = (days.iter().min().unwrap(), days.iter().max().unwrap());
+                let allowed = if level >= 50 { 2 } else { 3 };
+                assert!(hi - lo <= allowed, "level {level}, {g}: {days:?}");
+            }
+        }
+        // HauDrauf's day, at his level band: every weapon class 4-6, every day.
+        let at_60 = groups_per_day(&sd, &pool, 60);
+        for g in ["WeaponLight", "WeaponVersatile", "WeaponHeavy"] {
+            let days = &at_60[g];
+            assert!(days.iter().all(|n| (4..=6).contains(n)), "{g}: {days:?}");
+        }
+    }
+
+    /// On the served catalogue (not only the deal): over a week, a level-35
+    /// character is offered the Axe of the Frost Gladiator, and a level-25 one is
+    /// never offered Baridan's Axe, which its client hides.
+    #[test]
+    fn a_level_35_character_is_offered_the_frost_gladiator_axe_within_a_week() {
+        let sd = sd();
+        let found = (0..SIGIL_ROTATION_DAYS).any(|d| {
+            let t = day_time(d);
+            live_sigil(&rotation(&sd, t), t)
+                .iter()
+                .any(|(id, _)| id == FROST_GLADIATOR_AXE)
+        });
+        assert!(found);
+        assert!(level_gate_admits(offer_level_gate(FROST_GLADIATOR_AXE), 35));
+        assert!(!level_gate_admits(offer_level_gate(BARIDANS_AXE), 25));
+    }
+}
+
+#[cfg(test)]
+mod report824_witsplinter_purchase {
+    use super::*;
+    use crate::enchant_pity::RAVAGE_STAMINA;
+
+    /// `SigilShop_Ultimate_Witsplinter`, the only catalogue product selling it.
+    const WITSPLINTER_OFFER: &str = "00a7ea9f-d096-414e-a904-49db79bb9eb6";
+    const WITSPLINTER: Uuid = Uuid::from_u128(0x3d9627f1_81db_496e_8769_6e545d779fa3);
+    /// The reporter's character.
+    const HAUDRAUF: Uuid = Uuid::from_u128(0x489620db_7f90_4a03_bb7c_f7e92a9c73cb);
+
+    fn sd() -> blades_lib::static_data::StaticData {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
+        crate::static_loader::load(&dir)
+    }
+
+    /// The reported purchase, end to end through what the live shop does now:
+    /// the #746 per-level rotation lists the offer on some day inside a level
+    /// gate, and `purchase_global_shop` pays `purchase_reward` for it. The offer
+    /// has a captured retail grant, which wins over the APK contents, so the
+    /// #494 Ravage Stamina never reached a purchase.
+    #[test]
+    fn a_witsplinter_bought_from_the_rotated_sigil_shop_has_ravage_stamina() {
+        let sd = sd();
+        let offer = Uuid::parse_str(WITSPLINTER_OFFER).unwrap();
+        // The live catalogue sells it: find a rotation day it is on sale.
+        let pool = sigil_pool(&sd);
+        let today = (1_796_832_000 - SIGIL_ROTATION_EPOCH).div_euclid(DAY);
+        let day = (today..today + 60)
+            .find(|d| sigil_rotation_day(&pool, *d).contains(&WITSPLINTER_OFFER))
+            .expect("Witsplinter is in the #746 rotation");
+        let now = SIGIL_ROTATION_EPOCH + day * DAY + 4 * 3_600;
+        let cat = catalog_with_switches(
+            &sd,
+            now,
+            ONE_DAY_WINDOWS_440,
+            STORE_CHESTS_NO_COUNTDOWN_507,
+            true,
+        );
+        let entry = &cat["globalShopOverrides"][WITSPLINTER_OFFER];
+        assert_eq!(entry["isActive"].as_bool(), Some(true));
+        assert!(window_of(entry).is_some_and(|(s, e)| s <= now && now <= e));
+        // Its level variant: the gate the client lists it under.
+        let gate = offer_level_gate(WITSPLINTER_OFFER);
+        assert_ne!(gate, (0, 0), "the Ultimate offer is level-gated");
+
+        // The path this purchase takes is the captured grant, not the contents.
+        assert!(captured_grant_for_product(&sd, offer).is_some());
+        assert!(!rolls_jewelry_per_purchase(&sd, item_table(), offer));
+
+        for n in 0..3 {
+            let r = purchase_reward(
+                &sd,
+                &repair_data(),
+                item_table(),
+                offer,
+                purchase_roll_nonce(n, HAUDRAUF, None),
+            )
+            .expect("the offer is deliverable");
+            assert_eq!(r.items.len(), 1);
+            let item = &r.items[0].item;
+            assert_eq!(item.item_template_id, WITSPLINTER);
+            assert_eq!(
+                item.properties.enchanting,
+                vec![blades_lib::user_data::ItemSingleProperty {
+                    id: RAVAGE_STAMINA,
+                    tier: 10
+                }],
+                "purchase {n}"
+            );
+        }
+    }
+
+    /// Control: the rule is Witsplinter's alone. Every other captured grant is
+    /// paid with exactly the enchantments it was captured with.
+    #[test]
+    fn no_other_captured_grant_gains_an_enchantment() {
+        let sd = sd();
+        let mut checked = 0;
+        for (id, captured) in &sd.global_shop_grants {
+            if id.to_string() == WITSPLINTER_OFFER
+                || rolls_jewelry_per_purchase(&sd, item_table(), *id)
+            {
+                continue;
+            }
+            let Some(paid) = purchase_reward(&sd, &repair_data(), item_table(), *id, 1) else {
+                continue;
+            };
+            let ench = |r: &RewardGrant| -> Vec<_> {
+                r.items
+                    .iter()
+                    .map(|i| i.item.properties.enchanting.clone())
+                    .collect()
+            };
+            assert_eq!(ench(&paid), ench(captured), "{id}");
+            checked += 1;
+        }
+        assert!(checked > 50, "only {checked} captured grants compared");
     }
 }

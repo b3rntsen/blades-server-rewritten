@@ -43,7 +43,8 @@
 //!   character created that day is a character like any other: if it is the
 //!   first one loaded, it holds the door.
 //! * The armour a door could not fit is on the holder's own `server_state`, so
-//!   its payout from 25 December follows that character and nobody else.
+//!   its payout (as soon as it fits, tracker #743) follows that character and
+//!   nobody else.
 
 use std::collections::{HashMap, HashSet};
 
@@ -224,8 +225,10 @@ pub async fn clock_for(conn: &mut AsyncPgConnection, character_id: Uuid, now: i6
 /// `real_now` the wall clock; they differ only for a rehearsing test character.
 /// `holds_today` is [`holds_door`] for the door open at `calendar_now`: an alt
 /// that does not hold it is told about nothing — no banner at all, exactly as
-/// once a door is opened. A door whose id is already advertised — an authored
-/// `gift_overrides` row replacing it — is not advertised twice.
+/// once a door is opened. This is the ONLY banner for a door, overridden or
+/// not: the authored-gift path leaves a door's `gift_overrides` row to it
+/// (tracker #791), so the override changes the contents, never the visibility.
+/// A door whose id is already advertised is still not advertised twice.
 pub fn door_announcements(
     claims: &HashMap<Uuid, u64>,
     advertised: &HashSet<String>,

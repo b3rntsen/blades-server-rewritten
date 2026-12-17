@@ -1,0 +1,31 @@
+{
+  "_doc": "TEST-ONLY item clones, merged into deploy/static/newblades_content.json by clone_registry_fixture.rs and loaded through the production loader. Never shipped. Together with the committed Flappety cuirass (a Dragonplate Armor clone) they make a full Dragonplate set of clones, plus one clone of a piece from a different set (Daedric Mail Helmet, armorSet 20).",
+  "content": [
+    {
+      "id": "nb-test-clone-sets",
+      "status": "test-only",
+      "itemClones": [
+        {
+          "templateId": "c10e5e70-0000-4000-8000-000000000001",
+          "baseTemplateId": "a7630f30-40c4-4485-afee-eeeb95fb397d",
+          "name": "Test Clone of Dragonplate Helmet"
+        },
+        {
+          "templateId": "c10e5e70-0000-4000-8000-000000000004",
+          "baseTemplateId": "207acfa0-2d32-4db6-8778-216dbe3a0e8e",
+          "name": "Test Clone of Dragonplate Gauntlets"
+        },
+        {
+          "templateId": "c10e5e70-0000-4000-8000-000000000007",
+          "baseTemplateId": "01d19d80-cd29-4afc-80d1-0d8ff4a0219f",
+          "name": "Test Clone of Dragonplate Boots"
+        },
+        {
+          "templateId": "c10e5e70-0000-4000-8000-000000000020",
+          "baseTemplateId": "a0c419d0-613c-44fe-91a3-6e48f88e01cc",
+          "name": "Test Clone of Daedric Mail Helmet"
+        }
+      ]
+    }
+  ]
+}

@@ -173,7 +173,11 @@ impl SellPrices {
         if level == 0 {
             return 1.0;
         }
-        match self.temper_mult.get(&template) {
+        match self
+            .temper_mult
+            .get(&crate::game_data::newblades_content::base_template(
+                template,
+            )) {
             Some(ladder) if !ladder.is_empty() => {
                 let idx = ((level - 1) as usize).min(ladder.len() - 1);
                 let m = ladder[idx];
@@ -187,7 +191,12 @@ impl SellPrices {
 
     /// Gold the merchant offers for one instanced item, before the budget clamp.
     pub fn item_price(&self, item: &Item) -> u64 {
-        let Some(base) = self.sell_value.get(&item.item_template_id) else {
+        let Some(base) = self
+            .sell_value
+            .get(&crate::game_data::newblades_content::base_template(
+                item.item_template_id,
+            ))
+        else {
             // Retail marks unsellable templates with `_sellValue = 0`; an absent
             // row means the same thing.
             return 0;
@@ -215,7 +224,9 @@ impl SellPrices {
     /// budget clamp. Measured: exactly `sellValue` per unit, 44/44.
     pub fn stackable_price(&self, template: Uuid, count: u64) -> u64 {
         self.sell_value
-            .get(&template)
+            .get(&crate::game_data::newblades_content::base_template(
+                template,
+            ))
             .copied()
             .unwrap_or(0)
             .saturating_mul(count)

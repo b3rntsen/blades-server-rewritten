@@ -571,6 +571,9 @@ pub async fn get_social_loadout(
         }
     };
 
+    // Another player's gear: a clone flagged `showToOthersAsBase` (its packs still
+    // rolling out) goes out as its retail base, which every client knows.
+    let equipped_items = equipped_items.as_seen_by_others();
     Ok(Json(SocialLoadoutResponse {
         social: SocialLoadoutInner {
             loadout: SocialLoadoutWire { equipped_items },
@@ -962,6 +965,102 @@ mod wire {
                 },
                 name: String::new(),
             }
+        );
+    }
+
+    /// A guildmate viewing Flappety's loadout: with the cuirass flagged
+    /// `showToOthersAsBase` they get the retail base; unflagged they get the clone.
+    /// The stored row keeps the clone either way.
+    #[test]
+    fn social_loadout_shows_a_flagged_clone_as_its_base() {
+        use blades_lib::user_data::{EquippedItems, Item, SingleEquippedItem};
+        const BASE: &str = "b0af182d-d15f-4fed-8be5-b09a3ee02eb2";
+        const CLONE: &str = "d63185ce-5616-4eec-aa56-e9be159ca82a";
+
+        let slot = Uuid::from_u128(1);
+        let mut equipped = std::collections::HashMap::new();
+        equipped.insert(
+            slot,
+            SingleEquippedItem {
+                id: Uuid::from_u128(2),
+                slot,
+                item: Item {
+                    item_template_id: Uuid::parse_str(CLONE).unwrap(),
+                    grade: None,
+                    tempering_level: 5,
+                    durability: 650.0,
+                    properties: blades_lib::user_data::ItemPropertiesAll::default(),
+                    arcane_tier: None,
+                },
+            },
+        );
+        let stored = EquippedItems(equipped);
+        let on = std::collections::HashMap::from([(CLONE.to_string(), BASE.to_string())]);
+        let seen = stored.as_seen_by_others_with(&on);
+        assert_eq!(seen.0[&slot].item.item_template_id.to_string(), BASE);
+        assert_eq!(seen.0[&slot].id, Uuid::from_u128(2), "same instance");
+        assert_eq!(seen.0[&slot].item.tempering_level, 5);
+        assert_eq!(stored.0[&slot].item.item_template_id.to_string(), CLONE);
+        let body = serde_json::to_string(&SocialLoadoutResponse {
+            social: SocialLoadoutInner {
+                loadout: SocialLoadoutWire {
+                    equipped_items: seen,
+                },
+            },
+        })
+        .unwrap();
+        assert!(!body.contains(CLONE));
+        assert!(body.contains(BASE));
+
+        let off = stored.as_seen_by_others_with(&std::collections::HashMap::new());
+        assert_eq!(off.0[&slot].item.item_template_id.to_string(), CLONE);
+    }
+
+    /// A guildmate viewing a Happy Hour winner's loadout (#731): with the shipped
+    /// flags each trophy goes out as its retail base, the stored row unchanged.
+    #[test]
+    fn social_loadout_shows_the_happy_hour_trophies_as_their_bases() {
+        use blades_lib::game_data::newblades_content::{
+            NewbladesContent, happy_hour_trophies as hh,
+        };
+        use blades_lib::user_data::{EquippedItems, Item, SingleEquippedItem};
+        let reg: NewbladesContent =
+            serde_json::from_str(include_str!("../../deploy/static/newblades_content.json"))
+                .unwrap();
+        let flags = reg.shown_as_base();
+        let stored = EquippedItems(
+            hh::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let slot = Uuid::from_u128(10 + i as u128);
+                    (
+                        slot,
+                        SingleEquippedItem {
+                            id: Uuid::from_u128(20 + i as u128),
+                            slot,
+                            item: Item {
+                                item_template_id: Uuid::parse_str(t).unwrap(),
+                                grade: None,
+                                tempering_level: 10,
+                                durability: 650.0,
+                                properties: blades_lib::user_data::ItemPropertiesAll::default(),
+                                arcane_tier: Some(2),
+                            },
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let body = serde_json::to_string(&stored.as_seen_by_others_with(&flags)).unwrap();
+        for t in hh::ALL {
+            assert!(!body.contains(t), "{t} leaked: {body}");
+            assert!(body.contains(flags[t].as_str()), "{t}'s base missing");
+        }
+        let own = serde_json::to_string(&stored).unwrap();
+        assert!(
+            hh::ALL.iter().all(|t| own.contains(t)),
+            "stored row keeps the clones"
         );
     }
 

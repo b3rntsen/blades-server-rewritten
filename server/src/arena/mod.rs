@@ -1,6 +1,7 @@
 pub mod arena_bonus_rewards;
 pub mod arena_economy;
 pub mod arena_event;
+pub mod arena_event_prizes;
 pub mod arena_fight_gift;
 pub mod arena_gift_bundle;
 pub mod arena_ladder;
@@ -15,6 +16,7 @@ pub mod cups_rule;
 /// its two routes from `main.rs` / leaving `ARENA_DEBUG_TOKEN`+`ARENA_IMPORT_TOKEN` unset.
 pub mod debug_inject;
 pub mod enet_host;
+pub mod fair_play;
 pub mod fight_ai;
 pub mod gear_calc;
 pub mod hide_guffaw;
@@ -24,9 +26,11 @@ pub mod match_registry;
 pub mod matchmaker;
 pub mod matchmaking;
 pub mod monthly_matches;
+pub mod player_analysis;
 pub mod presence;
 pub mod promotion_gem_backfill;
 pub mod pvp_tuning;
+pub mod quick_ai;
 pub mod ranking;
 pub mod season_rewards;
 pub mod season_store;
@@ -34,6 +38,7 @@ pub mod top100_boards;
 pub mod top100_renames;
 pub mod trophy_track;
 pub mod udp;
+pub mod weapon_gift_classes;
 pub mod ws_transport;
 
 use serde::Serialize;

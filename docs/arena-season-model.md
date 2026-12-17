@@ -276,6 +276,27 @@ own numbering is **not recoverable** (`pvpSeasonHistory` is an unordered map and
 no captured response carries a season index), so printing a retail season number
 would be a guess.
 
+### A new season reopens the avatar picker (owner decision d222)
+
+Not retail: retail let a player choose an arena avatar once, ever. The client opens
+its stock `AvatarSelectionMenu` from `PvpLobbyMenu.OnOpen` only while
+`!HasSetAvatar()`, and that follows the character's `avatarIconId`. So
+`roll_character_into` clears `avatarIconId` when a character leaves a real season
+(non-nil `pvpSeasonId`). The first arena visit of the new season shows the picker
+once, and the client's own `POST …/characters/{id}/avatar` saves the new pick.
+
+It rides the write the rollover already makes, so there is no extra pass over the
+table. Start, end, rollover and the matchmaker's late alignment all report or log
+`avatarsCleared`. Two cases keep the avatar. A nil-stamped (fresh) character keeps
+it, or its first queue would undo a pick made a minute earlier. An import keeps it
+too (`align_import_with_active_season`), because an import is not a season start.
+
+Verified on the emulator against a local server (2026-12-16). With no avatar, the
+lobby showed the picker and the pick was saved. After a restart with the avatar set,
+there was no picker. Season B's start reported `avatarsCleared: 1`, and after the
+next restart the picker opened again and the new pick was saved. The client does
+not keep the old avatar in its local save once the server omits the key.
+
 ---
 
 ## 5. The announcement

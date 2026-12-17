@@ -276,9 +276,16 @@ fn align_import_with_active_season(
     character: &mut CompleteCharacter,
     active_season: Option<&season_store::SeasonRow>,
 ) -> bool {
-    active_season
+    // An import is not a season start: the player's chosen avatar (retail's
+    // one-time pick, or a saved alt's) comes in with the character. Only the
+    // season lifecycle and the matchmaker's late alignment reopen the picker
+    // (owner decision d222, see `roll_character_into`).
+    let avatar = character.avatar_icon_id;
+    let reset = active_season
         .map(|season| arena_season::roll_character_into(character, &season.config()).reset)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    character.avatar_icon_id = avatar;
+    reset
 }
 
 fn copy_current_season_progress(
@@ -911,23 +918,24 @@ const ALT_ROW_TABLES: &[AltRowTable] = &[
     AltRowTable {
         key: "parkedGuildApplications",
         by: AltRowKey::CharacterOrUser,
-        park: Some((
-            r#"
-UPDATE character_versions
-   SET server_state = server_state || jsonb_build_object('parkedGuildApplications',
-         COALESCE((SELECT jsonb_agg(to_jsonb(a) - 'character_id' - 'user_id')
-                     FROM guild_applications a
-                    WHERE a.character_id = $2 OR a.user_id = $3), '[]'::jsonb))
- WHERE id = $1"#,
-            "DELETE FROM guild_applications WHERE character_id = $1 OR user_id = $2",
-        )),
+        // Report #832: a join request stays in its guild's queue, keyed by
+        // (account, alt), while the alt that sent it is not played — the
+        // leaders can decide it at any time. Parking it here made it visible
+        // only while that alt was played. Versions that parked one still bring
+        // it back, filed under the alt being restored (already on the row).
+        park: None,
         restore: r#"
-INSERT INTO guild_applications (guild_id, user_id, character_id, state, creation_time)
-SELECT r.guild_id, $2, $1, COALESCE(r.state, 'APPLIED'), COALESCE(r.creation_time, 0)
+INSERT INTO guild_applications (guild_id, user_id, character_id, state, creation_time, alt_key)
+SELECT r.guild_id, $2, $1, COALESCE(r.state, 'APPLIED'), COALESCE(r.creation_time, 0),
+       (SELECT COALESCE(c.source_alt_uuid, c.id) FROM characters c WHERE c.id = $1)
   FROM jsonb_array_elements($3) e,
        LATERAL jsonb_populate_record(NULL::guild_applications, e) r
  WHERE r.guild_id IS NOT NULL
    AND EXISTS (SELECT 1 FROM guilds g WHERE g.id = r.guild_id)
+   AND NOT EXISTS (SELECT 1 FROM guild_applications o
+                    WHERE o.user_id = $2 AND o.guild_id = r.guild_id
+                      AND o.alt_key IS NOT DISTINCT FROM
+                          (SELECT COALESCE(c.source_alt_uuid, c.id) FROM characters c WHERE c.id = $1))
 ON CONFLICT DO NOTHING"#,
     },
     AltRowTable {
@@ -1033,7 +1041,7 @@ ON CONFLICT DO NOTHING"#,
 /// The migrations that create every [`ALT_ROW_TABLES`] table, for test fixtures
 /// that exercise a switch: the real DDL, not a copy that could drift.
 #[cfg(test)]
-pub(crate) const ALT_ROW_TABLE_MIGRATIONS: [&str; 9] = [
+pub(crate) const ALT_ROW_TABLE_MIGRATIONS: [&str; 10] = [
     include_str!("../../migrations/2026-06-20-010000-0000_add_guilds/up.sql"),
     include_str!("../../migrations/2026-11-22-000000-0000_guild_co_masters/up.sql"),
     include_str!("../../migrations/2026-11-23-000000-0000_alts_stay_in_guilds/up.sql"),
@@ -1041,6 +1049,7 @@ pub(crate) const ALT_ROW_TABLE_MIGRATIONS: [&str; 9] = [
     include_str!("../../migrations/2026-10-26-000000-0000_guild_exchange_partial_redeem/up.sql"),
     include_str!("../../migrations/2026-11-29-000000-0000_guild_exchange_requester_alt/up.sql"),
     include_str!("../../migrations/2026-08-25-000000-0000_add_guild_applications_and_ranks/up.sql"),
+    include_str!("../../migrations/2026-12-10-000002-0000_guild_applications_by_alt/up.sql"),
     include_str!("../../migrations/2026-09-18-000000-0000_add_free_for_all/up.sql"),
     include_str!("../../migrations/2026-09-20-000000-0000_add_character_creation_allowance/up.sql"),
 ];
@@ -3459,6 +3468,8 @@ pub struct EndSeasonResponse {
     /// Only set when a next season was opened.
     pub next_season_id: Option<Uuid>,
     pub characters_rolled: usize,
+    /// Of those, how many had their arena avatar cleared (owner decision d222).
+    pub avatars_cleared: usize,
 }
 
 /// `POST /…/api/dev/v1/arena-seasons/{id}/end` — close a season.
@@ -3508,6 +3519,9 @@ pub struct StartSeasonResponse {
     /// Characters whose stored JSON would not parse. Never silently zero: a
     /// character we cannot read is one we must not rewrite.
     pub characters_unreadable: usize,
+    /// Of the characters reset, how many had their arena avatar cleared so the
+    /// lobby picker reopens (owner decision d222).
+    pub avatars_cleared: usize,
 }
 
 #[post("/blades.bgs.services/api/dev/v1/arena-seasons/{season_id}/start")]
@@ -3564,6 +3578,7 @@ pub async fn start_arena_season(
         characters_reset: 0,
         characters_already_current: 0,
         characters_unreadable: 0,
+        avatars_cleared: 0,
     };
 
     // ONE TRANSACTION for the whole apply: every character's reset plus the
@@ -3631,11 +3646,15 @@ pub async fn start_arena_season(
                                 continue;
                             }
                         };
-                    if !arena_season::roll_character_into(&mut ch, &cfg).reset {
+                    let outcome = arena_season::roll_character_into(&mut ch, &cfg);
+                    if !outcome.reset {
                         resp.characters_already_current += 1;
                         continue;
                     }
                     resp.characters_reset += 1;
+                    if outcome.avatar_cleared {
+                        resp.avatars_cleared += 1;
+                    }
                     if !body.apply {
                         continue;
                     }
@@ -3676,10 +3695,11 @@ pub async fn start_arena_season(
                             )
                         })?;
                     log::info!(
-                        "season start: '{}' (#{}) is live — {} character(s) reset to zero cups",
+                        "season start: '{}' (#{}) is live — {} character(s) reset to zero cups, {} avatar(s) cleared for a fresh pick",
                         resp.season_name,
                         resp.season_number,
-                        resp.characters_reset
+                        resp.characters_reset,
+                        resp.avatars_cleared
                     );
                 }
 
@@ -3778,6 +3798,7 @@ pub async fn end_arena_season(
         // the season activated atomically with the close.
         next_season_id: requested_next,
         characters_rolled: 0,
+        avatars_cleared: 0,
     };
 
     if !body.apply {
@@ -3973,7 +3994,8 @@ pub async fn end_arena_season(
                             );
                             continue;
                         };
-                        if !arena_season::roll_character_into(&mut ch, &cfg).reset {
+                        let outcome = arena_season::roll_character_into(&mut ch, &cfg);
+                        if !outcome.reset {
                             continue;
                         }
                         let Ok(updated) = serde_json::to_value(&ch) else {
@@ -3997,7 +4019,15 @@ pub async fn end_arena_season(
                                 )
                             })?;
                         resp.characters_rolled += 1;
+                        if outcome.avatar_cleared {
+                            resp.avatars_cleared += 1;
+                        }
                     }
+                    log::info!(
+                        "season end: rolled {} character(s) into {next_id}, {} avatar(s) cleared for a fresh pick",
+                        resp.characters_rolled,
+                        resp.avatars_cleared
+                    );
 
                     diesel::update(s::arena_seasons.filter(s::id.eq(next_id)))
                         .set((
@@ -4495,6 +4525,9 @@ pub struct SeasonRolloverResponse {
     pub characters_unreadable: usize,
     /// The largest standing that was archived, as a sanity line for the operator.
     pub highest_archived_trophies: i64,
+    /// Characters whose arena avatar was (or would be) cleared so the lobby
+    /// picker reopens on their next visit (owner decision d222).
+    pub avatars_cleared: usize,
 }
 
 /// One match's trophy movement, oldest first.
@@ -4626,6 +4659,7 @@ pub async fn arena_season_rollover(
         cups_removed: 0,
         characters_unreadable: 0,
         highest_archived_trophies: 0,
+        avatars_cleared: 0,
     };
 
     for row in rows {
@@ -4704,6 +4738,9 @@ pub async fn arena_season_rollover(
         if outcome.reset {
             resp.characters_reset += 1;
         }
+        if outcome.avatar_cleared {
+            resp.avatars_cleared += 1;
+        }
         if outcome.archived_under.is_some() {
             resp.characters_archived += 1;
             resp.highest_archived_trophies = resp.highest_archived_trophies.max(standing);
@@ -4735,7 +4772,7 @@ pub async fn arena_season_rollover(
 
     log::info!(
         "arena season rollover ({}) into season {} (#{}) — seen {}, reset {}, archived {}, \
-         already current {}, played this season {}, unreadable {}",
+         already current {}, played this season {}, unreadable {}, avatars cleared {}",
         if body.apply { "APPLIED" } else { "dry run" },
         resp.season_id,
         resp.season_number,
@@ -4745,6 +4782,7 @@ pub async fn arena_season_rollover(
         resp.characters_already_current,
         resp.characters_played_this_season,
         resp.characters_unreadable,
+        resp.avatars_cleared,
     );
     Ok(Json(resp))
 }
@@ -5665,6 +5703,34 @@ mod tests {
                 .is_some(),
             "the inherited standings are archived rather than discarded"
         );
+    }
+
+    /// d222 clears the avatar when a character rolls into a new season, but an
+    /// import is not a season start: the chosen avatar travels with it.
+    #[test]
+    fn an_import_into_the_active_season_keeps_its_avatar() {
+        let season = season_store::SeasonRow {
+            id: Uuid::parse_str("bbbbbbbb-1111-2222-3333-444444444444").unwrap(),
+            number: 2,
+            name: "September 2026".into(),
+            starts_at: 1_788_220_800,
+            ends_at: 1_790_812_800,
+            status: "active".into(),
+            scoring: "shipped".into(),
+            reset_rule: "hard_reset".into(),
+            created_at: 1_788_220_700,
+            ended_at: None,
+        };
+        let avatar = Uuid::parse_str("b835baa3-ce6e-4e89-9240-fa4f37ccd977").unwrap();
+        let mut character = CompleteCharacter::default();
+        character.pvp_season_id = Uuid::parse_str("aaaaaaaa-1111-2222-3333-444444444444").unwrap();
+        character.avatar_icon_id = Some(avatar);
+
+        assert!(align_import_with_active_season(
+            &mut character,
+            Some(&season)
+        ));
+        assert_eq!(character.avatar_icon_id, Some(avatar));
     }
 
     #[test]
@@ -8784,6 +8850,100 @@ mod tests {
                 .await;
             }
 
+            /// Report #832: a join request belongs to the alt that sent it and
+            /// stays in the guild's queue while another alt is played. It used
+            /// to be parked in the version, so the leaders saw it only while
+            /// that alt was played (Wuuthrad's Anevar -> SØVNGÅRD).
+            #[tokio::test]
+            async fn a_join_request_stays_queued_while_its_alt_is_not_played() {
+                let mut c = db!();
+                let (alt_a, alt_b) = (Uuid::new_v4(), Uuid::new_v4());
+                let (cid, uid) = seed_character_on_alt(&mut c, "Anevar", 55, 0, Some(alt_a)).await;
+                legacy_version(&mut c, cid, uid, alt_b, alt_a).await;
+                guilds(&mut c).await;
+                sql(&mut c, &format!(
+                    "INSERT INTO guild_applications (guild_id, user_id, character_id, state, \
+                         creation_time, alt_key) VALUES ('ga', '{uid}', '{cid}', 'APPLIED', 10, '{alt_a}')"
+                ))
+                .await;
+                let queued = format!(
+                    "SELECT count(*) AS n FROM guild_applications \
+                      WHERE guild_id = 'ga' AND user_id = '{uid}' AND alt_key = '{alt_a}'"
+                );
+                assert_eq!(n(&mut c, &queued).await, 1, "control: A asked");
+
+                apply_switch_alt(&mut c, &switch(uid, alt_b, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(&mut c, &queued).await,
+                    1,
+                    "B is played: A's request must stay where the leaders can decide it"
+                );
+
+                // B may ask a guild of its own meanwhile; both requests coexist.
+                sql(&mut c, &format!(
+                    "INSERT INTO guild_applications (guild_id, user_id, character_id, state, \
+                         creation_time, alt_key) VALUES ('gb', '{uid}', '{cid}', 'APPLIED', 20, '{alt_b}')"
+                ))
+                .await;
+
+                apply_switch_alt(&mut c, &switch(uid, alt_a, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(&mut c, &queued).await,
+                    1,
+                    "back on A: one request, not two"
+                );
+                assert_eq!(
+                    n(&mut c, "SELECT count(*) AS n FROM guild_applications").await,
+                    2,
+                    "and B's is still B's"
+                );
+            }
+
+            /// A version that parked a request the old way brings it back when its
+            /// alt is next played, filed under that alt.
+            #[tokio::test]
+            async fn a_request_parked_the_old_way_comes_back_under_its_alt() {
+                let mut c = db!();
+                let (alt_a, alt_b) = (Uuid::new_v4(), Uuid::new_v4());
+                let (cid, uid) = seed_character_on_alt(&mut c, "Odin", 89, 0, Some(alt_a)).await;
+                legacy_version(&mut c, cid, uid, alt_b, alt_a).await;
+                guilds(&mut c).await;
+                sql(&mut c, &format!(
+                    "UPDATE character_versions SET server_state = server_state || \
+                         '{{\"parkedGuildApplications\":[{{\"guild_id\":\"gb\",\"state\":\"APPLIED\",\"creation_time\":1796427224}}]}}'::jsonb \
+                      WHERE source_alt_uuid = '{alt_b}'"
+                ))
+                .await;
+
+                apply_switch_alt(&mut c, &switch(uid, alt_b, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(
+                        &mut c,
+                        &format!(
+                            "SELECT count(*) AS n FROM guild_applications WHERE guild_id = 'gb' \
+                           AND user_id = '{uid}' AND alt_key = '{alt_b}' \
+                           AND creation_time = 1796427224"
+                        )
+                    )
+                    .await,
+                    1
+                );
+                apply_switch_alt(&mut c, &switch(uid, alt_a, None))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    n(&mut c, "SELECT count(*) AS n FROM guild_applications").await,
+                    1,
+                    "leaving B no longer parks it"
+                );
+            }
+
             /// The full round trip A -> B -> A -> B, B's only version from before
             /// this change.
             #[tokio::test]
@@ -11789,11 +11949,23 @@ pub async fn switch_alt(
             BladeApiError::new(StatusCode::SERVICE_UNAVAILABLE, IMPORT_SERVICE_ID, 5)
         })?;
 
-    conn.transaction(move |mut conn| {
-        async move { apply_switch_alt(&mut conn, &body).await }.scope_boxed()
-    })
-    .await
-    .map(Json)
+    let user_id = body.user_id;
+    let out = conn
+        .transaction(move |mut conn| {
+            async move { apply_switch_alt(&mut conn, &body).await }.scope_boxed()
+        })
+        .await?;
+    // After the commit, never before: a client that reloads must find the new
+    // alt on the row. A no-op moved nothing, so a running game is not disturbed.
+    if !out.noop {
+        crate::session::release_account_after_alt_switch(
+            &app_state.session_store,
+            &app_state.db_pool,
+            user_id,
+        )
+        .await;
+    }
+    Ok(Json(out))
 }
 
 /// The swap itself, separated from the handler so it can be tested against a
