@@ -50,6 +50,7 @@ fn open_season_chests(
     character_level: u64,
     owned: &std::collections::HashSet<Uuid>,
     key_prefix: &str,
+    autosell: Option<&blades_lib::features::chest_autosell::ChestAutosell<'_>>,
 ) {
     let season_chests = std::mem::take(&mut reward.chests);
     let opener_level = i64::try_from(character_level).unwrap_or(i64::MAX);
@@ -82,6 +83,9 @@ fn open_season_chests(
             for item in &mut loot.items {
                 item.id = Uuid::new_v4();
             }
+            // "Auto-sell gear from chests" (#882): this chest's loot only, never
+            // the gift's own items already in `reward`.
+            crate::chest_autosell::apply(autosell, &mut loot, &format!("season chest {key}"));
             season_rewards::merge_reward(reward, loot);
         }
     }
@@ -931,6 +935,8 @@ pub async fn claim_global_gift(
 
     if let Some(season) = season {
         let globals = app_state.get_ref().clone();
+        // "Auto-sell gear from chests" (#882), read outside the transaction.
+        let autosell = crate::chest_autosell::enabled_for(&app_state.db_pool, user_id).await;
         return conn
             .transaction(move |mut conn| {
                 async move {
@@ -1017,6 +1023,7 @@ pub async fn claim_global_gift(
                             Some(alt) => format!("arena-season:{gift_id}:{character_id}:{alt}"),
                             None => format!("arena-season:{gift_id}:{character_id}"),
                         },
+                        crate::chest_autosell::seller(&globals, autosell).as_ref(),
                     );
 
                     // An artifact is unique (#705): drop a copy the character already holds
@@ -1530,7 +1537,7 @@ mod season_chest_tests {
                 ..Default::default()
             };
             let prefix = format!("arena-season:{i}:489620db");
-            open_season_chests(&mut reward, &tables, 100, &HashSet::new(), &prefix);
+            open_season_chests(&mut reward, &tables, 100, &HashSet::new(), &prefix, None);
             assert!(
                 reward.chests.is_empty(),
                 "the season chest is opened, not granted"
@@ -1562,6 +1569,72 @@ mod season_chest_tests {
         );
     }
 
+    /// #882: with "Auto-sell gear from chests" on, a season gift's chest pays its
+    /// gear as gold, while the gift's OWN item (not chest loot) is still delivered.
+    #[test]
+    fn report_882_season_chest_gear_is_sold_but_the_gifts_own_item_is_kept() {
+        let static_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static/");
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_reader(std::io::BufReader::new(
+                std::fs::File::open(format!("{static_dir}{name}")).unwrap(),
+            ))
+            .unwrap()
+        };
+        let prices = blades_lib::features::merchant::SellPrices::from_json(
+            &read("item_sell_values.json"),
+            &read("enchant_values.json"),
+        );
+        let game_data: blades_lib::game_data::GameData =
+            serde_json::from_value(read("parsed.json")).unwrap();
+        let seller = blades_lib::features::chest_autosell::ChestAutosell {
+            prices: &prices,
+            items: &game_data.items_template,
+        };
+        let tables = committed();
+        let gift_item = blades_lib::economy::RewardItem {
+            id: Uuid::from_u128(0x61F7),
+            item: serde_json::from_value(serde_json::json!({
+                "itemTemplateId": "00000000-0000-0000-0000-000000000882",
+                "temperingLevel": 0, "durability": 100.0
+            }))
+            .unwrap(),
+        };
+        let with_chest = || RewardGrant {
+            items: vec![gift_item.clone()],
+            chests: vec![RewardChest {
+                id: None,
+                tier: 3,
+                level: 0,
+            }],
+            ..Default::default()
+        };
+        let (mut off, mut on) = (with_chest(), with_chest());
+        open_season_chests(&mut off, &tables, 100, &HashSet::new(), "k882", None);
+        open_season_chests(
+            &mut on,
+            &tables,
+            100,
+            &HashSet::new(),
+            "k882",
+            Some(&seller),
+        );
+
+        assert_eq!(
+            off.items.len(),
+            3,
+            "control: the gift's item and a Gold chest's two"
+        );
+        assert_eq!(on.items.len(), 1, "only the gift's own item is left");
+        assert_eq!(on.items[0].id, gift_item.id);
+        let price: u64 = off.items[1..]
+            .iter()
+            .map(|ri| prices.item_price(&ri.item))
+            .sum();
+        assert!(price > 0);
+        assert_eq!(on.currencies[&GOLD], off.currencies[&GOLD] + price);
+        assert_eq!(on.stackable_items, off.stackable_items);
+    }
+
     /// A chest that already carries a level keeps it.
     #[test]
     fn a_season_chest_with_a_level_keeps_it() {
@@ -1574,7 +1647,7 @@ mod season_chest_tests {
             }],
             ..Default::default()
         };
-        open_season_chests(&mut reward, &tables, 100, &HashSet::new(), "k");
+        open_season_chests(&mut reward, &tables, 100, &HashSet::new(), "k", None);
         assert!(
             reward.currencies[&GOLD] < 8_069,
             "a level-5 chest pays level-5 gold"
