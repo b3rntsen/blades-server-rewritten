@@ -147,6 +147,33 @@ struct DeniedFeatureResponse {
     deny_reason_code: u64,
 }
 
+/// The answer to a persisted `loginToken` this server does not recognise:
+/// the client's own `AuthenticationService.ERROR_INVALID_LOGIN_TOKEN`
+/// (HTTP 400, service 301, error 8).
+///
+/// The token-login response handler (`FlowState` cctor lambda `b__229_33`,
+/// iOS 0x1CF6F5C) tests the error against four constants —
+/// `BNET_LOGIN_TOKEN_NO_ASSOCIATED_ACCOUNT` 301/502, `ERROR_BNET_TOKEN_INVALID`
+/// 301/501, `ERROR_INVALID_SESSION_TOKEN` 301/7 and this one — and on a match
+/// fires `AuthenticationLogInWithBNetUserData`: the username/password screen.
+/// `ErrorHandleData.IsError` compares only service id and error code. Any
+/// other error, including the 401-3-110 this branch used to send, opens a
+/// `BnetErrorChoiceMenu` whose only button retries the same dead token, so the
+/// player can never get past it.
+///
+/// That happens whenever an account's secret changes under a client holding
+/// the old one. On 2026-11-24 ten secrets were rotated (`d132_token_rotation`);
+/// the iPhone 7 test build still held its old token and looped on
+/// "Unknown communication error (401-3-110)" for three weeks. With this error
+/// the same client opens `BnetLogInMenuSoftLaunch` instead (driven on that
+/// phone by rewriting the response under frida, 2026-12-16).
+///
+/// Nothing about the token is disclosed: a malformed token and a well-formed
+/// unknown one get the same answer, and the old secret still signs nobody in.
+fn invalid_login_token_error() -> BladeApiError {
+    BladeApiError::new(StatusCode::BAD_REQUEST, 301, 8)
+}
+
 /// `POST /…/auth/bnet/login` — sign in with the username and password the
 /// player set on their profile.
 ///
@@ -221,8 +248,7 @@ async fn bnet_log_in(
         // capture 145996 is exactly {loginToken, deviceId, platform}. The old
         // required username/password struct rejected it during deserialization,
         // so the client fell back to a fresh anonymous account on every launch.
-        let token = Uuid::parse_str(login_token)
-            .map_err(|_| BladeApiError::new(StatusCode::UNAUTHORIZED, 3, 110))?;
+        let token = Uuid::parse_str(login_token).map_err(|_| invalid_login_token_error())?;
         let found: Option<Uuid> = {
             use crate::schema::users::dsl as u;
             u::users
@@ -234,7 +260,7 @@ async fn bnet_log_in(
                 .unwrap_or(None)
         };
         let Some(user_id) = found else {
-            return Err(BladeApiError::new(StatusCode::UNAUTHORIZED, 3, 110));
+            return Err(invalid_login_token_error());
         };
         (user_id, None)
     } else {
@@ -1207,18 +1233,6 @@ fn keeps_the_played_character(
     }
 }
 
-/// Is this the starter we mint for an unrecognised device, still untouched?
-///
-/// A device that sends `deviceId: null` gets a brand-new account and a level 1
-/// "Adventurer" on every launch. If the player then links their real account and
-/// the picker's answer reads as "keep the one I am playing", that answer names
-/// the throwaway starter — and the swap would park their real character on the
-/// throwaway account. That is what happened to WolfWalker (L89) on 2026-09-23.
-///
-/// Structural rather than a size or XP threshold: the server gave it this name,
-/// and it has not left level 1. #185's own case (a real character replacing a
-/// default on the linked account) never matches, because the PLAYED side there
-/// is the real one.
 /// Whether a forced link may move the linked account's character aside.
 ///
 /// Always for an unplayed starter. For a REAL character only when the account the
@@ -1245,8 +1259,28 @@ fn is_discord_owned(id: Uuid) -> bool {
     id.get_version_num() == 5
 }
 
+/// Is this the starter we mint for an unrecognised device, still untouched?
+///
+/// A device that sends `deviceId: null` gets a brand-new account and a level 1
+/// "Adventurer" on every launch. If the player then links their real account and
+/// the picker's answer reads as "keep the one I am playing", that answer names
+/// the throwaway starter — and the swap would park their real character on the
+/// throwaway account. That is what happened to WolfWalker (L89) on 2026-09-23.
+///
+/// Structural rather than a size or XP threshold: the server gave it this name,
+/// and it has not left level 1. "This name" is the placeholder "Adventurer" OR,
+/// since names became unique (2026-11-16), the generated "<Colour> <Adjective>
+/// <Creature>" name `settle_name` gives every starter instead. Keying on the
+/// literal "Adventurer" alone silently disabled this guard: on 2026-12-15 not one
+/// of the 1,047 level-1 starters on the box was still called that (tracker #872,
+/// where only a name-registry error kept a level 48 from being parked). #185's own case (a real character replacing a
+/// default on the linked account) never matches, because the PLAYED side there
+/// is the real one.
 fn is_unplayed_starter(name: Option<&str>, level: i32) -> bool {
-    name == Some(crate::character::STARTER_NAME) && level <= 1
+    level <= 1
+        && name.is_some_and(|n| {
+            n == crate::character::STARTER_NAME || crate::character_names::is_generated_name(n)
+        })
 }
 
 #[derive(diesel::QueryableByName)]
@@ -3735,6 +3769,31 @@ mod report185_link_choice_tests {
         assert!(is_unplayed_starter(Some("Adventurer"), 0));
     }
 
+    /// Tracker #872, 2026-12-13: since names are unique, a fresh starter is born
+    /// with a generated name ("Fern Vivid Friar"), never "Adventurer". It is the
+    /// same throwaway and must be recognised, or #348's guard is dead.
+    #[test]
+    fn a_starter_with_a_generated_name_is_recognised() {
+        assert!(is_unplayed_starter(Some("Fern Vivid Friar"), 1));
+        assert!(is_unplayed_starter(Some("Tin Noble Toad"), 0));
+        for seed in 0..64u64 {
+            let name = crate::character_names::combo_candidate(Uuid::from_u64_pair(seed, !seed), 0);
+            assert!(is_unplayed_starter(Some(&name), 1), "{name}");
+        }
+    }
+
+    /// CONTROLS for #872: a generated name that has levelled (the level 48
+    /// template imported as "Tin Dreamy Snail") is a real character, and a
+    /// player-chosen three-word name is not a generated one.
+    #[test]
+    fn a_levelled_or_hand_named_three_word_character_is_not_a_starter() {
+        assert!(!is_unplayed_starter(Some("Tin Dreamy Snail"), 48));
+        assert!(!is_unplayed_starter(Some("Fern Vivid Friar"), 2));
+        assert!(!is_unplayed_starter(Some("Kylar the Bold"), 1));
+        assert!(!is_unplayed_starter(Some("fern vivid friar"), 1));
+        assert!(!is_unplayed_starter(Some("Fern Vivid Friar 2"), 1));
+    }
+
     /// CONTROLS. A played character — even one still called "Adventurer" once
     /// it has levelled, or any level 1 the player named — is never treated as a
     /// throwaway. #185's default level 48 on the linked side is not one either.
@@ -4011,6 +4070,34 @@ mod report185_link_choice_tests {
         };
         assert_eq!(o.result, (1, (1, 1)));
         assert_eq!(o.linked_holds, o.played_character);
+    }
+
+    /// Tracker #872, 2026-12-13/14: the shape prod actually has now. The device's
+    /// fresh starter carries a generated name, the linked login holds the level 48
+    /// starter copy the website gave it. The account must keep its character —
+    /// before the fix this reached the swap and only a name-registry error
+    /// stopped it.
+    #[tokio::test]
+    async fn a_generated_name_starter_never_displaces_a_real_character() {
+        let Some(o) = forced_link_scenario(
+            serde_json::json!({"name": "Fern Vivid Friar", "level": 1, "experience": 1}),
+            serde_json::json!({"name": "Tin Dreamy Snail", "level": 48}),
+        )
+        .await
+        else {
+            return;
+        };
+        assert_eq!(
+            o.result,
+            (1, (0, 0)),
+            "devices still rebind; no character moves"
+        );
+        assert_eq!(
+            o.linked_holds, o.displaced_character,
+            "the real character stays put"
+        );
+        assert_eq!(o.source_holds, o.played_character);
+        assert_eq!(o.users_left, 2);
     }
 
     #[tokio::test]
@@ -4823,6 +4910,25 @@ mod device_identity_tests {
             let user = body["session"]["userId"].as_str().map(str::to_string);
             (status, user)
         }
+
+        /// POST `body` to bnet/login from the public edge with no session;
+        /// returns the status and the whole response body.
+        async fn login_body(&self, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let app = http::init_service(
+                App::new()
+                    .app_data(web::Data::new(self.global.clone()))
+                    .service(bnet_log_in),
+            )
+            .await;
+            let req = http::TestRequest::post()
+                .uri(LOGIN)
+                .peer_addr(EDGE.parse::<SocketAddr>().unwrap())
+                .set_json(body);
+            let res = http::call_service(&app, req.to_request()).await;
+            let status = res.status();
+            let body = serde_json::from_slice(&http::read_body(res).await).unwrap_or_default();
+            (status, body)
+        }
     }
 
     fn vpn_address() -> String {
@@ -5215,6 +5321,63 @@ mod device_identity_tests {
                 "{uri} from {peer}"
             );
         }
+        fx.finish().await;
+    }
+
+    /// A persisted token the server does not know — a rotated secret, or not a
+    /// UUID at all — must get the client's ERROR_INVALID_LOGIN_TOKEN (301/8),
+    /// the one answer that sends it to the password screen. 401-3-110 here left
+    /// the iPhone build retrying a dead token forever.
+    #[actix_web::test]
+    async fn an_unknown_login_token_sends_the_client_to_the_password_screen() {
+        let Some(mut fx) = fixture().await else {
+            return;
+        };
+        let rotated_away = Uuid::new_v4().to_string();
+        for token in [rotated_away.as_str(), "not-a-uuid", ""] {
+            let (status, body) = fx
+                .login_body(serde_json::json!({
+                    "loginToken": token, "deviceId": Uuid::new_v4().to_string(), "platform": "gc",
+                }))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "token {token:?}");
+            assert_eq!(body["error"]["serviceId"], 301, "token {token:?}: {body}");
+            assert_eq!(body["error"]["errorCode"], 8, "token {token:?}: {body}");
+            assert!(
+                body.get("session").is_none(),
+                "token {token:?} signed someone in"
+            );
+        }
+
+        // Control: the account's current secret still signs it in.
+        let user = fx.add_user().await;
+        let (status, body) = fx
+            .login_body(serde_json::json!({
+                "loginToken": user.secret_id.to_string(),
+                "deviceId": Uuid::new_v4().to_string(), "platform": "gc",
+            }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["session"]["userId"], user.id.to_string());
+        fx.finish().await;
+    }
+
+    /// A wrong password is not a stale token: only the token branch changed,
+    /// and the username/password branch keeps the 401-3-110 it always sent.
+    #[actix_web::test]
+    async fn a_wrong_password_still_gets_the_credential_error() {
+        let Some(mut fx) = fixture().await else {
+            return;
+        };
+        let (_, username, _) = fx.add_account_with_login().await;
+        let (status, body) = fx
+            .login_body(serde_json::json!({
+                "username": username, "password": "wrong", "platform": "gc",
+            }))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["serviceId"], 3, "{body}");
+        assert_eq!(body["error"]["errorCode"], 110, "{body}");
         fx.finish().await;
     }
 }

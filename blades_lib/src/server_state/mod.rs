@@ -109,6 +109,28 @@ pub struct CraftJob {
     pub batch_size: Option<u32>,
 }
 
+impl CraftJob {
+    /// The item templates this job hands back on collect: its instanced
+    /// `results.items[].itemTemplateId`. A temper or enchant holds the player's own
+    /// item here while it is in the smithy, so for the artifact rule (#705) the item
+    /// is still theirs and still held.
+    pub fn item_templates(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.results
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("itemTemplateId")?.as_str()?.parse().ok())
+    }
+}
+
+impl ServerState {
+    /// Every item template sitting in one of this character's craft jobs.
+    pub fn crafting_item_templates(&self) -> std::collections::HashSet<Uuid> {
+        self.craft_jobs.iter().flat_map(CraftJob::item_templates).collect()
+    }
+}
+
 /// Reversible audit trail for support-initiated current-character renames.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -292,6 +314,14 @@ pub struct ServerState {
     /// with nothing owed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_gift_gear: Vec<crate::features::gift_capacity::DeferredGiftGear>,
+    /// The supporter agents' memory for this character (web: Supporter → AI
+    /// Agents): the last write in full so it can be undone, a short history, and
+    /// the slow-sell queue. Server-only; rows written before the field load empty.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::features::supporter_agents::SupporterAgentsState::is_empty"
+    )]
+    pub supporter_agents: crate::features::supporter_agents::SupporterAgentsState,
 }
 
 #[cfg(test)]

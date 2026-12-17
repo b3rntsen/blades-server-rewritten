@@ -207,6 +207,9 @@ pub struct RolloverOutcome {
     /// season (`pvpSeasonId` nil) — there is no sane key to archive it under, and
     /// inventing one would put junk in the client's end-of-season screen.
     pub archived_under: Option<Uuid>,
+    /// The character's arena avatar (`avatarIconId`) was cleared because it left
+    /// a real season. See [`roll_character_into`].
+    pub avatar_cleared: bool,
 }
 
 /// Roll one character into `season`, archiving the season it was in.
@@ -219,6 +222,7 @@ pub fn roll_character_into(ch: &mut CompleteCharacter, season: &SeasonConfig) ->
         return RolloverOutcome {
             reset: false,
             archived_under: None,
+            avatar_cleared: false,
         };
     }
 
@@ -240,9 +244,27 @@ pub fn roll_character_into(ch: &mut CompleteCharacter, season: &SeasonConfig) ->
     }
     ch.pvp_season_id = season.id;
 
+    // OWNER DECISION d222: A NEW SEASON REOPENS THE AVATAR PICKER, ONCE.
+    //
+    // The client opens its stock `AvatarSelectionMenu` from `PvpLobbyMenu.OnOpen`
+    // only while `!HasSetAvatar()`, and `HasSetAvatar` follows the character's
+    // `avatarIconId`. Retail therefore let a player choose exactly once, ever.
+    // Clearing the id here, on the same write that moves the character into the
+    // new season, gives every player one fresh pick on their first arena visit
+    // of each season — with no extra pass over the character table, because
+    // every caller already writes the character back when `reset` is true.
+    //
+    // Only when the character LEAVES A REAL SEASON. A nil `pvpSeasonId` is a
+    // character that was never stamped (a fresh starter): it is not starting a
+    // new season, and the matchmaker's lazy alignment would otherwise wipe an
+    // avatar the player picked in the lobby a minute earlier, on their first
+    // queue.
+    let avatar_cleared = archived_under.is_some() && ch.avatar_icon_id.take().is_some();
+
     RolloverOutcome {
         reset: true,
         archived_under,
+        avatar_cleared,
     }
 }
 
@@ -405,6 +427,59 @@ mod tests {
         assert_eq!(hist.len(), 2, "the older season must not be dropped");
         assert_eq!(hist[&older.to_string()]["pvpTrophies"], 1599);
         assert_eq!(hist[&closing.to_string()]["pvpTrophies"], 1215);
+    }
+
+    // The default social-card avatar (`social::DEFAULT_AVATAR_ICON_ID`); any of the 63 would do.
+    const AN_AVATAR: &str = "b835baa3-ce6e-4e89-9240-fa4f37ccd977";
+
+    #[test]
+    fn a_new_season_clears_the_avatar_so_the_lobby_picker_reopens() {
+        let closing = Uuid::parse_str("ea65edb8-35e1-4328-b36c-e3138300208c").unwrap();
+        let mut ch = retail_character(closing);
+        ch.avatar_icon_id = Some(Uuid::parse_str(AN_AVATAR).unwrap());
+
+        let out = roll_character_into(&mut ch, &SEASON_2026_09);
+        assert!(out.reset);
+        assert!(out.avatar_cleared);
+        assert_eq!(ch.avatar_icon_id, None);
+        // And the wire omits the key, which is what `HasSetAvatar` reads as unset.
+        let wire = serde_json::to_value(&ch).unwrap();
+        assert!(wire.get("avatarIconId").is_none());
+    }
+
+    #[test]
+    fn a_rerun_in_the_same_season_keeps_the_avatar_picked_since() {
+        let closing = Uuid::parse_str("ea65edb8-35e1-4328-b36c-e3138300208c").unwrap();
+        let mut ch = retail_character(closing);
+        roll_character_into(&mut ch, &SEASON_2026_09);
+        // The player re-picks in the lobby…
+        ch.avatar_icon_id = Some(Uuid::parse_str(AN_AVATAR).unwrap());
+        // …and a resumed or repeated rollover must not take it away again.
+        let out = roll_character_into(&mut ch, &SEASON_2026_09);
+        assert!(!out.reset);
+        assert!(!out.avatar_cleared);
+        assert_eq!(ch.avatar_icon_id, Some(Uuid::parse_str(AN_AVATAR).unwrap()));
+    }
+
+    #[test]
+    fn an_unstamped_character_keeps_its_avatar_when_first_aligned() {
+        // A fresh starter (nil pvpSeasonId) picks in the lobby, then queues; the
+        // matchmaker's lazy alignment must not undo that pick.
+        let mut ch = CompleteCharacter::default();
+        ch.avatar_icon_id = Some(Uuid::parse_str(AN_AVATAR).unwrap());
+        let out = roll_character_into(&mut ch, &SEASON_2026_09);
+        assert!(out.reset);
+        assert!(!out.avatar_cleared);
+        assert_eq!(ch.avatar_icon_id, Some(Uuid::parse_str(AN_AVATAR).unwrap()));
+    }
+
+    #[test]
+    fn a_character_without_an_avatar_reports_nothing_cleared() {
+        let closing = Uuid::parse_str("ea65edb8-35e1-4328-b36c-e3138300208c").unwrap();
+        let mut ch = retail_character(closing);
+        let out = roll_character_into(&mut ch, &SEASON_2026_09);
+        assert!(out.reset);
+        assert!(!out.avatar_cleared);
     }
 
     #[test]

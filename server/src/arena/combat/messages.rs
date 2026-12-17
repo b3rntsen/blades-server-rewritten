@@ -795,12 +795,21 @@ pub fn player_profile(
     character_json: &str,
     hide_helmet: bool,
 ) -> Vec<u8> {
+    // op54 is opponent-only (a client is never sent its own profile), so the gear
+    // here is always seen by ANOTHER player: a clone flagged `showToOthersAsBase`
+    // (its packs still rolling out) goes out as its retail base. A client without
+    // the clone's pack stalls building the avatar otherwise (2026-12-10, match
+    // 453b9faa: Android never left Spawning). Done here, in the one builder, so
+    // every op54 sender — round start, between-round refresh, AI copies — is
+    // covered. Unflagged clones (the default) pass through unchanged.
+    let equipped_items_json =
+        blades_lib::game_data::newblades_content::clones_as_base_in_json(equipped_items_json);
     let mut w = NetDataWriter::new();
     w.int(0, player_net_object_id)
         .byte(1, NetObjectType::Player as u8)
         .byte(2, NetRole::Authority as u8)
         .byte(3, 35) // the profile message's GameMessageId (propId 3)
-        .string(4, equipped_items_json)
+        .string(4, equipped_items_json.into_owned())
         .string(5, character_json)
         // propId 6 = `OpponentLoadoutMessage.HideHelmet` (the message's only bool).
         // Hardcoding false here made every opponent render wearing their helmet
@@ -3796,7 +3805,11 @@ mod tests {
     /// neither key (retail's match reward never carried items).
     #[test]
     fn a_reward_item_rides_reward_items_and_the_backpack_diff() {
-        let weapon = crate::arena::arena_fight_gift::weapon_instance(uuid::Uuid::from_u128(77), 0);
+        let weapon = crate::arena::arena_fight_gift::weapon_instance(
+            uuid::Uuid::from_u128(77),
+            0,
+            crate::arena::weapon_gift_classes::WeaponGiftClasses::ALL,
+        );
         let reward = MatchEndReward {
             backpack_version: 10,
             reward_items: vec![weapon.clone()],
@@ -4159,5 +4172,180 @@ mod concede_wire_form_tests {
     fn a_truncated_frame_is_not_a_concede() {
         assert!(!is_concede_match(&[]));
         assert!(!is_concede_match(&[MARKER_S2C]));
+    }
+}
+
+/// 2026-12-10, match 453b9faa: Flappety wore "Flappety's Dragonbone Cuirass", an
+/// `itemClones` template only the iOS pack taught. Pogagoga's Android client got
+/// it in the op54 opponent profile and never left Spawning. A clone flagged
+/// `showToOthersAsBase` must reach opponents as its retail base; unflagged (the
+/// default, and the cuirass now its packs are live) everyone sees the clone. The
+/// owner's own views always keep the clone.
+#[cfg(test)]
+mod clone_shown_as_base_tests {
+    use super::*;
+    use blades_lib::game_data::newblades_content as nc;
+    use std::collections::HashMap;
+
+    const BASE: &str = "b0af182d-d15f-4fed-8be5-b09a3ee02eb2";
+    const CLONE: &str = "d63185ce-5616-4eec-aa56-e9be159ca82a";
+    const SWORD: &str = "03b1e366-3d2a-48b8-99f2-f06be005e207";
+
+    fn shipped() -> nc::NewbladesContent {
+        serde_json::from_str(include_str!(
+            "../../../../deploy/static/newblades_content.json"
+        ))
+        .unwrap()
+    }
+
+    fn flag_on() -> HashMap<String, String> {
+        HashMap::from([(CLONE.to_string(), BASE.to_string())])
+    }
+
+    /// `{"equippedItems":{slot:{...cuirass...}, slot2:{...retail sword...}}}`.
+    fn equipped_with_cuirass() -> String {
+        format!(
+            r#"{{"equippedItems":{{"897a600c-91d6-4449-af09-173da88a907e":{{"id":"11111111-1111-4111-8111-111111111111","itemTemplateId":"{CLONE}","temperingLevel":5,"durability":650.0,"properties":{{}},"slot":"897a600c-91d6-4449-af09-173da88a907e"}},"e273a4d7-fb87-4f7e-8f1e-398be59afbcb":{{"id":"22222222-2222-4222-8222-222222222222","itemTemplateId":"{SWORD}","temperingLevel":5,"durability":650.0,"properties":{{}},"slot":"e273a4d7-fb87-4f7e-8f1e-398be59afbcb"}}}}}}"#
+        )
+    }
+
+    /// The flag parses, defaults to false, and the shipped cuirass has it OFF
+    /// (its Android + iOS packs are live): CONTROL for the tests below.
+    #[test]
+    fn the_flag_defaults_off_and_the_shipped_cuirass_is_shown_as_itself() {
+        let reg = shipped();
+        assert_eq!(
+            reg.clone_bases()
+                .get(&uuid::Uuid::parse_str(CLONE).unwrap())
+                .map(|u| u.to_string()),
+            Some(BASE.to_string()),
+            "the shipped content declares this clone of this base"
+        );
+        assert!(
+            !reg.shown_as_base().contains_key(CLONE),
+            "the shipped cuirass is not flagged"
+        );
+        let flagged: nc::NewbladesContent = serde_json::from_str(&format!(
+            r#"{{"content":[{{"id":"t","status":"live","itemClones":[{{"templateId":"{CLONE}","baseTemplateId":"{BASE}","name":"x","showToOthersAsBase":true}}]}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(flagged.shown_as_base(), flag_on());
+    }
+
+    #[test]
+    fn flag_on_the_opponent_gets_the_base_never_the_clone() {
+        let eq = equipped_with_cuirass();
+        let sent = nc::clones_as_base_in_json_with(&eq, &flag_on());
+        assert!(
+            !sent.contains(CLONE),
+            "clone id leaked to the opponent: {sent}"
+        );
+        assert!(sent.contains(BASE), "base id missing: {sent}");
+        // Nothing else changed: same length, and swapping back restores it exactly.
+        assert_eq!(sent.len(), eq.len());
+        assert_eq!(sent.replace(BASE, CLONE), eq);
+        assert!(sent.contains(SWORD), "retail items untouched");
+    }
+
+    #[test]
+    fn flag_off_everyone_gets_the_clone() {
+        let eq = equipped_with_cuirass();
+        let sent = nc::clones_as_base_in_json_with(&eq, &HashMap::new());
+        assert_eq!(sent, eq.as_str());
+        assert!(matches!(sent, std::borrow::Cow::Borrowed(_)));
+    }
+
+    /// The real op54 builder with the SHIPPED switches (cuirass flag off): the
+    /// opponent sees the actual cuirass, byte for byte.
+    #[test]
+    fn the_op54_profile_with_shipped_data_carries_the_clone() {
+        // The shared fixture (committed registry + test-only clones, through the
+        // production loader): the switches are process-wide and first-call-wins,
+        // so installing the shipped file alone here would starve the other clone
+        // tests of their test-only clones.
+        super::super::clone_registry_fixture::install();
+        let eq = equipped_with_cuirass();
+        let frame = player_profile(568, &eq, r#"{"id":"x","name":"Flappety"}"#, true);
+        let nd = arena_proto::parse_netdata(&frame[2..]);
+        assert_eq!(nd.string(4), Some(eq.as_str()));
+    }
+
+    /// The Happy Hour trophies (#731) ship flagged: until the packs that teach
+    /// them are live on every platform, an opponent's op54 carries each one's
+    /// retail Dragonbone-tier base, which every client knows, and never the clone.
+    #[test]
+    fn the_happy_hour_trophies_reach_opponents_as_their_bases() {
+        use blades_lib::game_data::newblades_content::happy_hour_trophies as hh;
+        let reg = shipped();
+        let flagged = reg.shown_as_base();
+        let bases = [
+            (hh::HEROS_KNIFE, "03b1e366-3d2a-48b8-99f2-f06be005e207"),
+            (hh::HEROS_CLAYMORE, "dad106ff-62e9-4d23-b7a7-e897b554bd5d"),
+            (hh::HEROS_BLADE, "c4e077d7-2a55-4b4d-a5b8-bcec9121d3d6"),
+            (hh::HEROS_HELM, "a7630f30-40c4-4485-afee-eeeb95fb397d"),
+            (hh::CHAMPIONS_BREASTPLATE, BASE),
+        ];
+        for (clone, base) in bases {
+            assert_eq!(
+                flagged.get(clone).map(String::as_str),
+                Some(base),
+                "{clone}"
+            );
+        }
+        // The real op54 builder with the process-wide switches (installed from
+        // the shipped file, as at startup).
+        // The shared fixture (committed registry + test-only clones, through the
+        // production loader): the switches are process-wide and first-call-wins,
+        // so installing the shipped file alone here would starve the other clone
+        // tests of their test-only clones.
+        super::super::clone_registry_fixture::install();
+        let items: Vec<String> = bases
+            .iter()
+            .enumerate()
+            .map(|(i, (clone, _))| {
+                format!(
+                    r#""00000000-0000-4000-8000-00000000000{i}":{{"id":"11111111-1111-4111-8111-11111111111{i}","itemTemplateId":"{clone}","temperingLevel":10,"durability":650.0,"properties":{{}},"arcaneTier":2,"slot":"00000000-0000-4000-8000-00000000000{i}"}}"#
+                )
+            })
+            .collect();
+        let eq = format!(r#"{{"equippedItems":{{{}}}}}"#, items.join(","));
+        let frame = player_profile(568, &eq, r#"{"id":"x","name":"Arwald"}"#, false);
+        let nd = arena_proto::parse_netdata(&frame[2..]);
+        let sent = nd.string(4).unwrap();
+        for (clone, base) in bases {
+            assert!(
+                !sent.contains(clone),
+                "{clone} leaked to the opponent: {sent}"
+            );
+            assert!(sent.contains(base), "{base} missing: {sent}");
+        }
+        // The owner's own results card keeps every clone.
+        let rj = results_json(
+            "30581f3e-75f5-41cf-a309-653f9802b56b",
+            r#"{"id":"30581f3e-75f5-41cf-a309-653f9802b56b","name":"Arwald"}"#,
+            &eq,
+            &MatchEndReward::default(),
+            0,
+        );
+        for (clone, _) in bases {
+            assert!(rj.contains(clone), "owner lost {clone}");
+        }
+    }
+
+    /// The owner's own op49 card re-syncs their inventory loadout from the same
+    /// blob: it must keep the real clone whatever the flag, or the owner's client
+    /// would see the cuirass turn back into plain Dragonplate.
+    #[test]
+    fn the_owners_own_results_card_keeps_the_clone() {
+        let eq = equipped_with_cuirass();
+        let rj = results_json(
+            "30581f3e-75f5-41cf-a309-653f9802b56b",
+            r#"{"id":"30581f3e-75f5-41cf-a309-653f9802b56b","name":"Flappety"}"#,
+            &eq,
+            &MatchEndReward::default(),
+            0,
+        );
+        assert!(rj.contains(CLONE), "owner lost their clone: {rj}");
+        assert!(!rj.contains(BASE));
     }
 }

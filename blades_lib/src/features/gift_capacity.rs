@@ -298,6 +298,7 @@ pub fn claimable_view(
             quantity: 1,
             arcane_tier: piece.item.arcane_tier,
             enchanting: piece.item.properties.enchanting.clone(),
+            jewel_grade: None,
         };
         match kept.iter_mut().find(|(k, _)| same_piece(k, &line)) {
             Some((_, n)) => *n += 1,
@@ -405,6 +406,7 @@ pub fn payable_now(
             quantity,
             arcane_tier: entry.arcane_tier,
             enchanting: entry.enchanting.clone(),
+            jewel_grade: None,
         }
     })
     .collect()
@@ -466,6 +468,7 @@ pub fn pay_deferred(
             quantity,
             arcane_tier: entry.arcane_tier,
             enchanting: entry.enchanting.clone(),
+            jewel_grade: None,
         };
         // Built by the same function a gift claim uses, so a piece paid late is
         // the piece the gift would have granted.
@@ -550,6 +553,7 @@ mod tests {
                     quantity: 1,
                     arcane_tier: None,
                     enchanting: vec![],
+                    jewel_grade: None,
                 },
                 &repair(),
             );
@@ -924,6 +928,7 @@ mod tests {
             quantity,
             arcane_tier: None,
             enchanting: vec![],
+            jewel_grade: None,
         }
     }
 

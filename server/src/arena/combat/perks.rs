@@ -301,6 +301,11 @@ pub struct CasterPerks<'a> {
     /// The caster's Adrenaline gear, live while `health_critical` (report #530).
     pub adrenaline_physical: f32,
     pub adrenaline_elemental: f32,
+    /// The caster's Opportunist gear (PDOC / EDOC), live against a target that
+    /// suffers an elemental condition. The family has no source filter, so a spell
+    /// gets it exactly as a swing does (report #707).
+    pub opportunist_physical: f32,
+    pub opportunist_elemental: f32,
 }
 
 impl CasterPerks<'static> {
@@ -315,6 +320,8 @@ impl CasterPerks<'static> {
             element_fortify: &[],
             adrenaline_physical: 0.0,
             adrenaline_elemental: 0.0,
+            opportunist_physical: 0.0,
+            opportunist_elemental: 0.0,
         }
     }
 }
@@ -343,6 +350,8 @@ impl<'a> CasterPerks<'a> {
             element_fortify: &f.loadout.element_fortify,
             adrenaline_physical: f.loadout.adrenaline_physical,
             adrenaline_elemental: f.loadout.adrenaline_elemental,
+            opportunist_physical: f.loadout.opportunist_physical,
+            opportunist_elemental: f.loadout.opportunist_elemental,
         }
     }
 }

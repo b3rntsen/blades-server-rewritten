@@ -161,7 +161,8 @@ pub fn load(dir: &Path) -> StaticData {
     if global_shop_windows.is_null() {
         global_shop_windows = json!({ "globalShopWindows": {} });
     }
-    // Tracker #638: the Heart emote takes Guffaw's place in both calendars.
+    // Tracker #638: the Heart emote is sold in Guffaw's windows in both calendars
+    // (beside Guffaw again since #773).
     crate::global_shop::swap_guffaw_for_heart(&mut global_shop_overrides, "globalShopOverrides");
     crate::global_shop::swap_guffaw_for_heart(&mut global_shop_windows, "globalShopWindows");
     let mut iap: Value = read_json(&dir.join("iap.json"));

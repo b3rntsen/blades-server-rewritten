@@ -43686,6 +43686,7 @@ pub const PERK_RANKS: [PerkRank; 151] = [
 
 /// Weapon stats for an item template UUID.
 pub fn weapon(template_uuid: &str) -> Option<&'static WeaponStats> {
+    let template_uuid = blades_lib::game_data::newblades_content::base_template_str(template_uuid);
     WEAPONS
         .binary_search_by(|w| w.uuid.cmp(template_uuid))
         .ok()
@@ -43694,6 +43695,7 @@ pub fn weapon(template_uuid: &str) -> Option<&'static WeaponStats> {
 
 /// Armor stats for an item template UUID.
 pub fn armor(template_uuid: &str) -> Option<&'static ArmorStats> {
+    let template_uuid = blades_lib::game_data::newblades_content::base_template_str(template_uuid);
     ARMORS
         .binary_search_by(|a| a.uuid.cmp(template_uuid))
         .ok()
@@ -43708,6 +43710,7 @@ pub fn armor_rating(template_uuid: &str) -> Option<f32> {
 
 /// Shield stats for an item template UUID.
 pub fn shield(template_uuid: &str) -> Option<&'static ShieldStats> {
+    let template_uuid = blades_lib::game_data::newblades_content::base_template_str(template_uuid);
     SHIELDS
         .binary_search_by(|s| s.uuid.cmp(template_uuid))
         .ok()
@@ -44202,6 +44205,136 @@ pub mod ids {
 // here instead of silently changing how the fight plays.
 #[cfg(test)]
 mod tests {
+    /// A Newblades item clone (trophy armour, `itemClones` in
+    /// newblades_content.json) fights exactly like its base: same Armor Rating
+    /// untempered and tempered. Not added to ARMORS — resolved by alias.
+    #[test]
+    fn a_trophy_clone_has_its_base_armor_stats() {
+        const BASE: &str = "b0af182d-d15f-4fed-8be5-b09a3ee02eb2";
+        const CLONE: &str = "d63185ce-5616-4eec-aa56-e9be159ca82a";
+        // CONTROL: the clone is not a row of the retail table itself.
+        assert!(
+            super::ARMORS
+                .binary_search_by(|a| a.uuid.cmp(CLONE))
+                .is_err()
+        );
+        // The committed registry, through the production loader (shared with
+        // every other clone test: the clone map is process-wide).
+        super::super::clone_registry_fixture::install();
+        assert_eq!(super::armor_rating(CLONE), Some(277.2));
+        assert_eq!(super::armor(CLONE).map(|a| a.uuid), Some(BASE));
+        assert_eq!(
+            super::super::armor_temper::tempered_armor_value(CLONE, 5),
+            super::super::armor_temper::tempered_armor_value(BASE, 5)
+        );
+        assert!(super::super::armor_temper::tempered_armor_value(CLONE, 5).is_some());
+    }
+
+    /// The Happy Hour trophies (#731, d206 + d221) fight as their Dragonbone-tier
+    /// bases: the weapons are the Dragonbone Dagger / Greatsword / Longsword rows
+    /// (light / heavy / versatile), the helm and breastplate the Dragonplate
+    /// rows, untempered and at Mythical (tempering 10). Each look is a retail item
+    /// of the same weapon type or armour slot, so the art the pack points at
+    /// animates and equips like the base.
+    #[test]
+    fn the_happy_hour_trophies_fight_as_their_dragonbone_bases() {
+        use blades_lib::game_data::newblades_content::happy_hour_trophies as hh;
+        super::super::clone_registry_fixture::install();
+        // (clone, base, look, class, type, base damage)
+        let weapons = [
+            (
+                hh::HEROS_KNIFE,
+                "03b1e366-3d2a-48b8-99f2-f06be005e207",
+                "3d9627f1-81db-496e-8769-6e545d779fa3",
+                WeaponClass::Light,
+                WeaponType::Dagger,
+                99.0,
+            ),
+            (
+                hh::HEROS_CLAYMORE,
+                "dad106ff-62e9-4d23-b7a7-e897b554bd5d",
+                "be1484e6-c156-47db-bdab-3cf5b75096a0",
+                WeaponClass::Heavy,
+                WeaponType::Greatsword,
+                165.0,
+            ),
+            (
+                hh::HEROS_BLADE,
+                "c4e077d7-2a55-4b4d-a5b8-bcec9121d3d6",
+                "17760bf8-03a8-44a0-b2a8-73732fe60c3f",
+                WeaponClass::Versatile,
+                WeaponType::Longsword,
+                132.0,
+            ),
+        ];
+        for (clone, base, look, class, ty, dmg) in weapons {
+            // CONTROL: not a retail row; only the registry makes it a weapon.
+            assert!(WEAPONS.binary_search_by(|w| w.uuid.cmp(clone)).is_err());
+            let w = weapon(clone).unwrap_or_else(|| panic!("{clone} resolves"));
+            assert_eq!(w.uuid, base);
+            assert_eq!((w.weapon_class, w.weapon_type), (class, ty), "{}", w.name);
+            assert!(w.name.starts_with("Dragonbone"), "{}", w.name);
+            assert_eq!((w.tier, w.base_damage), (10, dmg), "{}", w.name);
+            let l = weapon(look).unwrap();
+            assert_eq!(
+                (l.weapon_class, l.weapon_type),
+                (class, ty),
+                "look {}",
+                l.name
+            );
+            assert_eq!(block_base(clone), block_base(base));
+            for t in [1, 5, 10] {
+                assert_eq!(
+                    super::super::block_temper::tempered_block_value(clone, t),
+                    super::super::block_temper::tempered_block_value(base, t),
+                    "{} block at temper {t}",
+                    w.name
+                );
+            }
+            assert!(super::super::block_temper::tempered_block_value(clone, 10).is_some());
+        }
+        // (clone, base, look, armour rating)
+        let armour = [
+            (
+                hh::HEROS_HELM,
+                "a7630f30-40c4-4485-afee-eeeb95fb397d",
+                "caba5e87-aac0-4745-b941-3b039fc19822",
+                158.4,
+            ),
+            (
+                hh::CHAMPIONS_BREASTPLATE,
+                "b0af182d-d15f-4fed-8be5-b09a3ee02eb2",
+                "9a92d6dc-4167-4f65-9541-37abdcdccaa3",
+                277.2,
+            ),
+        ];
+        for (clone, base, look, rating) in armour {
+            assert!(ARMORS.binary_search_by(|a| a.uuid.cmp(clone)).is_err());
+            let a = armor(clone).unwrap();
+            assert_eq!(a.uuid, base);
+            assert_eq!(
+                (a.tier, a.armor_set, a.armor_rating),
+                (10, 10, rating),
+                "{}",
+                a.name
+            );
+            let l = armor(look).unwrap();
+            assert_eq!(
+                (l.equipment_slot, l.armor_class),
+                (a.equipment_slot, a.armor_class),
+                "look {}",
+                l.name
+            );
+            for t in [1, 5, 10] {
+                assert_eq!(
+                    super::super::armor_temper::tempered_armor_value(clone, t),
+                    super::super::armor_temper::tempered_armor_value(base, t)
+                );
+            }
+            assert!(super::super::armor_temper::tempered_armor_value(clone, 10).is_some());
+        }
+    }
+
     use super::*;
 
     // ---------------------------------------------------------------- anchors

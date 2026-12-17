@@ -30,6 +30,11 @@ pub struct Session {
     pub authenticated_at_unix: u64,
     // incremented each (connected) request by the middleware
     pub request_count: AtomicU64,
+    /// Unix seconds of the last request made with this session, stamped by the same
+    /// middleware. Read by the supporter agents' "is the game open?" check
+    /// ([`SessionStore::user_activity`]): they refuse to change a character while
+    /// its game may be holding an older copy of the inventory in memory.
+    pub last_request_unix: AtomicU64,
     pub matchmaking_ws: Mutex<Option<UnboundedSender<MatchmakingMessage>>>,
     /// The latest `gear_rating` the client's analytics reported per character (#360) —
     /// its Effective Player Level, the number it scores Abyss kills against. Kept on the
@@ -121,6 +126,7 @@ impl Session {
             },
             extra_secret: Uuid::new_v4(),
             request_count: AtomicU64::new(1),
+            last_request_unix: AtomicU64::new(now_unix_secs()),
             matchmaking_ws: Mutex::new(None),
             client_gear_ratings: Default::default(),
             rms_feed: Default::default(),
@@ -174,6 +180,12 @@ impl Session {
 
     /// Last REST request index accepted for this session. The middleware increments
     /// before handling a request, matching the `/public/sync` response semantics.
+    /// Stamp a request made with this session (see [`Self::last_request_unix`]).
+    pub fn note_request(&self) {
+        self.last_request_unix
+            .store(now_unix_secs(), Ordering::Relaxed);
+    }
+
     pub fn current_request_index(&self) -> u64 {
         self.request_count.load(Ordering::Relaxed).saturating_sub(1)
     }
@@ -674,6 +686,14 @@ pub async fn lookup_authorization(
     }
 }
 
+/// See [`SessionStore::user_activity`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UserActivity {
+    pub last_request_unix: Option<u64>,
+    pub rms_live: bool,
+    pub rms_lost_secs_ago: Option<u64>,
+}
+
 pub struct SessionStore {
     //TODO: eventually migrate to a parallel ordered map. A mutex per request seems pretty bad for performance.
     map: std::sync::Mutex<BTreeMap<Uuid, Arc<Session>>>,
@@ -753,8 +773,45 @@ impl SessionStore {
         self.map.lock().unwrap().contains_key(&id)
     }
 
+    /// What this server can tell about whether `user_id`'s game is open right now:
+    /// the most recent request any of its sessions made, and whether one of them
+    /// holds the rms socket the client keeps open while it runs (it reconnects it
+    /// about once a minute and after every app pause). Empty right after a restart,
+    /// until the client's next request.
+    pub async fn user_activity(&self, user_id: Uuid) -> UserActivity {
+        let sessions: Vec<Arc<Session>> = self
+            .map
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.user_id == user_id)
+            .cloned()
+            .collect();
+        let now = std::time::Instant::now();
+        let mut out = UserActivity::default();
+        for s in sessions {
+            let last = s.last_request_unix.load(Ordering::Relaxed);
+            out.last_request_unix = Some(out.last_request_unix.map_or(last, |v| v.max(last)));
+            match s.rms_down_for(now).await {
+                None => out.rms_live = true,
+                Some(d) if d != Duration::MAX => {
+                    let secs = d.as_secs();
+                    out.rms_lost_secs_ago =
+                        Some(out.rms_lost_secs_ago.map_or(secs, |v| v.min(secs)));
+                }
+                Some(_) => {}
+            }
+        }
+        out
+    }
+
     pub fn evict_other_sessions_for_user(&self, user_id: Uuid, keep: Uuid) -> Vec<Uuid> {
         self.evict_other_sessions_for_user_keeping(user_id, &[keep])
+    }
+
+    /// Drop every live session of `user_id`. See [`release_account_after_alt_switch`].
+    pub fn evict_all_sessions_for_user(&self, user_id: Uuid) -> Vec<Uuid> {
+        self.evict_other_sessions_for_user_keeping(user_id, &[])
     }
 
     /// Like [`Self::evict_other_sessions_for_user`], but spares every session in `keep`.
@@ -926,6 +983,7 @@ async fn load_persisted_session(db: &DbPool, session_id: Uuid) -> Option<Session
         expire_unix_timestamp: row.expires_at_secs.max(0) as u64,
         authenticated_at_unix: row.authenticated_at_secs.max(0) as u64,
         request_count: AtomicU64::new(1),
+        last_request_unix: AtomicU64::new(now_unix_secs()),
         matchmaking_ws: Mutex::new(None),
         client_gear_ratings: Default::default(),
         rms_feed: Default::default(),
@@ -1010,6 +1068,47 @@ pub async fn claim_account_for_this_device_keeping(
     .await
     {
         log::warn!("session: could not evict old sessions from the database: {e}");
+    }
+}
+
+/// Drop every live session of `user_id` after its live character row was swapped
+/// to another alt (`switch-alt`), in memory and in the `sessions` table.
+///
+/// Tracker #862: the switch rewrites the ONE live character row in place — same
+/// character id — while the game may still be running on the outgoing alt. That
+/// client keeps a valid token, so its next request went straight through: at
+/// 21:11 it POSTed `/data`, writing the outgoing alt's `new-flags` (quest state,
+/// session count) into the incoming alt, and the next three boots stalled after
+/// `globalgifts`. With the session gone, that request 401s instead and the client
+/// re-authenticates and reloads from the start on the alt now live — the same
+/// "displaced device" path a second phone takes ([`claim_account_for_this_device`]).
+///
+/// Best-effort on the DB for the same reason as the login path.
+pub async fn release_account_after_alt_switch(store: &SessionStore, db: &DbPool, user_id: Uuid) {
+    let evicted = store.evict_all_sessions_for_user(user_id);
+    use diesel_async::RunQueryDsl;
+    let mut conn = match db.get().await {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("session: could not drop sessions after an alt switch: {e}");
+            return;
+        }
+    };
+    match diesel::sql_query("DELETE FROM sessions WHERE user_id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(user_id)
+        .execute(&mut conn)
+        .await
+    {
+        Ok(rows) => {
+            if !evicted.is_empty() || rows > 0 {
+                log::info!(
+                    "session: user {user_id} switched alt — dropped {} live session(s) \
+                     ({rows} persisted); a running game reloads onto the new alt on its next request",
+                    evicted.len(),
+                );
+            }
+        }
+        Err(e) => log::warn!("session: could not drop sessions after an alt switch: {e}"),
     }
 }
 
@@ -1214,6 +1313,62 @@ mod one_device_owns_the_account {
             "every path that mints a session must claim the account for that device \
              ({mints} mint(s), {claims} claim(s))"
         );
+    }
+
+    /// Tracker #862: an alt switch drops EVERY session of that user — the running
+    /// game on the outgoing alt included — so its next request 401s and it reloads
+    /// onto the new alt instead of writing the old alt's state into it.
+    #[test]
+    fn an_alt_switch_drops_every_session_of_that_user_only() {
+        let s = store();
+        let (me, them) = (Uuid::new_v4(), Uuid::new_v4());
+        let their_session = add(&s, Uuid::new_v4(), them);
+        let running_game = add(&s, Uuid::new_v4(), me);
+        let second_phone = add(&s, Uuid::new_v4(), me);
+
+        let mut evicted = s.evict_all_sessions_for_user(me);
+        evicted.sort();
+        let mut expected = vec![running_game, second_phone];
+        expected.sort();
+
+        assert_eq!(evicted, expected);
+        assert!(!s.contains(running_game) && !s.contains(second_phone));
+        assert!(
+            s.contains(their_session),
+            "another player's session is never touched"
+        );
+    }
+
+    /// Control: a user with nothing live evicts nothing.
+    #[test]
+    fn an_alt_switch_with_no_game_open_evicts_nothing() {
+        let s = store();
+        let other = add(&s, Uuid::new_v4(), Uuid::new_v4());
+        assert!(s.evict_all_sessions_for_user(Uuid::new_v4()).is_empty());
+        assert!(s.contains(other));
+    }
+
+    /// THE SEAM for #862: the HTTP switch must call the release after a real
+    /// switch, and the release must clear the persisted rows too (sessions are
+    /// reloaded from that table after a restart).
+    #[test]
+    fn the_switch_alt_route_releases_the_account() {
+        let admin = include_str!("admin.rs");
+        let handler = admin
+            .split("pub async fn switch_alt(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(crate) async fn apply_switch_alt(").next())
+            .expect("the switch-alt handler exists");
+        assert!(handler.contains("release_account_after_alt_switch("));
+        assert!(handler.contains("if !out.noop"));
+
+        let src = include_str!("session.rs");
+        let body = src
+            .split("pub async fn release_account_after_alt_switch(")
+            .nth(1)
+            .expect("the helper exists");
+        assert!(body.contains("evict_all_sessions_for_user(user_id)"));
+        assert!(body.contains("DELETE FROM sessions WHERE user_id = $1\""));
     }
 
     /// The database half is not optional: sessions are repopulated from the
