@@ -165,8 +165,9 @@ const WEEK_SECS: i64 = 7 * 86_400;
 /// The Free for All opening at `opens_at_secs` (a Saturday 15:00 UTC).
 ///
 /// HauDrauf's conditions carry over (#731, 2026-12-10): no AI opponents in the
-/// window, at most [`MAX_COUNTED_FIGHTS_PER_OPPONENT`] counted fights per
-/// opponent account, gear keeps 3 backpack slots free. Arwald's rules
+/// window, gear keeps 3 backpack slots free. The per-opponent cap
+/// ([`MAX_COUNTED_FIGHTS_PER_OPPONENT`]) is off since HauDrauf dropped it
+/// (#857, 2026-12-17). Arwald's rules
 /// (2026-12-15 19:38, 20:55): event Sigils on every counted fight (2 in
 /// December 2026, then 1; [`free_for_all_sigils_per_fight`]); 1 weapon per 5 counted
 /// fights, at most 3; 500 Gems for taking part. The weapons are HauDrauf's
@@ -234,8 +235,10 @@ pub fn event_by_id(id: &str) -> Option<&'static ArenaEvent> {
 /// person cannot farm each other for the whole hour.
 ///
 /// HauDrauf's rule, kept for the Free for All too (#731, Arwald 2026-12-15:
-/// "keep it for now"). To drop the cap, set this to `None`.
-pub const MAX_COUNTED_FIGHTS_PER_OPPONENT: Option<i64> = Some(3);
+/// "keep it for now"), then dropped by HauDrauf (#857, 2026-12-17): every
+/// fight against a real player counts, however often the same opponent comes
+/// up. `None` = no cap; set `Some(n)` to bring one back.
+pub const MAX_COUNTED_FIGHTS_PER_OPPONENT: Option<i64> = None;
 
 /// Milestones of one event occupy `-(ordinal * MILESTONE_STRIDE + seq)`.
 const MILESTONE_STRIDE: i64 = 1_000_000;
@@ -499,8 +502,8 @@ pub struct CountedFight {
 /// fight already logged counts nothing and pays nothing (`None`). A match with
 /// no session id (a dev match) is logged under a fresh id. A fight whose
 /// opponent account is unknown, or against an opponent account already met
-/// [`MAX_COUNTED_FIGHTS_PER_OPPONENT`] times in this event, counts nothing
-/// either. Run it inside the match-reward transaction, as a savepoint.
+/// [`MAX_COUNTED_FIGHTS_PER_OPPONENT`] times in this event (when that cap is
+/// set), counts nothing either. Run it inside the match-reward transaction, as a savepoint.
 pub async fn record_event_fight(
     conn: &mut AsyncPgConnection,
     event: &ArenaEvent,
@@ -867,7 +870,8 @@ mod tests {
     /// Against Postgres: a full hour for one account — 12 human fights — pays
     /// 12 Sigil from the 5th on, the participation gift once at the 5th, weapons
     /// at the 5th and 10th, nothing for a replayed fight, and nothing at all for
-    /// an account that stops at 4; at most three counted fights per opponent account.
+    /// an account that stops at 4; every fight against the same opponent account
+    /// counts (no per-opponent cap since #857).
     #[tokio::test]
     async fn an_hour_of_fights_against_postgres() {
         use diesel_async::AsyncConnection;
@@ -948,9 +952,9 @@ mod tests {
             assert_eq!(t.sigil, 0);
             assert!(t.gifts.is_empty(), "nothing below five fights");
         }
-        // ANTI-FARMING: against ONE opponent account only the first
-        // MAX_COUNTED_FIGHTS_PER_OPPONENT fights count; the 4th and later count
-        // nothing (a second character of the same account is the same account).
+        // NO PER-OPPONENT CAP (HauDrauf #857): every fight against ONE opponent
+        // account counts, the 4th and later included (a second character of the
+        // same account is the same account).
         let farmer = Uuid::from_u128(5);
         diesel::sql_query("INSERT INTO characters (id, user_id) VALUES ($1, $2)")
             .bind::<diesel::sql_types::Uuid, _>(Uuid::from_u128(150))
@@ -979,8 +983,9 @@ mod tests {
             .unwrap();
             counted += u32::from(t.is_some());
         }
-        assert_eq!(Some(counted as i64), MAX_COUNTED_FIGHTS_PER_OPPONENT);
-        assert_eq!(account_event_fights(&mut conn, E, farmer).await.unwrap(), 3);
+        assert_eq!(MAX_COUNTED_FIGHTS_PER_OPPONENT, None);
+        assert_eq!(counted, 8, "the 4th to 8th fight vs one account count too");
+        assert_eq!(account_event_fights(&mut conn, E, farmer).await.unwrap(), 8);
         // A new opponent still counts; an unknown or own-account opponent never.
         assert!(
             rec(
