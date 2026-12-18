@@ -63,8 +63,37 @@ fn charge_speed_multiplier(fighter: &super::state::Fighter, now: Instant) -> f32
 }
 
 fn swing_cooldown_for(fighter: &super::state::Fighter, now: Instant) -> Duration {
-    let _ = now;
-    Duration::from_secs_f32(fighter.loadout.swing_interval().as_secs_f32())
+    hasted_gate(fighter, now, fighter.loadout.swing_interval())
+}
+
+/// The same-side gate, `attackDelay + recoveryToNeutralTime`, hasted like
+/// [`swing_cooldown_for`].
+fn same_side_cooldown_for(fighter: &super::state::Fighter, now: Instant) -> Duration {
+    hasted_gate(fighter, now, fighter.loadout.neutral_interval())
+}
+
+/// A commit-to-commit gate with its `attackDelay` term at the client's hasted
+/// `MinDamageTime` (report #884).
+///
+/// The client can release once `MinDamageTime = max(attackDelay * s, 0.1)` has passed
+/// (combat-spec 02 §2.2). Haste (Warlock's Ring, `Actor$$WeaponSpeedMultiplierMethod`)
+/// lowers `s`, so a ringed client legally releases sooner than `attackDelay +
+/// recoveryToComboTime`. A gate built from the unhasted `attackDelay` refused those
+/// swings: on prod a ringed two-hander's alternating swings could not get under 600 ms,
+/// although the client allows about 0.56 s, and some were dropped as `throttled`.
+///
+/// Only haste (`s < 1`) shortens the gate. Slow stretches the client's own cycle beyond
+/// this gate anyway, so the gate is left as it was for slow.
+fn hasted_gate(fighter: &super::state::Fighter, now: Instant, base: Duration) -> Duration {
+    let s = charge_speed_multiplier(fighter, now).min(1.0);
+    if s >= 1.0 {
+        return base;
+    }
+    let attack_delay = fighter.loadout.charge_params().attack_delay;
+    let min = super::gamedata::combat_params::GLOBAL_MINIMUM_ATTACK_DELAY;
+    let hasted = (attack_delay * s).max(min);
+    let saved = (attack_delay.max(min) - hasted).max(0.0);
+    base.saturating_sub(Duration::from_secs_f32(saved))
 }
 
 /// The swing factor of a release after `hold_secs` of server-measured charge, as
@@ -1744,7 +1773,7 @@ fn resolve_swing_with_side(
     });
     let cooldown = if same_side_repeat {
         swing_cooldown_for(&combat.fighters[sender], now)
-            .max(combat.fighters[sender].loadout.neutral_interval())
+            .max(same_side_cooldown_for(&combat.fighters[sender], now))
     } else {
         swing_cooldown_for(&combat.fighters[sender], now)
     };
@@ -23399,6 +23428,51 @@ mod report_31_high_block_stun {
             c.pending_impacts.is_empty(),
             "round 1 spells must not land in round 2"
         );
+    }
+
+    /// Report #884: Warlock's Ring haste shortens the client's `MinDamageTime`, so the
+    /// server's commit-to-commit gates must shorten by the same amount. A ringed
+    /// two-hander's alternating swing 0.56 s after the last one is legal in the client.
+    #[test]
+    fn haste_shortens_the_swing_gates_like_the_clients_min_damage_time() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(30);
+        let mut c = combat(t0, 1);
+        let heavy = super::super::gamedata::WEAPONS
+            .iter()
+            .find(|w| {
+                w.weapon_class == super::super::gamedata::WeaponClass::Heavy
+                    && (w.attack_delay - 0.4).abs() < 1e-6
+                    && (w.recovery_to_combo_time - 0.2).abs() < 1e-6
+                    && (w.recovery_to_neutral_time - 0.85).abs() < 1e-6
+            })
+            .expect("a standard heavy template");
+        c.fighters[0].loadout.weapon_template = Some(heavy);
+        let plain = super::swing_cooldown_for(&c.fighters[0], now);
+        let plain_same = super::same_side_cooldown_for(&c.fighters[0], now);
+        assert!((plain.as_secs_f32() - 0.6).abs() < 1e-3, "{plain:?}");
+        assert!(
+            (plain_same.as_secs_f32() - 1.25).abs() < 1e-3,
+            "{plain_same:?}"
+        );
+
+        // Warlock's Ring: Haste tier 7 = 0.76, i.e. 24% haste.
+        c.fighters[0].loadout.haste = 0.24;
+        let ringed = super::swing_cooldown_for(&c.fighters[0], now);
+        let ringed_same = super::same_side_cooldown_for(&c.fighters[0], now);
+        assert!(
+            (ringed.as_secs_f32() - (0.4 * 0.76 + 0.2)).abs() < 1e-3,
+            "alternating gate is attackDelay*s + recoveryToComboTime: {ringed:?}"
+        );
+        assert!(
+            (ringed_same.as_secs_f32() - (0.4 * 0.76 + 0.85)).abs() < 1e-3,
+            "same-side gate is attackDelay*s + recoveryToNeutralTime: {ringed_same:?}"
+        );
+        // The client's fastest ringed alternating release-to-release is about
+        // 0.04 + 1/60 + 0.2 + 0.304 = 0.561 s; the gate must not refuse it.
+        assert!(ringed < Duration::from_millis(561));
+        // Same-side stays slower than alternating.
+        assert!(ringed_same > ringed);
     }
 
     // -- Frozen slows; it does not paralyse -------------------------------
