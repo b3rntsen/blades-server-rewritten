@@ -2119,6 +2119,11 @@ pub struct Fighter {
     /// `recoveryToBlockTime`). While the button stays held the guard goes up the
     /// moment the gate opens — see [`Fighter::reconcile_guard_gate`].
     pub guard_gate_pending: bool,
+    /// Report #852: a non-Quick maneuver request (Power Attack, Piercing Strikes, a
+    /// shield bash…) that arrived while the fighter's own swing had not yet reached
+    /// its combo point. It starts when [`Fighter::cast_gate`] opens — see
+    /// `resolve::release_deferred_casts`.
+    pub deferred_cast: Option<DeferredCast>,
     /// An attack press arrived during a maneuver and has not been released: its charge
     /// begins when the maneuver ends (tracker #562; `resolve::resume_held_attack`).
     pub attack_resume_pending: bool,
@@ -2714,6 +2719,7 @@ impl Fighter {
             attack_touch_down: false,
             guard_resume_pending: false,
             guard_gate_pending: false,
+            deferred_cast: None,
             attack_resume_pending: false,
             last_stagger_end: None,
             charge_gate_pending: false,
@@ -3025,6 +3031,14 @@ impl Fighter {
     /// schedule belonged to (a stagger, a paralyse, death, a round reset). Without
     /// this, a swing's queued `Recovery`/`Idle` would fire *after* the interrupt and
     /// silently un-stagger the fighter.
+    /// When the pending schedule enters `state`, if it does (report #852).
+    pub fn scheduled_state_at(&self, state: ActorStateType) -> Option<Instant> {
+        self.scheduled_states
+            .iter()
+            .find(|(_, s)| *s == state)
+            .map(|(t, _)| *t)
+    }
+
     pub fn clear_scheduled_states(&mut self) {
         self.scheduled_states.clear();
     }
@@ -3286,6 +3300,39 @@ impl Fighter {
             return self.charge_gate(Some(self.last_swing_side), now);
         }
         self.charge_gate(side, now)
+    }
+
+    /// Report #852: may a non-Quick ability start now, given the fighter's own swing?
+    ///
+    /// The client's `Actor$$get_CanCastInCurrentState@0x1c59178` admits a cast from a
+    /// swing only once Recovery has passed `recoveryToComboTime` (Light 0.10 /
+    /// Versatile 0.15 / Heavy 0.20 s), and never from AutoAttack, Attack or
+    /// FollowThrough. Retail's server held to it: of 554 captured maneuvers that began
+    /// in Recovery, no non-Quick one began before the weapon's combo point (earliest
+    /// 100 ms), none began in FollowThrough or AutoAttack, and requests that reached
+    /// it during the swing began at the combo point. Quick abilities (dodges, Recovery
+    /// Strikes) are not judged here.
+    pub fn cast_gate(&self, now: Instant) -> CastGate {
+        let combo = std::time::Duration::from_secs_f32(
+            self.loadout.charge_params().recovery_to_combo_time.max(0.0),
+        );
+        match self.actor_state {
+            ActorStateType::PlayerAutoAttack
+            | ActorStateType::PlayerAttack
+            | ActorStateType::PlayerFollowThrough => self
+                .scheduled_state_at(ActorStateType::PlayerRecovery)
+                .map_or(CastGate::Pending, |at| CastGate::OpensAt(at + combo)),
+            ActorStateType::PlayerRecovery => {
+                let opens = self.state_entered + combo;
+                // `>` as the client's `CurrentRecoveryProgress > RecoveryToComboTime`.
+                if now > opens {
+                    CastGate::Open
+                } else {
+                    CastGate::OpensAt(opens)
+                }
+            }
+            _ => CastGate::Open,
+        }
     }
 
     /// Report #652: may this fighter's guard go up now, from the state it is in?
@@ -5002,6 +5049,27 @@ pub struct PendingEcho {
     pub expires_at: Instant,
 }
 
+/// Report #852: a maneuver request held until the caster's swing reaches its combo
+/// point. `user_data` is the original c2s body, replayed through the normal cast path.
+#[derive(Debug, Clone)]
+pub struct DeferredCast {
+    pub target_slot: usize,
+    pub user_data: Vec<u8>,
+    /// When the request arrived.
+    pub arrived: Instant,
+}
+
+/// Report #852: may a non-Quick ability start now, judged from the caster's own swing?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastGate {
+    /// Not inside a swing, or past its combo point.
+    Open,
+    /// Inside the swing: opens at this instant (`recoveryToComboTime` into Recovery).
+    OpensAt(Instant),
+    /// The swing's Recovery has not been scheduled yet (should not happen): wait.
+    Pending,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingHit {
     pub sender: usize,
@@ -5360,6 +5428,7 @@ impl MatchCombat {
             f.attack_touch_down = false;
             f.guard_resume_pending = false;
             f.guard_gate_pending = false;
+            f.deferred_cast = None;
             f.attack_resume_pending = false;
             f.charge_gate_pending = false;
             f.attack_released_at = None;
