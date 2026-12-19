@@ -1724,6 +1724,15 @@ impl MatchRegistry {
         }
     }
 
+    /// Switch ping fairplay for match `game_session_id` (the admin setting, read by
+    /// the matchmaker at allocation — [`crate::arena::ping_fairplay`]).
+    pub fn set_fairplay_enabled(&self, game_session_id: Uuid, enabled: bool, ai_enabled: bool) {
+        if let Some(m) = self.matches.lock().unwrap().get_mut(&game_session_id) {
+            m.instance.set_fairplay_enabled(enabled);
+            m.instance.set_fairplay_ai_enabled(ai_enabled);
+        }
+    }
+
     /// Tell match `game_session_id` which account holds each ticket slot (#506),
     /// in ticket order (the order its `player_session_ids` were allocated in).
     pub fn set_slot_accounts(&self, game_session_id: Uuid, accounts: &[Option<Uuid>]) {

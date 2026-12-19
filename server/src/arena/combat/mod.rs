@@ -53,6 +53,7 @@ pub mod damage;
 pub mod engine;
 pub mod gamedata;
 pub mod input;
+pub mod input_delay;
 pub mod interrupts;
 pub mod loadout;
 pub mod messages;

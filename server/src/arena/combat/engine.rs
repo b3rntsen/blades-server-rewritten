@@ -562,6 +562,14 @@ pub struct MatchInstance {
     /// [`crate::global_shop::DISABLE_GUFFAW_EMOTE_638`], held per match so a test
     /// can throw the kill switch.
     guffaw_kill_switch: bool,
+    /// Ping fairplay ([`super::input_delay`]): holds the faster human's inbound
+    /// frames so both players get the same reaction window. Switched per match by
+    /// the registry from the admin setting ([`crate::arena::ping_fairplay`]).
+    fairplay: super::input_delay::InputDelay,
+    /// The latest instant the engine has been driven at (c2s or tick). A held frame
+    /// is applied at `max(its due time, this)`, so engine time never runs backwards
+    /// when the other player's frame was handled in between.
+    engine_clock: Instant,
 }
 
 impl MatchInstance {
@@ -641,6 +649,73 @@ impl MatchInstance {
             conceded_slot: None,
             hides_guffaw: vec![false; capacity],
             guffaw_kill_switch: crate::global_shop::DISABLE_GUFFAW_EMOTE_638,
+            fairplay: super::input_delay::InputDelay::new(capacity),
+            engine_clock: now,
+        }
+    }
+
+    /// Switch ping fairplay for this match (the admin setting, read at allocation).
+    /// Takes effect from the next round start.
+    pub fn set_fairplay_enabled(&mut self, enabled: bool) {
+        self.fairplay.set_enabled(enabled);
+    }
+
+    pub fn fairplay_enabled(&self) -> bool {
+        self.fairplay.enabled()
+    }
+
+    /// Switch AI-follows-fairplay for this match (the admin setting, read at
+    /// allocation). Does nothing while fairplay itself is off.
+    pub fn set_fairplay_ai_enabled(&mut self, enabled: bool) {
+        self.fairplay.set_ai_enabled(enabled);
+    }
+
+    pub fn fairplay_ai_enabled(&self) -> bool {
+        self.fairplay.ai_enabled()
+    }
+
+    /// This round's AI perception lag under AI-follows-fairplay (`None` = legacy
+    /// bot compensation).
+    pub fn bot_fairplay_lag(&self) -> Option<Duration> {
+        self.combat.bot_fairplay_lag
+    }
+
+    /// This round's fairplay hold for `slot` (zero unless it is the faster human).
+    pub fn fairplay_delay(&self, slot: usize) -> Duration {
+        self.fairplay.delay_for(slot)
+    }
+
+    /// Round start: recompute the fairplay delays from the smoothed RTTs, once, and
+    /// log the decision. Never changes inside a round.
+    fn start_fairplay_round(&mut self) {
+        let human_vs_human = self.combat.expected_peers() >= 2
+            && self.combat.expected_peers() == self.combat.fighters.len();
+        let rtts: Vec<Duration> = (0..self.combat.fighters.len())
+            .map(|slot| self.combat.slot_rtt(slot))
+            .collect();
+        let humans = self.combat.expected_peers().min(rtts.len());
+        let is_bot_match = humans >= 1 && humans < rtts.len();
+        let decision = if is_bot_match {
+            let human_rtt = rtts[..humans].iter().copied().max().unwrap_or_default();
+            self.fairplay.start_bot_round(human_rtt)
+        } else {
+            self.fairplay.start_round(&rtts, human_vs_human)
+        };
+        self.combat.bot_fairplay_lag = match decision {
+            super::input_delay::RoundDecision::AiFollows(lag) => Some(lag),
+            _ => None,
+        };
+        for f in self.combat.fighters.iter_mut() {
+            f.bot_ai.seen.clear();
+        }
+        let rtts = if is_bot_match { rtts[..humans].to_vec() } else { rtts };
+        if let Some(line) = super::input_delay::round_log_line(
+            &self.combat.game_session_id,
+            self.combat.round.saturating_add(1),
+            &rtts,
+            &decision,
+        ) {
+            info!("{line}");
         }
     }
 
@@ -872,6 +947,24 @@ impl MatchInstance {
                 *seen = true;
             }
         }
+        // Ping fairplay: the faster human's frame waits `Δ` and is applied by a later
+        // `on_tick` at its own arrival + Δ (`input_delay`). The clock-sync is exempt.
+        if self.fairplay.should_hold(sender, user_data) {
+            self.fairplay.hold(sender, now, user_data.to_vec());
+            return Vec::new();
+        }
+        self.apply_c2s(sender, user_data, now)
+    }
+
+    /// Apply one inbound frame to the engine — directly from [`Self::on_c2s`], or
+    /// when the fairplay hold releases it.
+    fn apply_c2s(
+        &mut self,
+        sender: usize,
+        user_data: &[u8],
+        now: Instant,
+    ) -> Vec<(usize, Vec<u8>)> {
+        self.engine_clock = self.engine_clock.max(now);
         let mut out = self.on_c2s_resolved(sender, user_data, now);
         out.extend(resolve::drain_state_changes(&mut self.combat, now));
         super::trace::record_outbound(&self.combat.game_session_id, &out);
@@ -1291,13 +1384,24 @@ impl MatchInstance {
     /// a lapsed block, so for a player who stops sending input mid-swing this is the
     /// path that finishes the animation.
     pub fn on_tick(&mut self, connected: usize, now: Instant) -> Vec<(usize, Vec<u8>)> {
+        // Ping fairplay: apply every held frame that is due, each at its own due time
+        // (clamped so engine time never runs backwards), before the tick resolves
+        // hits — a guard due before a hit is read by that hit.
+        // (`apply_c2s` traces its own output.)
+        let mut released = Vec::new();
+        for (slot, due, frame) in self.fairplay.release_due(now) {
+            let at = due.max(self.engine_clock);
+            released.extend(self.apply_c2s(slot, &frame, at));
+        }
+        self.engine_clock = self.engine_clock.max(now);
         // A round-ending death's burst is spread over the next ~216 ms (tracker #305,
         // `state::PendingRoundEnd`); release whatever part of it is due first.
         let mut out = resolve::flush_round_end(&mut self.combat, now);
         out.extend(self.on_tick_resolved(connected, now));
         out.extend(resolve::drain_state_changes(&mut self.combat, now));
         super::trace::record_outbound(&self.combat.game_session_id, &out);
-        out
+        released.extend(out);
+        released
     }
 
     /// The body of [`Self::on_tick`], minus the actor-state drain. Split for the same
@@ -1477,6 +1581,7 @@ impl MatchInstance {
                     // Round 1 is a round start too: charge the first-use delays before
                     // anyone can act, or the opener is ungated exactly as round 2 was.
                     self.combat.charge_initial_cooldowns(now);
+                    self.start_fairplay_round();
                     self.combat.log_bot_latency_compensation();
                     self.combat.phase = FlowState::StateTimeout;
                     self.combat.phase_entered = now;
@@ -1722,6 +1827,7 @@ impl MatchInstance {
                             // That reset CLEARS the cooldown map, so the initial
                             // cooldowns have to be charged again for the new round.
                             self.combat.charge_initial_cooldowns(now);
+                            self.start_fairplay_round();
                             self.combat.log_bot_latency_compensation();
                             self.combat.phase = FlowState::StateTimeout;
                             self.combat.phase_entered = now;
@@ -8460,6 +8566,251 @@ pub(in crate::arena::combat) mod tests {
             vec![Some(2), Some(3)],
             "viewer 0 gets BOTH Avatar op50: own (Autonomous=3) AND opponent (Simulated=2)"
         );
+    }
+
+    /// Ping fairplay ([`super::super::input_delay`]): the faster human's inputs wait
+    /// the RTT difference so both players get the same reaction window.
+    mod ping_fairplay {
+        use super::*;
+
+        fn ms(v: u64) -> Duration {
+            Duration::from_millis(v)
+        }
+
+        /// A PvP match whose slots have these smoothed RTTs when round 1 starts.
+        fn live_pvp(rtt0: u64, rtt1: u64, enabled: bool) -> (MatchInstance, Instant) {
+            let now = Instant::now();
+            let mut m = MatchInstance::new(2, 2, vec![], now);
+            m.set_fairplay_enabled(enabled);
+            m.set_slot_rtt(0, ms(rtt0));
+            m.set_slot_rtt(1, ms(rtt1));
+            let live = drive_to_live(&mut m, 2, now);
+            (m, live)
+        }
+
+        fn block_frame(m: &MatchInstance, slot: usize) -> Vec<u8> {
+            let mut w = arena_proto::NetDataWriter::new();
+            w.int(0, m.combat.fighters[slot].player_net_object_id)
+                .byte(1, 55)
+                .byte(2, 3)
+                .byte(3, 41) // PlayerBlockingStateChange
+                .byte(4, 3); // ActiveSide::Right — the first auto-swing's side
+            let mut f = messages::frame_for_test(w.finish());
+            f[0] = 0x84;
+            f
+        }
+
+        #[test]
+        fn the_faster_slot_is_delayed_by_the_rtt_difference() {
+            let (m, _) = live_pvp(20, 150, true);
+            assert_eq!(m.fairplay_delay(0), ms(130));
+            assert_eq!(m.fairplay_delay(1), ms(0));
+            let (m, _) = live_pvp(150, 20, true);
+            assert_eq!((m.fairplay_delay(0), m.fairplay_delay(1)), (ms(0), ms(130)));
+        }
+
+        #[test]
+        fn the_delay_is_capped_at_150ms() {
+            let (m, _) = live_pvp(20, 400, true);
+            assert_eq!(m.fairplay_delay(0), ms(150));
+            assert_eq!(m.fairplay_delay(1), ms(0));
+        }
+
+        #[test]
+        fn disabled_delays_nothing() {
+            let (m, _) = live_pvp(20, 150, false);
+            assert_eq!((m.fairplay_delay(0), m.fairplay_delay(1)), (ms(0), ms(0)));
+        }
+
+        #[test]
+        fn a_bot_match_delays_nothing() {
+            let now = Instant::now();
+            let mut m = MatchInstance::new(2, 1, vec![], now);
+            m.set_slot_rtt(0, ms(20));
+            m.set_slot_rtt(1, ms(150));
+            drive_to_live(&mut m, 1, now);
+            assert_eq!((m.fairplay_delay(0), m.fairplay_delay(1)), (ms(0), ms(0)));
+        }
+
+        fn live_bot(rtt: u64, main: bool, ai: bool) -> MatchInstance {
+            let now = Instant::now();
+            let mut m = MatchInstance::new(2, 1, vec![], now);
+            m.set_fairplay_enabled(main);
+            m.set_fairplay_ai_enabled(ai);
+            m.set_slot_rtt(0, ms(rtt));
+            drive_to_live(&mut m, 1, now);
+            m
+        }
+
+        #[test]
+        fn the_ai_follows_fairplay_with_the_human_rtt_capped() {
+            let m = live_bot(80, true, true);
+            assert_eq!(m.bot_fairplay_lag(), Some(ms(80)));
+            assert_eq!(m.combat.bot_latency_compensation(1, 0), ms(0), "replaced");
+            let m = live_bot(300, true, true);
+            assert_eq!(m.bot_fairplay_lag(), Some(ms(150)), "capped like the human case");
+            let m = live_bot(0, true, true);
+            assert_eq!(m.bot_fairplay_lag(), Some(ms(0)), "unknown RTT holds nothing");
+        }
+
+        /// AI switch off, or fairplay off: exactly today's compensation.
+        #[test]
+        fn with_either_switch_off_the_legacy_bot_compensation_applies() {
+            for (main, ai) in [(true, false), (false, true), (false, false)] {
+                let m = live_bot(300, main, ai);
+                assert_eq!(m.bot_fairplay_lag(), None, "main {main} ai {ai}");
+                assert_eq!(m.combat.bot_latency_compensation(1, 0), ms(300));
+                assert_eq!((m.fairplay_delay(0), m.fairplay_delay(1)), (ms(0), ms(0)));
+            }
+        }
+
+        #[test]
+        fn a_new_match_has_ai_fairplay_on() {
+            let (m, _) = inst(2);
+            assert!(m.fairplay_ai_enabled());
+        }
+
+        /// A match is on unless the registry switches it off (the DB default).
+        #[test]
+        fn a_new_match_has_fairplay_on() {
+            let (m, _) = inst(2);
+            assert!(m.fairplay_enabled());
+        }
+
+        #[test]
+        fn a_held_swing_lands_on_a_later_tick_and_the_clock_sync_is_never_held() {
+            let (mut m, t0) = live_pvp(20, 150, true);
+            let full = m.fighter_health(1);
+            // The fast slot's swing is held: nothing comes back on arrival.
+            assert!(m.on_c2s(0, &[0x84, 0x36], t0).is_empty());
+            // …but its clock-sync is answered at once, mid-hold.
+            let clock = {
+                let mut w = arena_proto::NetDataWriter::new();
+                w.long(0, 0).long(1, 0x1234);
+                let mut f = messages::frame_for_test(w.finish());
+                f[0] = 0x84;
+                f[1] = 0x3a;
+                f
+            };
+            let reply = m.on_c2s(0, &clock, t0 + ms(1));
+            assert_eq!(reply.len(), 1, "the clock-sync is answered immediately");
+            assert_eq!(reply[0].0, 0);
+            assert_eq!(reply[0].1[1], 0x3a);
+            // Not released before arrival + 130 ms.
+            m.on_tick(2, t0 + ms(129));
+            assert_eq!(m.fighter_health(1), full, "still held");
+            let commit = m.on_tick(2, t0 + ms(130));
+            assert!(
+                commit
+                    .iter()
+                    .any(|(_, ud)| arena_proto::parse_netdata(&ud[2..]).int(3) == Some(52)),
+                "the swing commits when released"
+            );
+            m.on_tick(
+                2,
+                t0 + ms(130) + super::super::super::resolve::FOLLOW_THROUGH_DELAY + ms(1),
+            );
+            assert!(m.fighter_health(1) < full, "and lands like any swing");
+        }
+
+        /// The slow slot is never held: its swing commits on arrival as before.
+        #[test]
+        fn the_slower_slot_is_applied_on_arrival() {
+            let (mut m, t0) = live_pvp(20, 150, true);
+            let out = m.on_c2s(1, &[0x84, 0x36], t0);
+            assert!(
+                out.iter()
+                    .any(|(_, ud)| arena_proto::parse_netdata(&ud[2..]).int(3) == Some(52)),
+                "an unheld swing commits on arrival"
+            );
+        }
+
+        /// Network simulation over the real engine. Each player's frames take half
+        /// its RTT each way. The attacker presses; the defender raises a guard
+        /// `reaction` after the swing appears on their screen. Returns whether the
+        /// guard blocked (the hit took less than half the open hit).
+        fn defended(attacker_rtt: u64, defender_rtt: u64, reaction: u64, enabled: bool) -> bool {
+            let (att, def) = (0usize, 1usize);
+            let (rtt0, rtt1) = (attacker_rtt, defender_rtt);
+            let (mut m, t0) = live_pvp(rtt0, rtt1, enabled);
+            let (mut open, t_open) = live_pvp(rtt0, rtt1, false);
+            let open_full = open.fighter_health(def);
+            swing(&mut open, att, t_open);
+            let open_dealt = open_full - open.fighter_health(def);
+            assert!(open_dealt > 0);
+
+            let full = m.fighter_health(def);
+            let block = block_frame(&m, def);
+            let swing_arrives = t0 + ms(10) + ms(attacker_rtt / 2);
+            let mut block_arrives: Option<Instant> = None;
+            let mut block_sent = false;
+            for step in 0..600u64 {
+                let t = t0 + ms(step);
+                let mut out = Vec::new();
+                if t == swing_arrives {
+                    out.extend(m.on_c2s(att, &[0x84, 0x36], t));
+                }
+                if !block_sent && block_arrives == Some(t) {
+                    out.extend(m.on_c2s(def, &block, t));
+                    block_sent = true;
+                }
+                out.extend(m.on_tick(2, t));
+                if block_arrives.is_none()
+                    && out.iter().any(|(v, ud)| {
+                        *v == def && arena_proto::parse_netdata(&ud[2..]).int(3) == Some(52)
+                    })
+                {
+                    // On the defender's screen d/2 later; their guard needs d/2 back.
+                    block_arrives = Some(t + ms(defender_rtt) + ms(reaction));
+                }
+            }
+            assert!(block_sent, "the guard reached the server");
+            let dealt = full - m.fighter_health(def);
+            assert!(dealt > 0, "even a blocked hit lets something through");
+            dealt < open_dealt / 2
+        }
+
+        /// The reaction window is `impact − own RTT` without fairplay, and the same
+        /// for both players with it: a guard timed the same relative to what each
+        /// player SAW succeeds (or fails) for both.
+        #[test]
+        fn the_same_reaction_time_succeeds_equally_for_both_players() {
+            let (fast, slow) = (10, 40); // impact is 50 ms after the commit
+            // With fairplay: a quick guard works for both, a slow one for neither.
+            for reaction in [4u64, 25] {
+                let fast_defends = defended(slow, fast, reaction, true);
+                let slow_defends = defended(fast, slow, reaction, true);
+                assert_eq!(
+                    fast_defends, slow_defends,
+                    "reaction {reaction} ms: fairplay must judge both players alike"
+                );
+            }
+            assert!(defended(slow, fast, 4, true) && defended(fast, slow, 4, true));
+            assert!(!defended(slow, fast, 25, true) && !defended(fast, slow, 25, true));
+            // Control, without fairplay: the 25 ms guard works for the low-ping
+            // player only — the advantage fairplay removes.
+            assert!(defended(slow, fast, 25, false), "low ping blocks in time");
+            assert!(!defended(fast, slow, 25, false), "high ping does not");
+        }
+
+        /// Holding both halves of a press by the same Δ leaves the server-measured
+        /// gap between them unchanged (the `judged_hold_secs` input).
+        #[test]
+        fn held_frames_keep_their_spacing() {
+            let (mut m, t0) = live_pvp(20, 150, true);
+            m.on_c2s(0, &[0x84, 0x36], t0);
+            m.on_c2s(0, &[0x84, 0x36], t0 + ms(40));
+            let mut released_at = Vec::new();
+            for step in 0..300u64 {
+                let t = t0 + ms(step);
+                let before = m.fairplay.pending(0);
+                m.on_tick(2, t);
+                if m.fairplay.pending(0) < before {
+                    released_at.push(step);
+                }
+            }
+            assert_eq!(released_at, vec![130, 170]);
+        }
     }
 }
 

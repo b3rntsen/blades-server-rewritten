@@ -8379,6 +8379,38 @@ fn bot_ability_allowed_by_ai_tags(
     off_buff || (attack_counter && attack_live) || (spell_counter && spell_live)
 }
 
+/// AI-follows-fairplay ([`super::input_delay`]): remember this tick's view of the
+/// opponent, keeping exactly one entry at or before `now − lag`.
+fn bot_record_seen(combat: &mut MatchCombat, bot: usize, target: usize, now: Instant) {
+    let Some(lag) = combat.bot_fairplay_lag.filter(|l| !l.is_zero()) else {
+        return;
+    };
+    let snap = bot_snapshot_opponent(&combat.fighters[target], combat, target, now);
+    let seen = &mut combat.fighters[bot].bot_ai.seen;
+    seen.push_back((now, snap));
+    while seen.len() >= 2 && seen[1].0 + lag <= now {
+        seen.pop_front();
+    }
+}
+
+/// What the bot decides on: the opponent now, or — under AI-follows-fairplay — as
+/// the opponent was `lag` ago (the oldest record, early in a round). Deciding at `t`
+/// on the state at `t − lag` gives the human the same reaction windows as holding
+/// each of the bot's actions by `lag`.
+fn bot_perceived_snapshot(
+    combat: &MatchCombat,
+    bot: usize,
+    target: usize,
+    now: Instant,
+) -> BotOpponentSnapshot {
+    if combat.bot_fairplay_lag.is_some_and(|l| !l.is_zero()) {
+        if let Some((_, snap)) = combat.fighters[bot].bot_ai.seen.front() {
+            return *snap;
+        }
+    }
+    bot_snapshot_opponent(&combat.fighters[target], combat, target, now)
+}
+
 fn bot_snapshot_opponent(
     target: &super::state::Fighter,
     combat: &MatchCombat,
@@ -8677,6 +8709,9 @@ pub fn on_tick(combat: &mut MatchCombat, now: Instant, debug_hold: bool) -> Vec<
         if combat.fighters[target].is_dead() {
             continue;
         }
+        // AI-follows-fairplay: record what the opponent looks like on EVERY tick, so
+        // a decision can read the state `lag` ago (`bot_perceived_snapshot`).
+        bot_record_seen(combat, bot, target, now);
         if combat.fighters[bot].is_staggered(now) {
             combat.fighters[bot].bot_swing_at = None;
             continue;
@@ -8741,7 +8776,7 @@ pub fn on_tick(combat: &mut MatchCombat, now: Instant, debug_hold: bool) -> Vec<
             continue;
         }
 
-        let snapshot = bot_snapshot_opponent(&combat.fighters[target], combat, target, now);
+        let snapshot = bot_perceived_snapshot(combat, bot, target, now);
         combat.fighters[bot].bot_ai.last_snapshot = Some(snapshot);
         let previous = combat.fighters[bot].bot_ai.last_sampled_target_state;
         combat.fighters[bot].bot_ai.last_sampled_target_state = Some(snapshot.state);
@@ -23476,6 +23511,79 @@ mod report_31_high_block_stun {
             c.pending_hits[0].due,
             now + super::FOLLOW_THROUGH_DELAY,
             "human-vs-human hit timing remains the retail follow-through timing",
+        );
+    }
+
+    // -- AI follows ping fairplay (`input_delay`) -------------------------------
+
+    /// One decision by the bot at `decide_at`, after the human began charging at
+    /// `t1`, with the bot's view recorded on every 5 ms tick before it. Returns
+    /// whether the bot raised its guard.
+    fn bot_guards_at(lag: Option<Duration>, after_charge: Duration) -> bool {
+        let now = Instant::now();
+        let mut c = combat(now, 1);
+        c.game_session_id = "ai-fairplay-guard".into();
+        c.bot_fairplay_lag = lag;
+        let t1 = now + Duration::from_millis(500);
+        let decide_at = t1 + after_charge;
+        let far = now + Duration::from_secs(60);
+        let mut t = now;
+        while t < decide_at {
+            if t >= t1 && c.fighters[0].actor_state() != ActorStateType::Charging {
+                c.fighters[0].set_actor_state(ActorStateType::Charging, t1);
+            }
+            c.fighters[1].bot_ai.next_decision_at = Some(far); // record, do not decide
+            super::on_tick(&mut c, t, false);
+            t += Duration::from_millis(5);
+        }
+        c.fighters[1].bot_ai.next_decision_at = Some(decide_at);
+        super::on_tick(&mut c, decide_at, false);
+        c.fighters[1].actor_state() == ActorStateType::Blocking
+    }
+
+    #[test]
+    fn under_ai_fairplay_the_bot_sees_the_human_charge_lag_late() {
+        let ms = Duration::from_millis;
+        // Control: no lag — 50 ms after the charge began the bot already guards.
+        assert!(bot_guards_at(None, ms(50)));
+        // 100 ms lag: at +50 ms the bot still sees the human idle…
+        assert!(!bot_guards_at(Some(ms(100)), ms(50)));
+        // …and from +100 ms it sees the charge and guards.
+        assert!(bot_guards_at(Some(ms(100)), ms(105)));
+        // A zero lag (RTT not known) holds nothing.
+        assert!(bot_guards_at(Some(ms(0)), ms(50)));
+    }
+
+    /// AI fairplay REPLACES the legacy compensation: with a lag set, the opener and
+    /// the swing wind-up are not stretched by the RTT as well.
+    #[test]
+    fn ai_fairplay_does_not_stack_on_the_legacy_compensation() {
+        let now = Instant::now();
+        let mut c = combat(now, 1);
+        c.set_slot_rtt(0, Duration::from_millis(300));
+        assert_eq!(c.bot_latency_compensation(1, 0), Duration::from_millis(300));
+        c.bot_fairplay_lag = Some(Duration::from_millis(150));
+        assert_eq!(c.bot_latency_compensation(1, 0), Duration::ZERO);
+
+        let release_after_decision = |lag: Option<Duration>, rtt: Duration| {
+            let mut c = combat(now, 1);
+            c.game_session_id = "swing-latency".into();
+            c.set_slot_rtt(0, rtt);
+            c.bot_fairplay_lag = lag;
+            let gsid = c.game_session_id.clone();
+            let t = super::bot_reaction_time(&mut c.fighters[1], &gsid, 1);
+            let decision = now + t + Duration::from_millis(1);
+            super::on_tick(&mut c, decision, false);
+            c.fighters[1]
+                .bot_swing_at
+                .expect("bot starts a wind-up at its first decision")
+                .duration_since(decision)
+        };
+        let lag = Some(Duration::from_millis(150));
+        assert_eq!(
+            release_after_decision(lag, Duration::from_millis(300)),
+            release_after_decision(lag, Duration::ZERO),
+            "under AI fairplay the RTT no longer stretches the wind-up (no double count)",
         );
     }
 
