@@ -5695,6 +5695,18 @@ async fn resolve(
             .unwrap_or(true);
         }
     }
+    // Ping fairplay (admin switch, default on): read here for the same reason as
+    // the Guffaw choice. Only a human-vs-human match is ever delayed.
+    let fairplay = if bots == 0 {
+        tokio::time::timeout(
+            Duration::from_millis(1500),
+            crate::arena::ping_fairplay::fairplay_enabled(db),
+        )
+        .await
+        .unwrap_or(crate::arena::ping_fairplay::FAIRPLAY_DEFAULT)
+    } else {
+        crate::arena::ping_fairplay::FAIRPLAY_DEFAULT
+    };
     if !registry.allocate_with_bots_and_peer_ips(
         &psids,
         loadouts,
@@ -5730,6 +5742,7 @@ async fn resolve(
     let slot_accounts: Vec<Option<Uuid>> = tickets.iter().map(|t| Some(t.user_id)).collect();
     registry.set_slot_accounts(game_session_id, &slot_accounts);
     registry.set_slot_hides_guffaw(game_session_id, &hides_guffaw);
+    registry.set_fairplay_enabled(game_session_id, fairplay);
     info!(
         "matchmaker: resolved {} ({} player(s), gsid {game_session_id}) — clients dial {}:{}",
         if paired { "PAIR" } else { "solo/bot" },
