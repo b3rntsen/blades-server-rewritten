@@ -1673,6 +1673,9 @@ pub fn on_c2s_input(
 
     // A RequestExecuteAbility (spell/ability) vs a weapon swing.
     if let Some(ea) = input::parse_execute_ability(user_data) {
+        if defer_cast_to_combo_point(combat, sender, target_slot, user_data, &ea, now) {
+            return Vec::new();
+        }
         resolve_ability_cast(combat, sender, target_slot, user_data, &ea, now)
     } else {
         // An *unstructured* carrier-0x36 body: no GameMessageId, so neither an
@@ -5781,6 +5784,135 @@ fn reconcile_paralysis(f: &mut super::state::Fighter, now: Instant) {
     f.reconcile_guard_gate(now);
 }
 
+/// How long a maneuver request may wait for its swing's combo point. The longest
+/// real wait is a Heavy swing's 50 ms + 1 frame + 0.20 s; anything older is stale.
+const DEFERRED_CAST_MAX_WAIT: Duration = Duration::from_millis(600);
+
+/// The ability's tag, as [`resolve_ability_cast`] classifies it.
+fn ability_tag_of(f: &super::state::Fighter, uuid: &str) -> super::state::AbilityTag {
+    f.loadout
+        .abilities
+        .iter()
+        .find(|a| a.instance_uuid == uuid)
+        .map(|a| a.tag)
+        .unwrap_or_else(|| super::loadout::ability_tag_for_template(uuid))
+}
+
+/// Report #852 (Pogagoga: "is the recovery after a hit cut short by another action?").
+///
+/// A human's non-Quick maneuver (Power Attack, Piercing/Quick Strikes, Guardbreaker,
+/// Indomitable Smash, the shield bashes) that arrives during the caster's own swing
+/// waits for the swing's combo point (`recoveryToComboTime` into Recovery) instead of
+/// starting at once. The client's `Actor$$get_CanCastInCurrentState@0x1c59178` admits
+/// no cast earlier, and retail's server started none earlier: 0 of 554 captured
+/// maneuvers out of Recovery, and of the requests that reached it during the swing,
+/// every one began at or after the combo point. We started them on arrival — for
+/// Pogagoga 150 of 216 such casts began 22–200 ms after the release, inside the
+/// swing's FollowThrough or before its combo point, so the maneuver cut the strike's
+/// own recovery short and its hits landed early.
+///
+/// Spells already wait out the gate through `cast_refusal` (they are refused, as
+/// before); Quick abilities (dodges, Recovery Strikes) may cut a swing, as on the
+/// client. Bots keep their own gate. Returns true when the request was held.
+fn defer_cast_to_combo_point(
+    combat: &mut MatchCombat,
+    sender: usize,
+    target_slot: usize,
+    user_data: &[u8],
+    ea: &input::ExecuteAbility,
+    now: Instant,
+) -> bool {
+    use super::state::{AbilityTag, CastGate, DeferredCast};
+    if sender >= combat.expected_peers {
+        return false;
+    }
+    let f = &combat.fighters[sender];
+    if ability_tag_of(f, &ea.ability_uuid) != AbilityTag::Maneuver
+        || super::interrupts::is_quick(&ea.ability_uuid)
+    {
+        return false;
+    }
+    let wait_until = match f.cast_gate(now) {
+        CastGate::Open => return false,
+        CastGate::OpensAt(t) => Some(t),
+        CastGate::Pending => None,
+    };
+    info!(
+        "combat ability: gsid={} slot={sender} actor={} ability={} outcome=deferred_to_combo_point state={:?} wait_ms={}",
+        combat.game_session_id,
+        f.loadout.display_name,
+        ea.ability_uuid,
+        f.actor_state(),
+        wait_until.map_or_else(
+            || "?".to_string(),
+            |t| format!(
+                "{:.1}",
+                t.saturating_duration_since(now).as_secs_f32() * 1000.0
+            )
+        ),
+    );
+    combat.fighters[sender].deferred_cast = Some(DeferredCast {
+        target_slot,
+        user_data: user_data.to_vec(),
+        arrived: now,
+    });
+    true
+}
+
+/// Report #852: start each deferred maneuver whose swing has reached its combo point
+/// (see [`defer_cast_to_combo_point`]). It goes through the normal cast path, so its
+/// cooldown, cost and state gates are judged when it starts. A request whose fighter
+/// has since been staggered, paralysed or killed, or moved on to something the client
+/// would not cast from (a new charge, a guard), is dropped, as the client drops it.
+fn release_deferred_casts(combat: &mut MatchCombat, now: Instant) -> Vec<(usize, Vec<u8>)> {
+    use super::state::CastGate;
+    let mut out = Vec::new();
+    for slot in 0..combat.fighters.len() {
+        let Some(d) = combat.fighters[slot].deferred_cast.clone() else {
+            continue;
+        };
+        let f = &combat.fighters[slot];
+        let gate = f.cast_gate(now);
+        let stale = now.saturating_duration_since(d.arrived) > DEFERRED_CAST_MAX_WAIT;
+        let blocked = f.is_dead() || f.is_paralyzed() || f.is_staggered(now);
+        if !blocked && !stale && gate != CastGate::Open {
+            continue;
+        }
+        let castable = matches!(
+            f.actor_state(),
+            ActorStateType::PlayerRecovery | ActorStateType::Idle
+        );
+        let state = f.actor_state();
+        let name = f.loadout.display_name.clone();
+        combat.fighters[slot].deferred_cast = None;
+        let Some(ea) = input::parse_execute_ability(&d.user_data) else {
+            continue;
+        };
+        if blocked || stale || !castable {
+            info!(
+                "combat ability: gsid={} slot={slot} actor={name} ability={} outcome=deferred_dropped state={state:?} blocked={blocked} stale={stale}",
+                combat.game_session_id, ea.ability_uuid,
+            );
+            continue;
+        }
+        info!(
+            "combat ability: gsid={} slot={slot} actor={name} ability={} outcome=started_at_combo_point waited_ms={:.1}",
+            combat.game_session_id,
+            ea.ability_uuid,
+            now.saturating_duration_since(d.arrived).as_secs_f32() * 1000.0,
+        );
+        out.extend(resolve_ability_cast(
+            combat,
+            slot,
+            d.target_slot,
+            &d.user_data,
+            &ea,
+            now,
+        ));
+    }
+    out
+}
+
 /// Tracker #562: start the charge of every attack held through a maneuver that has
 /// now ended. Runs after the per-fighter reconcile pass, so it can log the match.
 fn resume_held_attacks(combat: &mut MatchCombat, now: Instant) {
@@ -8491,6 +8623,8 @@ pub fn on_tick(combat: &mut MatchCombat, now: Instant, debug_hold: bool) -> Vec<
     }
     resume_held_attacks(combat, now);
     let mut out = Vec::new();
+    // Report #852: start the maneuvers that were waiting for their swing's combo point.
+    out.extend(release_deferred_casts(combat, now));
     // Report #738: release or keep the owner's copy of a gated wind-up.
     out.extend(settle_owner_charge_frames(combat, now));
 
@@ -28996,5 +29130,157 @@ mod report_670_absorb_from_armour_auras {
             );
             assert_eq!(pools(&c).1, 258, "10 x min(50, 15.8) = 158, unscaled");
         }
+    }
+}
+
+/// Report #852 (Pogagoga): a non-Quick maneuver requested during the caster's own
+/// swing waits for the swing's combo point (`recoveryToComboTime` into Recovery), as
+/// the client's `Actor$$get_CanCastInCurrentState@0x1c59178` and retail's server do.
+/// It must not cut the strike's FollowThrough and Recovery short. Quick abilities
+/// (dodges, Recovery Strikes) still may. Expected values come from the shipped weapon
+/// template and the client gate, never from the code under test.
+#[cfg(test)]
+mod report_852_cast_waits_for_combo_point {
+    use super::super::loadout::starter;
+    use super::super::state::{EquippedAbility, Fighter, FlowState, MatchCombat};
+    use super::*;
+
+    fn live(now: Instant) -> MatchCombat {
+        let mut c = MatchCombat::new(2, 2, now);
+        for slot in 0..2 {
+            let obj = c.alloc_net_object_id();
+            c.fighters.push(Fighter::new(slot, obj, starter(), now));
+        }
+        c.match_net_object_id = c.alloc_net_object_id();
+        c.phase = FlowState::StateTimeout;
+        c.round = 1;
+        c
+    }
+
+    fn uuid_of(editor: &str) -> &'static str {
+        super::super::gamedata::ABILITIES
+            .iter()
+            .find(|a| a.editor_name == editor)
+            .map(|a| a.uuid)
+            .unwrap_or_else(|| panic!("{editor} missing from the shipped table"))
+    }
+
+    /// Equip `editor` on slot 0 and return its op37 frame.
+    fn equip(c: &mut MatchCombat, editor: &str) -> Vec<u8> {
+        let uuid = uuid_of(editor);
+        let tag = super::super::loadout::ability_tag_for_template(uuid);
+        c.fighters[0].loadout.abilities.push(EquippedAbility {
+            instance_uuid: uuid.to_string(),
+            level: 1,
+            tag,
+        });
+        c.fighters[0].stamina = c.fighters[0].max_stamina;
+        c.fighters[0].magicka = c.fighters[0].max_magicka;
+        messages::request_execute_ability(c.fighters[0].net_object_id, uuid)
+    }
+
+    fn has_op58(out: &[(usize, Vec<u8>)]) -> bool {
+        out.iter()
+            .any(|(_, f)| messages::user_message_gmid(f) == Some(58))
+    }
+
+    fn step(c: &mut MatchCombat, t: Instant) -> Vec<(usize, Vec<u8>)> {
+        let mut out = on_tick(c, t, false);
+        out.extend(drain_state_changes(c, t));
+        out
+    }
+
+    /// The instant the swing released at `t0` reaches its combo point.
+    fn combo_point(c: &MatchCombat, t0: Instant) -> Instant {
+        let combo = c.fighters[0].loadout.charge_params().recovery_to_combo_time;
+        assert!(combo > 0.05, "fixture: the starter weapon ships a combo point");
+        t0 + FOLLOW_THROUGH_DELAY + RECOVERY_DELAY + Duration::from_secs_f32(combo)
+    }
+
+    #[test]
+    fn a_maneuver_requested_mid_swing_starts_at_the_combo_point() {
+        for (editor, after_release_ms) in [
+            ("PiercingStrikes", 20),
+            ("QuickStrikes", 45),
+            ("Guardbreaker", 60),
+        ] {
+            let t0 = Instant::now();
+            let mut c = live(t0);
+            let frame = equip(&mut c, editor);
+            let _ = begin_swing_animation(&mut c, 0, None, t0);
+            let opens = combo_point(&c, t0);
+            let req = t0 + Duration::from_millis(after_release_ms);
+            let _ = step(&mut c, req);
+            let out = on_c2s_input(&mut c, 0, &frame, req);
+            assert!(
+                !has_op58(&out) && !c.fighters[0].maneuver_active(req),
+                "{editor}: requested {after_release_ms} ms after the release, during the \
+                 swing — it must not start yet"
+            );
+            // Still waiting just before the combo point, with the swing running.
+            let before = opens - Duration::from_millis(5);
+            let out = step(&mut c, before);
+            assert!(
+                !has_op58(&out) && !c.fighters[0].maneuver_active(before),
+                "{editor}: must not start before the combo point"
+            );
+            // And it starts once the combo point has passed.
+            let after = opens + Duration::from_millis(5);
+            let out = step(&mut c, after);
+            assert!(
+                has_op58(&out) && c.fighters[0].maneuver_active(after),
+                "{editor}: must start at the combo point, not be lost"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quick_ability_may_still_cut_the_swing() {
+        // Retail began Recovery Strikes 0 ms into Recovery and from FollowThrough.
+        let t0 = Instant::now();
+        let mut c = live(t0);
+        let frame = equip(&mut c, "RecoveryStrikes");
+        let _ = begin_swing_animation(&mut c, 0, None, t0);
+        let req = t0 + Duration::from_millis(20);
+        let _ = step(&mut c, req);
+        let out = on_c2s_input(&mut c, 0, &frame, req);
+        assert!(
+            has_op58(&out) && c.fighters[0].maneuver_active(req),
+            "a Quick maneuver starts at once"
+        );
+        assert!(c.fighters[0].deferred_cast.is_none());
+    }
+
+    #[test]
+    fn a_maneuver_past_the_combo_point_starts_at_once() {
+        let t0 = Instant::now();
+        let mut c = live(t0);
+        let frame = equip(&mut c, "PiercingStrikes");
+        let _ = begin_swing_animation(&mut c, 0, None, t0);
+        let req = combo_point(&c, t0) + Duration::from_millis(5);
+        let _ = step(&mut c, req);
+        let out = on_c2s_input(&mut c, 0, &frame, req);
+        assert!(has_op58(&out), "past the combo point nothing waits");
+        assert!(c.fighters[0].deferred_cast.is_none());
+    }
+
+    #[test]
+    fn a_stagger_before_the_combo_point_drops_the_waiting_maneuver() {
+        let t0 = Instant::now();
+        let mut c = live(t0);
+        let frame = equip(&mut c, "PiercingStrikes");
+        let _ = begin_swing_animation(&mut c, 0, None, t0);
+        let req = t0 + Duration::from_millis(20);
+        let _ = step(&mut c, req);
+        let _ = on_c2s_input(&mut c, 0, &frame, req);
+        assert!(c.fighters[0].deferred_cast.is_some(), "precondition: waiting");
+        c.fighters[0].apply_stagger(req + Duration::from_millis(10));
+        let after = combo_point(&c, t0) + Duration::from_millis(5);
+        let out = step(&mut c, after);
+        assert!(
+            !has_op58(&out) && !c.fighters[0].maneuver_active(after),
+            "a staggered caster's waiting maneuver is dropped, as the client drops it"
+        );
+        assert!(c.fighters[0].deferred_cast.is_none());
     }
 }
