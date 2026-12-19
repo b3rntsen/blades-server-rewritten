@@ -1165,21 +1165,23 @@ fn soak_departure_and_concede_mid_round_terminate() {
 #[test]
 fn soak_bound_is_derived_from_the_engine_timers() {
     let b = match_bound(MAX_TICK);
-    // 4 + 22 + 3*120 + 2*36 + 16 = 474 s of timers, plus per-transition tick slack.
+    // 4 + 22 + 3*120 + 2*38 + 16 = 478 s of timers, plus per-transition tick slack.
+    // (The between-rounds walk is 38 s, not retail's 36 s: the loadout phase is 22 s
+    // under HauDrauf's rule #885, LOADOUT_PHASE_SECS_885.)
     assert_eq!(
         SPAWN_HANDSHAKE_HOLD + walk(MATCH_STATE_ROUND0_PROGRESSION),
         Duration::from_secs(26)
     );
     assert_eq!(
         walk(MATCH_STATE_INTERROUND_PROGRESSION),
-        Duration::from_secs(36)
+        Duration::from_secs(38)
     );
     assert_eq!(
         walk(MATCH_STATE_MATCHEND_PROGRESSION),
         Duration::from_secs(16)
     );
     assert!(
-        b >= Duration::from_secs(474) && b < Duration::from_secs(480),
+        b >= Duration::from_secs(478) && b < Duration::from_secs(484),
         "bound {b:?}"
     );
     eprintln!("CRE-SOAK bound: {b:?}");
