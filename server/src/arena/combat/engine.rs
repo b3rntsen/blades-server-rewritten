@@ -315,6 +315,25 @@ fn promotion_reward_json(
     serde_json::Value::Object(value)
 }
 
+/// How long the between-rounds loadout screen (`ChooseLoadout`(8)) stays up, in
+/// seconds. It is both the `CurrentMatchStateTimeout` the client counts down from and
+/// the real dwell (the hold before `AwaitingClientBackendSynchronization`(9)), so the
+/// screen never closes before the countdown the player is looking at.
+///
+/// NOT RETAIL (retail 20 s, s506: → 8 at 05:06:16, → 9 at 05:06:36). HauDrauf's rule,
+/// moderator board item 31 / tracker #885 (HEXE, 2026-12-19): players who change gear
+/// between rounds need a little longer to pick a potion as well. Shipped under the
+/// owner's standing rule for HauDrauf's reversible common-good requests.
+///
+/// A Ready press (`SkipCurrentState`(57)) from every player still ends the phase early,
+/// so the extra two seconds only cost anyone who is still choosing.
+///
+/// REVERT SWITCH: set this to [`RETAIL_LOADOUT_PHASE_SECS`] (20).
+const LOADOUT_PHASE_SECS_885: u64 = 22;
+/// Retail's between-rounds loadout window (s506, decoded in report #24).
+#[allow(dead_code)]
+const RETAIL_LOADOUT_PHASE_SECS: u64 = 20;
+
 /// The retail BETWEEN-ROUNDS `MatchState` walk — the path from a NON-final round end
 /// back into the next live round (best-of-3). Same `(state, hold_before, timeout)`
 /// shape as the round-0 / match-end tables. `PostRound`(14) is emitted by `resolve`
@@ -371,19 +390,27 @@ fn promotion_reward_json(
 ///   17:19:51  → AwaitingClientBackendSynchronization(9)
 /// ```
 ///
-/// A 20 s dwell is a long gap to sit through when a player is ready early, which is
-/// exactly what retail's c2s `SkipCurrentState`(57) is for — see
+/// A 20 s dwell (22 s since #885) is a long gap to sit through when a player is
+/// ready early, which is exactly what retail's c2s `SkipCurrentState`(57) is for — see
 /// [`MatchInstance::on_c2s_resolved`].
 ///
 /// At the final `InRound`(13) the engine resets both fighters to full HP, re-broadcasts
 /// their op65 stat words (so the HUD bars open the round full rather than showing the
 /// dead fighter's last frame) and re-enters `StateTimeout` (the live round), bumping
 /// `combat.round`.
+///
+/// The `ChooseLoadout` row is the one deliberate departure: its announced timeout and
+/// its dwell (the `Awaiting` row's hold) both come from [`LOADOUT_PHASE_SECS_885`],
+/// 22 s instead of retail's 20 s.
 const MATCH_STATE_INTERROUND_PROGRESSION: &[(MatchState, Duration, f32)] = &[
-    (MatchState::ChooseLoadout, Duration::from_secs(3), 20.0),
+    (
+        MatchState::ChooseLoadout,
+        Duration::from_secs(3),
+        LOADOUT_PHASE_SECS_885 as f32,
+    ),
     (
         MatchState::AwaitingClientBackendSynchronization,
-        Duration::from_secs(20),
+        Duration::from_secs(LOADOUT_PHASE_SECS_885),
         10.0,
     ),
     (
@@ -981,7 +1008,7 @@ impl MatchInstance {
         // This used to be dropped silently. Nothing in the tree handled GameMessageId 57;
         // it was only ever *listed* as non-combat, so it fell through to `resolve`, got
         // classified as handshake, and returned nothing. With the between-rounds
-        // `ChooseLoadout` dwell now a retail-faithful 20 s (see
+        // `ChooseLoadout` dwell now a real 22 s (retail 20 s, #885; see
         // [`MATCH_STATE_INTERROUND_PROGRESSION`]) that silence is the difference between a
         // responsive round transition and half a minute of staring at a screen you have
         // already finished with.
@@ -4349,8 +4376,10 @@ pub(in crate::arena::combat) mod tests {
     #[test]
     fn interround_table_is_the_decoded_retail_table() {
         let want: &[(MatchState, u64, f32)] = &[
-            (MatchState::ChooseLoadout, 3, 20.0),
-            (MatchState::AwaitingClientBackendSynchronization, 20, 10.0),
+            // ChooseLoadout's timeout and dwell (Awaiting's hold) are 22 s, not
+            // retail's 20 s: HauDrauf's rule #885, LOADOUT_PHASE_SECS_885.
+            (MatchState::ChooseLoadout, 3, 22.0),
+            (MatchState::AwaitingClientBackendSynchronization, 22, 10.0),
             (MatchState::SynchronizingLoadout, 1, 15.0),
             (MatchState::OpponentShowcase, 3, 5.0),
             (MatchState::PreRound, 5, 4.0),
@@ -4363,12 +4392,12 @@ pub(in crate::arena::combat) mod tests {
         assert_eq!(
             got.as_slice(),
             want,
-            "s506-decoded between-rounds (state, hold_secs, timeout)"
+            "s506-decoded between-rounds (state, hold_secs, timeout), + #885"
         );
     }
 
-    /// **Report #24, part 1 (behaviour) — the loadout window is really 20 s wide, and
-    /// the timeout we announce matches the window we give.**
+    /// **Report #24, part 1 (behaviour) — the loadout window is really as wide as the
+    /// timeout we announce: 22 s since HauDrauf's rule #885 (retail 20 s).**
     ///
     /// The tester's complaint had two halves that were the same event: "my character
     /// replayed the loadout selection just before the fight" and "there was no chance for
@@ -4381,7 +4410,7 @@ pub(in crate::arena::combat) mod tests {
     /// incoherence of the old table, which promised the client thirty seconds of a screen
     /// it was about to take away.
     #[test]
-    fn between_rounds_loadout_window_is_twenty_seconds_wide() {
+    fn between_rounds_loadout_window_is_twenty_two_seconds_wide() {
         let (mut m, t0) = live_inst(2);
         let (_death, t) = swing_until_death(&mut m, 0, t0);
         assert_eq!(m.phase(), FlowState::NextState);
@@ -4392,16 +4421,16 @@ pub(in crate::arena::combat) mod tests {
         let dwell = awaiting_at - chose_at;
 
         assert_eq!(
-            chose_timeout, 20.0,
-            "ChooseLoadout announces retail's 20.0 s timeout (was 30.0)"
+            chose_timeout, 22.0,
+            "ChooseLoadout announces #885's 22.0 s timeout (retail 20.0, was 30.0)"
         );
         assert!(
-            dwell >= Duration::from_millis(19_500),
-            "the between-rounds loadout screen must stay up ~20s, not flash past: dwell was {dwell:?}"
+            dwell >= Duration::from_millis(21_500),
+            "the between-rounds loadout screen must stay up ~22s, not flash past: dwell was {dwell:?}"
         );
         assert!(
-            dwell <= Duration::from_secs(21),
-            "…and must not overshoot retail's 20s either: dwell was {dwell:?}"
+            dwell <= Duration::from_secs(23),
+            "…and must not overshoot #885's 22s either: dwell was {dwell:?}"
         );
         assert!(
             dwell.as_secs_f32() >= chose_timeout - 1.0,
@@ -4617,7 +4646,7 @@ pub(in crate::arena::combat) mod tests {
         let (_death, t) = swing_until_death(&mut m, 0, t0);
         assert_eq!(m.phase(), FlowState::NextState);
 
-        // Walk to ChooseLoadout(8) — 3 s in — then park mid-way through its 20 s dwell.
+        // Walk to ChooseLoadout(8) — 3 s in — then park mid-way through its 22 s dwell.
         let mut now = t;
         for _ in 0..40 {
             now += Duration::from_millis(100);
@@ -4631,9 +4660,9 @@ pub(in crate::arena::combat) mod tests {
             MatchState::ChooseLoadout,
             "the walk reached the loadout screen"
         );
-        now += Duration::from_secs(5); // 5 s into a 20 s dwell — nowhere near the hold
+        now += Duration::from_secs(5); // 5 s into a 22 s dwell — nowhere near the hold
 
-        // CONTROL: without a Ready press this tick is silent (the hold has 15 s to run).
+        // CONTROL: without a Ready press this tick is silent (the hold has 17 s to run).
         let idle = m.on_tick(2, now);
         assert!(
             !idle.iter().any(|(_, b)| matches!(
@@ -4700,7 +4729,7 @@ pub(in crate::arena::combat) mod tests {
     /// Report #506, end to end: a Ready press cast before the loadout screen must not
     /// count on it. Slot 0 presses Ready in the pre-ChooseLoadout dwell, slot 1 does not,
     /// and ChooseLoadout(8) arrives on its timer. Slot 1 then presses Ready 5 s into the
-    /// 20 s dwell — the loadout screen must stay open for slot 0, who has not readied
+    /// 22 s dwell — the loadout screen must stay open for slot 0, who has not readied
     /// THERE. Before the fix the stale press made it "all 2 player(s) pressed Ready" and
     /// the walk jumped to AwaitingClientBackendSynchronization (prod gsid e9514ee0).
     #[test]
@@ -4730,7 +4759,7 @@ pub(in crate::arena::combat) mod tests {
             "the walk reached the loadout screen"
         );
 
-        // 5 s into the 20 s dwell, ONLY slot 1 presses Ready.
+        // 5 s into the 22 s dwell, ONLY slot 1 presses Ready.
         now += Duration::from_secs(5);
         let op57_b = c2s_handshake(m.combat.fighters[1].player_net_object_id, 57);
         assert!(m.on_c2s(1, &op57_b, now).is_empty());
