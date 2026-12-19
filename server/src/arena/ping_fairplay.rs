@@ -4,7 +4,12 @@
 //! match the faster player's inputs wait the round-trip difference (capped) so
 //! both players get the same reaction window wherever they live. Default ON.
 //!
-//! STORAGE. `arena_server_settings (key = 'fairplay')`. No row = ON.
+//! A second switch, "AI follows fairplay" (`fairplay_ai`, default ON), makes the
+//! AI in a bot match play as a 0 ms player held by the human's RTT (capped),
+//! replacing the legacy bot latency compensation. It does nothing while the main
+//! switch is off.
+//!
+//! STORAGE. `arena_server_settings`, keys `fairplay` and `fairplay_ai`. No row = ON.
 //!
 //! READ once per match, when the matchmaker allocates it
 //! ([`crate::arena::match_registry::MatchRegistry::set_fairplay_enabled`]), so the
@@ -39,9 +44,26 @@ use crate::{
 pub const FAIRPLAY_DEFAULT: bool = true;
 
 const KEY: &str = "fairplay";
+const AI_KEY: &str = "fairplay_ai";
 
 const GET_SQL: &str =
     "SELECT enabled, updated_at, updated_by FROM arena_server_settings WHERE key = $1";
+
+/// Both switches as one match reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FairplaySwitches {
+    pub enabled: bool,
+    pub ai_enabled: bool,
+}
+
+impl Default for FairplaySwitches {
+    fn default() -> Self {
+        Self {
+            enabled: FAIRPLAY_DEFAULT,
+            ai_enabled: FAIRPLAY_DEFAULT,
+        }
+    }
+}
 
 const UPSERT_SQL: &str = "\
     INSERT INTO arena_server_settings (key, enabled, updated_at, updated_by) \
@@ -60,12 +82,26 @@ pub struct FairplaySetting {
     pub updated_by: Option<String>,
 }
 
-/// The stored setting, or `None` when it was never changed (= ON).
+/// The stored main switch, or `None` when it was never changed (= ON).
 pub async fn get_setting(
     conn: &mut AsyncPgConnection,
 ) -> Result<Option<FairplaySetting>, diesel::result::Error> {
+    get_key(conn, KEY).await
+}
+
+/// The stored AI switch, or `None` when it was never changed (= ON).
+pub async fn get_ai_setting(
+    conn: &mut AsyncPgConnection,
+) -> Result<Option<FairplaySetting>, diesel::result::Error> {
+    get_key(conn, AI_KEY).await
+}
+
+async fn get_key(
+    conn: &mut AsyncPgConnection,
+    key: &str,
+) -> Result<Option<FairplaySetting>, diesel::result::Error> {
     let rows: Vec<FairplaySetting> = diesel::sql_query(GET_SQL)
-        .bind::<Text, _>(KEY)
+        .bind::<Text, _>(key)
         .load(conn)
         .await?;
     Ok(rows.into_iter().next())
@@ -76,8 +112,25 @@ pub async fn set_setting(
     enabled: bool,
     updated_by: Option<&str>,
 ) -> Result<(), diesel::result::Error> {
+    set_key(conn, KEY, enabled, updated_by).await
+}
+
+pub async fn set_ai_setting(
+    conn: &mut AsyncPgConnection,
+    enabled: bool,
+    updated_by: Option<&str>,
+) -> Result<(), diesel::result::Error> {
+    set_key(conn, AI_KEY, enabled, updated_by).await
+}
+
+async fn set_key(
+    conn: &mut AsyncPgConnection,
+    key: &str,
+    enabled: bool,
+    updated_by: Option<&str>,
+) -> Result<(), diesel::result::Error> {
     diesel::sql_query(UPSERT_SQL)
-        .bind::<Text, _>(KEY)
+        .bind::<Text, _>(key)
         .bind::<Bool, _>(enabled)
         .bind::<Nullable<Text>, _>(updated_by)
         .execute(conn)
@@ -85,21 +138,27 @@ pub async fn set_setting(
         .map(|_| ())
 }
 
-/// Is fairplay on for a match being allocated now? [`FAIRPLAY_DEFAULT`] (on) on
-/// any failure — nothing about a match may hang on this read.
-pub async fn fairplay_enabled(pool: &Option<crate::DbPool>) -> bool {
+/// Both switches for a match being allocated now. Each is [`FAIRPLAY_DEFAULT`]
+/// (on) on any failure — nothing about a match may hang on this read.
+pub async fn fairplay_switches(pool: &Option<crate::DbPool>) -> FairplaySwitches {
     let Some(pool) = pool else {
-        return FAIRPLAY_DEFAULT;
+        return FairplaySwitches::default();
     };
     let Ok(mut conn) = pool.get().await else {
-        return FAIRPLAY_DEFAULT;
+        return FairplaySwitches::default();
     };
-    match get_setting(&mut conn).await {
+    let read = |r: Result<Option<FairplaySetting>, diesel::result::Error>, what: &str| match r {
         Ok(row) => row.map_or(FAIRPLAY_DEFAULT, |r| r.enabled),
         Err(e) => {
-            log::warn!("fairplay: setting read failed ({e}) — fairplay ON (the default)");
+            log::warn!("fairplay: {what} read failed ({e}) — ON (the default)");
             FAIRPLAY_DEFAULT
         }
+    };
+    let enabled = read(get_setting(&mut conn).await, "setting");
+    let ai_enabled = read(get_ai_setting(&mut conn).await, "AI setting");
+    FairplaySwitches {
+        enabled,
+        ai_enabled,
     }
 }
 
@@ -107,28 +166,39 @@ pub async fn fairplay_enabled(pool: &Option<crate::DbPool>) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct FairplayResponse {
     pub enabled: bool,
+    /// AI follows fairplay (bot matches). Has no effect while `enabled` is off.
+    pub ai_enabled: bool,
     /// The most one player's inputs are ever held, in ms.
     pub cap_ms: u64,
+    /// The most recent change to either switch, and who made it.
     pub updated_at: Option<DateTime<Utc>>,
     pub updated_by: Option<String>,
 }
 
-pub fn response(row: Option<FairplaySetting>, cap: std::time::Duration) -> FairplayResponse {
-    let cap_ms = cap.as_millis() as u64;
-    match row {
-        Some(r) => FairplayResponse {
-            enabled: r.enabled,
-            cap_ms,
-            updated_at: Some(r.updated_at),
-            updated_by: r.updated_by,
-        },
-        None => FairplayResponse {
-            enabled: FAIRPLAY_DEFAULT,
-            cap_ms,
-            updated_at: None,
-            updated_by: None,
-        },
+pub fn response(
+    row: Option<FairplaySetting>,
+    ai_row: Option<FairplaySetting>,
+    cap: std::time::Duration,
+) -> FairplayResponse {
+    let latest = match (&row, &ai_row) {
+        (Some(a), Some(b)) => Some(if b.updated_at > a.updated_at { b } else { a }),
+        (a, b) => a.as_ref().or(b.as_ref()),
+    };
+    FairplayResponse {
+        enabled: row.as_ref().map_or(FAIRPLAY_DEFAULT, |r| r.enabled),
+        ai_enabled: ai_row.as_ref().map_or(FAIRPLAY_DEFAULT, |r| r.enabled),
+        cap_ms: cap.as_millis() as u64,
+        updated_at: latest.map(|r| r.updated_at),
+        updated_by: latest.and_then(|r| r.updated_by.clone()),
     }
+}
+
+async fn read_response(
+    conn: &mut AsyncPgConnection,
+) -> Result<FairplayResponse, diesel::result::Error> {
+    let row = get_setting(conn).await?;
+    let ai_row = get_ai_setting(conn).await?;
+    Ok(response(row, ai_row, input_delay::cap()))
 }
 
 /// `GET /…/dev/v1/arena/fairplay` — the switch.
@@ -142,19 +212,21 @@ pub async fn get_fairplay_route(
         app_state.db_pool.get().await.map_err(|_| {
             BladeApiError::new(StatusCode::SERVICE_UNAVAILABLE, IMPORT_SERVICE_ID, 5)
         })?;
-    get_setting(&mut conn)
-        .await
-        .map(|row| Json(response(row, input_delay::cap())))
-        .map_err(|e| {
-            log::warn!("fairplay: read failed: {e}");
-            BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 92)
-        })
+    read_response(&mut conn).await.map(Json).map_err(|e| {
+        log::warn!("fairplay: read failed: {e}");
+        BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 92)
+    })
 }
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SetFairplayRequest {
-    pub enabled: bool,
+    /// The main switch; omit to leave it as it is.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// The AI switch; omit to leave it as it is. At least one of the two.
+    #[serde(default)]
+    pub ai_enabled: Option<bool>,
     /// Who flipped it (the website's admin name), kept for the record.
     #[serde(default)]
     pub updated_by: Option<String>,
@@ -163,7 +235,8 @@ pub struct SetFairplayRequest {
 /// Longest `updatedBy` stored.
 const UPDATED_BY_MAX: usize = 100;
 
-/// `POST /…/dev/v1/arena/fairplay {enabled, updatedBy?}` — flip the switch.
+/// `POST /…/dev/v1/arena/fairplay {enabled?, aiEnabled?, updatedBy?}` — flip
+/// either switch or both (at least one).
 #[post("/blades.bgs.services/api/dev/v1/arena/fairplay")]
 pub async fn set_fairplay_route(
     req: HttpRequest,
@@ -172,6 +245,13 @@ pub async fn set_fairplay_route(
 ) -> Result<Json<FairplayResponse>, BladeApiError> {
     check_import_token(&app_state, &req)?;
     let body = body.into_inner();
+    if body.enabled.is_none() && body.ai_enabled.is_none() {
+        return Err(BladeApiError::new(
+            StatusCode::BAD_REQUEST,
+            IMPORT_SERVICE_ID,
+            91,
+        ));
+    }
     let updated_by: Option<String> = body
         .updated_by
         .as_deref()
@@ -186,18 +266,26 @@ pub async fn set_fairplay_route(
         log::warn!("fairplay: write failed: {e}");
         BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 92)
     };
-    set_setting(&mut conn, body.enabled, updated_by.as_deref())
-        .await
-        .map_err(fail)?;
-    log::info!(
-        "fairplay: switched {} by {} — applies from the next match",
-        if body.enabled { "ON" } else { "OFF" },
-        updated_by.as_deref().unwrap_or("(unnamed)")
-    );
-    get_setting(&mut conn)
-        .await
-        .map(|row| Json(response(row, input_delay::cap())))
-        .map_err(fail)
+    let who = updated_by.as_deref().unwrap_or("(unnamed)");
+    if let Some(enabled) = body.enabled {
+        set_setting(&mut conn, enabled, updated_by.as_deref())
+            .await
+            .map_err(fail)?;
+        log::info!(
+            "fairplay: switched {} by {who} — applies from the next match",
+            if enabled { "ON" } else { "OFF" },
+        );
+    }
+    if let Some(enabled) = body.ai_enabled {
+        set_ai_setting(&mut conn, enabled, updated_by.as_deref())
+            .await
+            .map_err(fail)?;
+        log::info!(
+            "fairplay: AI follows fairplay switched {} by {who} — applies from the next match",
+            if enabled { "ON" } else { "OFF" },
+        );
+    }
+    read_response(&mut conn).await.map(Json).map_err(fail)
 }
 
 #[cfg(test)]
@@ -230,7 +318,13 @@ mod tests {
 
     #[tokio::test]
     async fn no_database_means_fairplay_on() {
-        assert!(fairplay_enabled(&None).await);
+        assert_eq!(
+            fairplay_switches(&None).await,
+            FairplaySwitches {
+                enabled: true,
+                ai_enabled: true
+            }
+        );
     }
 
     /// A pool whose server does not exist: the read fails, and the match gets the
@@ -245,26 +339,62 @@ mod tests {
             .connection_timeout(Duration::from_millis(300))
             .build_unchecked(mgr);
         let start = std::time::Instant::now();
-        assert!(fairplay_enabled(&Some(pool)).await);
+        assert_eq!(
+            fairplay_switches(&Some(pool)).await,
+            FairplaySwitches::default()
+        );
+        assert!(FairplaySwitches::default().enabled && FairplaySwitches::default().ai_enabled);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
     fn no_row_answers_on_with_no_author() {
         assert_eq!(
-            serde_json::to_value(response(None, Duration::from_millis(150))).unwrap(),
-            serde_json::json!({ "enabled": true, "capMs": 150, "updatedAt": null, "updatedBy": null })
+            serde_json::to_value(response(None, None, Duration::from_millis(150))).unwrap(),
+            serde_json::json!({ "enabled": true, "aiEnabled": true, "capMs": 150, "updatedAt": null, "updatedBy": null })
         );
     }
 
     #[test]
-    fn a_write_needs_enabled_and_takes_an_optional_author() {
+    fn a_write_takes_either_switch_and_the_old_body_still_parses() {
+        // The first website's body: `enabled` + author.
         let r: SetFairplayRequest =
             serde_json::from_value(serde_json::json!({ "enabled": false, "updatedBy": "nik" }))
                 .unwrap();
-        assert!(!r.enabled);
+        assert_eq!((r.enabled, r.ai_enabled), (Some(false), None));
         assert_eq!(r.updated_by.as_deref(), Some("nik"));
-        assert!(serde_json::from_value::<SetFairplayRequest>(serde_json::json!({})).is_err());
+        let r: SetFairplayRequest =
+            serde_json::from_value(serde_json::json!({ "aiEnabled": false })).unwrap();
+        assert_eq!((r.enabled, r.ai_enabled), (None, Some(false)));
+        // `{}` parses; the route refuses it with 400 (neither switch named).
+        let r: SetFairplayRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!((r.enabled, r.ai_enabled), (None, None));
+        assert!(
+            serde_json::from_value::<SetFairplayRequest>(serde_json::json!({ "enabled": "no" }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_answer_carries_both_switches_and_the_latest_change() {
+        let t0: DateTime<Utc> = "2026-12-19T10:00:00Z".parse().unwrap();
+        let t1: DateTime<Utc> = "2026-12-19T11:00:00Z".parse().unwrap();
+        let main = FairplaySetting {
+            enabled: true,
+            updated_at: t0,
+            updated_by: Some("a".into()),
+        };
+        let ai = FairplaySetting {
+            enabled: false,
+            updated_at: t1,
+            updated_by: Some("b".into()),
+        };
+        let r = response(Some(main), Some(ai), Duration::from_millis(150));
+        assert!(r.enabled && !r.ai_enabled);
+        assert_eq!(
+            (r.updated_at, r.updated_by.as_deref()),
+            (Some(t1), Some("b"))
+        );
     }
 
     #[tokio::test]
@@ -280,5 +410,13 @@ mod tests {
         assert_eq!(row.updated_by.as_deref(), Some("admin"));
         set_setting(&mut c, true, None).await.unwrap();
         assert!(get_setting(&mut c).await.unwrap().unwrap().enabled);
+        // The AI switch is its own row: never set = none, and writing it leaves
+        // the main switch alone.
+        assert_eq!(get_ai_setting(&mut c).await.unwrap(), None);
+        set_ai_setting(&mut c, false, Some("admin")).await.unwrap();
+        assert!(!get_ai_setting(&mut c).await.unwrap().unwrap().enabled);
+        assert!(get_setting(&mut c).await.unwrap().unwrap().enabled);
+        let r = read_response(&mut c).await.unwrap();
+        assert!(r.enabled && !r.ai_enabled);
     }
 }

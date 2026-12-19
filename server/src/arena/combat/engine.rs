@@ -664,6 +664,22 @@ impl MatchInstance {
         self.fairplay.enabled()
     }
 
+    /// Switch AI-follows-fairplay for this match (the admin setting, read at
+    /// allocation). Does nothing while fairplay itself is off.
+    pub fn set_fairplay_ai_enabled(&mut self, enabled: bool) {
+        self.fairplay.set_ai_enabled(enabled);
+    }
+
+    pub fn fairplay_ai_enabled(&self) -> bool {
+        self.fairplay.ai_enabled()
+    }
+
+    /// This round's AI perception lag under AI-follows-fairplay (`None` = legacy
+    /// bot compensation).
+    pub fn bot_fairplay_lag(&self) -> Option<Duration> {
+        self.combat.bot_fairplay_lag
+    }
+
     /// This round's fairplay hold for `slot` (zero unless it is the faster human).
     pub fn fairplay_delay(&self, slot: usize) -> Duration {
         self.fairplay.delay_for(slot)
@@ -677,7 +693,22 @@ impl MatchInstance {
         let rtts: Vec<Duration> = (0..self.combat.fighters.len())
             .map(|slot| self.combat.slot_rtt(slot))
             .collect();
-        let decision = self.fairplay.start_round(&rtts, human_vs_human);
+        let humans = self.combat.expected_peers().min(rtts.len());
+        let is_bot_match = humans >= 1 && humans < rtts.len();
+        let decision = if is_bot_match {
+            let human_rtt = rtts[..humans].iter().copied().max().unwrap_or_default();
+            self.fairplay.start_bot_round(human_rtt)
+        } else {
+            self.fairplay.start_round(&rtts, human_vs_human)
+        };
+        self.combat.bot_fairplay_lag = match decision {
+            super::input_delay::RoundDecision::AiFollows(lag) => Some(lag),
+            _ => None,
+        };
+        for f in self.combat.fighters.iter_mut() {
+            f.bot_ai.seen.clear();
+        }
+        let rtts = if is_bot_match { rtts[..humans].to_vec() } else { rtts };
         if let Some(line) = super::input_delay::round_log_line(
             &self.combat.game_session_id,
             self.combat.round.saturating_add(1),
@@ -1550,8 +1581,8 @@ impl MatchInstance {
                     // Round 1 is a round start too: charge the first-use delays before
                     // anyone can act, or the opener is ungated exactly as round 2 was.
                     self.combat.charge_initial_cooldowns(now);
-                    self.combat.log_bot_latency_compensation();
                     self.start_fairplay_round();
+                    self.combat.log_bot_latency_compensation();
                     self.combat.phase = FlowState::StateTimeout;
                     self.combat.phase_entered = now;
                     self.last_heartbeat = now;
@@ -1796,8 +1827,8 @@ impl MatchInstance {
                             // That reset CLEARS the cooldown map, so the initial
                             // cooldowns have to be charged again for the new round.
                             self.combat.charge_initial_cooldowns(now);
-                            self.combat.log_bot_latency_compensation();
                             self.start_fairplay_round();
+                            self.combat.log_bot_latency_compensation();
                             self.combat.phase = FlowState::StateTimeout;
                             self.combat.phase_entered = now;
                             self.last_heartbeat = now;
@@ -8599,6 +8630,44 @@ pub(in crate::arena::combat) mod tests {
             m.set_slot_rtt(1, ms(150));
             drive_to_live(&mut m, 1, now);
             assert_eq!((m.fairplay_delay(0), m.fairplay_delay(1)), (ms(0), ms(0)));
+        }
+
+        fn live_bot(rtt: u64, main: bool, ai: bool) -> MatchInstance {
+            let now = Instant::now();
+            let mut m = MatchInstance::new(2, 1, vec![], now);
+            m.set_fairplay_enabled(main);
+            m.set_fairplay_ai_enabled(ai);
+            m.set_slot_rtt(0, ms(rtt));
+            drive_to_live(&mut m, 1, now);
+            m
+        }
+
+        #[test]
+        fn the_ai_follows_fairplay_with_the_human_rtt_capped() {
+            let m = live_bot(80, true, true);
+            assert_eq!(m.bot_fairplay_lag(), Some(ms(80)));
+            assert_eq!(m.combat.bot_latency_compensation(1, 0), ms(0), "replaced");
+            let m = live_bot(300, true, true);
+            assert_eq!(m.bot_fairplay_lag(), Some(ms(150)), "capped like the human case");
+            let m = live_bot(0, true, true);
+            assert_eq!(m.bot_fairplay_lag(), Some(ms(0)), "unknown RTT holds nothing");
+        }
+
+        /// AI switch off, or fairplay off: exactly today's compensation.
+        #[test]
+        fn with_either_switch_off_the_legacy_bot_compensation_applies() {
+            for (main, ai) in [(true, false), (false, true), (false, false)] {
+                let m = live_bot(300, main, ai);
+                assert_eq!(m.bot_fairplay_lag(), None, "main {main} ai {ai}");
+                assert_eq!(m.combat.bot_latency_compensation(1, 0), ms(300));
+                assert_eq!((m.fairplay_delay(0), m.fairplay_delay(1)), (ms(0), ms(0)));
+            }
+        }
+
+        #[test]
+        fn a_new_match_has_ai_fairplay_on() {
+            let (m, _) = inst(2);
+            assert!(m.fairplay_ai_enabled());
         }
 
         /// A match is on unless the registry switches it off (the DB default).

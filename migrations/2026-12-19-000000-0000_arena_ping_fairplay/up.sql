@@ -6,6 +6,11 @@
 -- reaction time wherever they live. No row = ON. Read once per match when the
 -- matchmaker allocates it; a change applies from the next match.
 --
+-- `fairplay_ai` (owner, 2026-12-19): AI follows fairplay. In a bot match the AI
+-- plays as a 0 ms player held by the human's RTT (same cap), replacing the
+-- legacy bot latency compensation. No row = ON. Does nothing while `fairplay`
+-- is off.
+--
 -- Only the website writes it, through the token-gated dev route
 -- `dev/v1/arena/fairplay`; `updated_by` is the admin's name as the website
 -- knows it, for the record.

@@ -32,6 +32,16 @@
 //!   preceded it matters more than its latency).
 //! - An unknown RTT (no sample yet, `Duration::ZERO`) turns the round off rather
 //!   than guessing.
+//!
+//! AI FOLLOWS FAIRPLAY (second switch, default on; nothing without the main one).
+//! In a bot match the AI is a 0 ms player against the human's RTT, so it gets
+//! `Δ = min(rtt_human, cap)`. The bot has no inbound frames to hold, so the hold
+//! is a perception lag instead: the bot decides on what the human was doing `Δ`
+//! ago (`resolve::bot_perceived_snapshot`). Reacting at `t` to the state at
+//! `t − Δ` is the same, for every reaction window, as deciding at `t` and having
+//! the guard, cast or swing applied at `t + Δ`. It REPLACES
+//! `MatchCombat::bot_latency_compensation` (which then returns zero); with this
+//! switch off, or the main switch off, that compensation runs exactly as before.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -84,6 +94,7 @@ pub fn is_exempt(user_data: &[u8]) -> bool {
 #[derive(Debug)]
 pub struct InputDelay {
     enabled: bool,
+    ai_enabled: bool,
     cap: Duration,
     delays: Vec<Duration>,
     queues: Vec<VecDeque<(Instant, Vec<u8>)>>,
@@ -100,6 +111,12 @@ pub enum RoundDecision {
     UnknownRtt,
     /// Delays per slot (one of them, the slowest, zero).
     Delays(Vec<Duration>),
+    /// A bot match with AI-follows-fairplay on: the AI's perception lag (zero when
+    /// the human's RTT is not known yet). Replaces the legacy compensation.
+    AiFollows(Duration),
+    /// A bot match where the AI does not follow fairplay (either switch off): the
+    /// legacy `bot_latency_compensation` applies.
+    AiLegacy,
 }
 
 impl InputDelay {
@@ -111,6 +128,7 @@ impl InputDelay {
     pub fn with_cap(capacity: usize, cap: Duration) -> Self {
         Self {
             enabled: true,
+            ai_enabled: true,
             cap,
             delays: vec![Duration::ZERO; capacity],
             queues: (0..capacity).map(|_| VecDeque::new()).collect(),
@@ -123,6 +141,27 @@ impl InputDelay {
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub fn set_ai_enabled(&mut self, enabled: bool) {
+        self.ai_enabled = enabled;
+    }
+
+    pub fn ai_enabled(&self) -> bool {
+        self.ai_enabled
+    }
+
+    /// A bot match's round start: does the AI follow fairplay, and with what lag?
+    /// Humans are never held in a bot match.
+    pub fn start_bot_round(&mut self, human_rtt: Duration) -> RoundDecision {
+        for v in self.delays.iter_mut() {
+            *v = Duration::ZERO;
+        }
+        if self.enabled && self.ai_enabled {
+            RoundDecision::AiFollows(human_rtt.min(self.cap))
+        } else {
+            RoundDecision::AiLegacy
+        }
     }
 
     pub fn cap(&self) -> Duration {
@@ -223,6 +262,19 @@ pub fn round_log_line(
             "fairplay: match {game_session_id} round {round} rtt {} → off (RTT not known yet)",
             rtt_part()
         )),
+        RoundDecision::AiLegacy => Some(format!(
+            "fairplay: match {game_session_id} round {round} vs AI rtt {} → AI fairplay off (legacy bot compensation)",
+            rtt_part()
+        )),
+        RoundDecision::AiFollows(lag) if lag.is_zero() => Some(format!(
+            "fairplay: match {game_session_id} round {round} vs AI rtt {} → AI waits 0ms (RTT not known yet)",
+            rtt_part()
+        )),
+        RoundDecision::AiFollows(lag) => Some(format!(
+            "fairplay: match {game_session_id} round {round} vs AI rtt {} → AI waits {}ms",
+            rtt_part(),
+            lag.as_millis()
+        )),
         RoundDecision::Delays(d) => {
             let held: Vec<String> = d
                 .iter()
@@ -322,6 +374,32 @@ mod tests {
         d.set_enabled(false);
         assert_eq!(d.start_round(&[ms(20), ms(150)], true), RoundDecision::Off);
         assert_eq!(d.delay_for(0), ms(0), "disabled holds nothing");
+    }
+
+    #[test]
+    fn the_ai_follows_with_the_human_rtt_capped_unless_a_switch_is_off() {
+        let mut d = InputDelay::with_cap(2, ms(150));
+        assert_eq!(d.start_bot_round(ms(80)), RoundDecision::AiFollows(ms(80)));
+        assert_eq!(
+            d.start_bot_round(ms(400)),
+            RoundDecision::AiFollows(ms(150))
+        );
+        assert_eq!(d.start_bot_round(ms(0)), RoundDecision::AiFollows(ms(0)));
+        assert_eq!(d.delay_for(0), ms(0), "the human is never held vs AI");
+        d.set_ai_enabled(false);
+        assert_eq!(d.start_bot_round(ms(80)), RoundDecision::AiLegacy);
+        d.set_ai_enabled(true);
+        d.set_enabled(false);
+        assert_eq!(
+            d.start_bot_round(ms(80)),
+            RoundDecision::AiLegacy,
+            "the AI switch does nothing with fairplay off"
+        );
+        let line = round_log_line("g", 1, &[ms(80)], &RoundDecision::AiFollows(ms(80))).unwrap();
+        assert_eq!(
+            line,
+            "fairplay: match g round 1 vs AI rtt a=80ms → AI waits 80ms"
+        );
     }
 
     #[test]

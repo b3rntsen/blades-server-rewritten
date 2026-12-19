@@ -1847,6 +1847,10 @@ pub struct BotAiState {
     pub last_snapshot: Option<BotOpponentSnapshot>,
     pub last_sampled_target_state: Option<BotObservedState>,
     pub pending_swing_factor: f32,
+    /// AI-follows-fairplay: what the opponent looked like on recent ticks, oldest
+    /// first, so the bot can decide on the state `MatchCombat::bot_fairplay_lag`
+    /// ago ([`crate::arena::combat::input_delay`]). Empty when not in use.
+    pub seen: std::collections::VecDeque<(Instant, BotOpponentSnapshot)>,
 }
 
 impl Default for BotAiState {
@@ -1858,6 +1862,7 @@ impl Default for BotAiState {
             last_snapshot: None,
             last_sampled_target_state: None,
             pending_swing_factor: 1.0,
+            seen: std::collections::VecDeque::new(),
         }
     }
 }
@@ -4955,6 +4960,11 @@ pub struct MatchCombat {
     /// Smoothed ENet RTT per fighter slot. Bot slots remain zero; human slots are
     /// updated by the match registry as packets arrive.
     pub slot_rtt: Vec<Duration>,
+    /// AI-follows-fairplay for this round ([`crate::arena::combat::input_delay`]):
+    /// `Some(lag)` — the bot decides on the opponent as it was `lag` ago and the
+    /// legacy [`Self::bot_latency_compensation`] is zero (replaced, never stacked);
+    /// `None` — the legacy compensation applies. Set at each round start.
+    pub bot_fairplay_lag: Option<Duration>,
     /// The round-end burst of a round-ending DEATH, decided but not yet on the wire —
     /// see [`PendingRoundEnd`]. `None` outside that ~216 ms window.
     pub round_end_pending: Option<PendingRoundEnd>,
@@ -5108,6 +5118,7 @@ impl MatchCombat {
             pending_echoes: Vec::new(),
             pending_impacts: Vec::new(),
             slot_rtt: vec![Duration::ZERO; capacity],
+            bot_fairplay_lag: None,
             round_end_pending: None,
         }
     }
@@ -5407,6 +5418,7 @@ impl MatchCombat {
             f.bot_swing_at = None;
             f.bot_ai.next_decision_at = None;
             f.bot_ai.last_snapshot = None;
+            f.bot_ai.seen.clear();
             f.bot_ai.last_sampled_target_state = None;
             f.bot_ai.pending_swing_factor = 1.0;
             f.reset_combo();
@@ -5499,10 +5511,18 @@ impl MatchCombat {
         if bot_slot < self.expected_peers || human_slot >= self.expected_peers {
             return Duration::ZERO;
         }
+        // AI-follows-fairplay replaces this compensation; it never stacks on it.
+        if self.bot_fairplay_lag.is_some() {
+            return Duration::ZERO;
+        }
         self.slot_rtt(human_slot).min(BOT_LATENCY_COMPENSATION_CAP)
     }
 
     pub fn log_bot_latency_compensation(&self) {
+        // Under AI-follows-fairplay the per-round fairplay line says what applies.
+        if self.bot_fairplay_lag.is_some() {
+            return;
+        }
         if self.expected_peers == 0 || self.expected_peers >= self.fighters.len() {
             return;
         }
