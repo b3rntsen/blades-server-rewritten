@@ -1967,12 +1967,15 @@ fn land_due_hits(combat: &mut MatchCombat, now: Instant) -> Vec<(usize, Vec<u8>)
             combo_count,
             h.due,
         );
-        // A connected OPTIMAL block on the target RESETS the attacker's combo (§4.2: a
-        // block breaks the chain — the next swing starts fresh at ×1.0) **and STUNS the
-        // attacker** (tracker #31).
+        // A connected OPTIMAL block on the target STUNS the attacker (tracker #31), and
+        // the stun is what breaks the chain: the client resets the combo in
+        // `ActorStaggeredState$$OnEnter@0x1fd52f0`, not on the block. A refused stun
+        // (Reckless Fury, paralysis — `Actor$$get_CanBeStaggered@0x1c5b9f4`) leaves the
+        // chain alone, and the hit advances it like any other (report #894).
         let blocked_high =
             resolved.blocked && resolved.flags & super::damage::flags::WAS_OPTIMAL_BLOCKING != 0;
-        if blocked_high {
+        let stun_lands = blocked_high && combat.fighters[h.sender].can_be_staggered(now);
+        if stun_lands {
             combat.fighters[h.sender].reset_combo();
         }
         // The attacker's FollowThrough (43) is due at this same instant and goes out
@@ -1982,9 +1985,11 @@ fn land_due_hits(combat: &mut MatchCombat, now: Instant) -> Vec<(usize, Vec<u8>)
         out.extend(drain_state_changes_for(combat, now, Some(h.sender)));
         out.extend(emit_damage(combat, h.sender, h.target, &resolved, h.due));
         // The hit connected, so the chain advances, blocked or negated alike (02 §4.1,
-        // X8). A swing that never landed (target dead, round over) does not reach here.
-        // An optimal block's stagger resets it again at once (R6).
-        if !blocked_high {
+        // X8; `CombatManager$$ApplyDamage@0x1bd2770` calls `IncrementCombo` for every
+        // landed Attack/WeaponManeuver at 0x1bd2a5c–0x1bd2a80). A swing that never
+        // landed (target dead, round over) does not reach here. An optimal block's
+        // stagger resets it again at once (R6) — only when that stagger lands.
+        if !stun_lands {
             combat.fighters[h.sender].increment_combo();
         }
         // AFTER the damage frame: retail fires `_causedStagger` from inside
@@ -21150,6 +21155,59 @@ mod report_31_high_block_stun {
             c.fighters.len(),
             "op51 Staggered goes to both viewers",
         );
+    }
+
+    /// Report #894: a high block resets the attacker's combo only through the
+    /// stagger it causes. `CombatManager$$ApplyDamage@0x1bd2770` calls the attacker's
+    /// `IncrementCombo` (vslot 182) for every landed Attack / WeaponManeuver
+    /// (0x1bd2a5c–0x1bd2a80), blocked or not, before the high-block stagger check;
+    /// the reset is `ActorStaggeredState$$OnEnter@0x1fd52f0` (vslot 183), which never
+    /// runs when the stagger is refused (`Actor$$get_CanBeStaggered@0x1c5b9f4`:
+    /// Reckless Fury 11 or Paralyzed 9).
+    ///
+    /// We reset on the optimal flag itself, so a Fury fighter swinging into a held
+    /// high guard was put back to a fresh ×1.0 hit on every swing, and the flat
+    /// block budget plus armour ate those to ~0 (prod: median 3.6 physical for a
+    /// Fury hit following a high-blocked one, against 176 for the rest).
+    #[test]
+    fn report_894_a_fury_attacker_keeps_its_combo_through_a_high_block() {
+        let now = Instant::now();
+        let mut c = combat(now, 2);
+        raise_guard(&mut c, 0, now, Duration::from_secs(2));
+        apply_reckless_fury(&mut c, 1, 1, now);
+
+        let (_, impact) = swing_and_land(&mut c, 1, 0, now);
+
+        assert_eq!(
+            c.fighters[0].block_phase(impact),
+            Some(BlockPhase::Optimal),
+            "precondition: the swing lands on a HIGH guard",
+        );
+        assert!(
+            !c.fighters[1].is_staggered(impact),
+            "precondition: Fury refuses the stun"
+        );
+        assert_eq!(
+            c.fighters[1].combo_count, 1,
+            "the landed hit advances the chain; no stagger, so nothing resets it",
+        );
+    }
+
+    /// The control for the test above: without Fury the same high block staggers
+    /// the attacker, and the stagger resets the chain.
+    #[test]
+    fn report_894_a_plain_attacker_high_blocked_loses_its_combo() {
+        let now = Instant::now();
+        let mut c = combat(now, 2);
+        raise_guard(&mut c, 0, now, Duration::from_secs(2));
+
+        let (_, impact) = swing_and_land(&mut c, 1, 0, now);
+
+        assert!(
+            c.fighters[1].is_staggered(impact),
+            "the attacker is stunned"
+        );
+        assert_eq!(c.fighters[1].combo_count, 0, "and its chain is broken");
     }
 
     /// The duration is shipped data: `PvpDefaultSettings.BASE_STAGGER_DURATION = 2.5`
