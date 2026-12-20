@@ -3161,6 +3161,12 @@ impl Fighter {
         secs * (1.0 - shorten).max(0.0)
     }
 
+    /// `Actor$$get_CanBeStaggered@0x1c5b9f4`: not under Reckless Fury (11) and not
+    /// Paralyzed (9) — plus not dead, which the client rejects for every status.
+    pub fn can_be_staggered(&self, now: Instant) -> bool {
+        !(self.has_reckless_fury(now) || self.is_paralyzed() || self.is_dead())
+    }
+
     pub fn apply_stagger_for(&mut self, now: Instant, secs: f32) -> bool {
         // Reckless Fury cannot be stunned. This is the guard whose absence let the
         // production stun in match fffe01ca land 2 s into a 5 s Fury.
@@ -3168,7 +3174,7 @@ impl Fighter {
         // Paralysis cannot be staggered either: `ActorParalyzedState$$CanTransitionTo
         // @0x1fd4c48` admits only Dead and EnemyNonLethal, so a stagger here used to
         // overwrite the Paralyzed state and end the lock early.
-        if self.has_reckless_fury(now) || self.is_paralyzed() || self.is_dead() {
+        if !self.can_be_staggered(now) {
             return false;
         }
         // A stagger on an already Staggered actor REPLACES the old one: the client
