@@ -536,6 +536,7 @@ async fn main() -> Result<()> {
             // Without it the victory card's gold / XP / trophies are wire-only and
             // vanish the moment the client re-syncs from REST.
             arena::arena_economy::install(db_pool.clone());
+            arena::fairplay_stats::install(db_pool.clone());
             // The match-end card builds the every-25th-fight weapon synchronously,
             // so it reads the nine weapons' durability from here, not the AppState.
             arena::arena_fight_gift::install_durability(&repair_data);
@@ -878,6 +879,7 @@ async fn main() -> Result<()> {
                     .service(arena::fight_ai::set_fight_ai_route)
                     .service(arena::hide_guffaw::get_hide_guffaw_route)
                     .service(arena::hide_guffaw::set_hide_guffaw_route)
+                    .service(arena::fairplay_stats::get_fairplay_stats_route)
                     .service(arena::ping_fairplay::get_fairplay_route)
                     .service(arena::ping_fairplay::set_fairplay_route)
                     .service(arena::weapon_gift_classes::get_weapon_gift_classes_route)

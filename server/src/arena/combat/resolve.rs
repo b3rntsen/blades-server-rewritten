@@ -4982,6 +4982,25 @@ fn emit_damage_with_outcome(
     };
     let block_physical = resolved.block_physical;
     let blocked = resolved.blocked;
+    // Fairplay telemetry: one direct, player-initiated hit (swing, spell,
+    // maneuver), landed or blocked. Ticks, echoes, traps and Revenge don't count.
+    if attacker_slot != target_slot
+        && matches!(
+            resolved.source,
+            super::state::DamageSource::Attack
+                | super::state::DamageSource::Spell
+                | super::state::DamageSource::WeaponManeuver
+                | super::state::DamageSource::ShieldManeuver
+        )
+    {
+        if blocked {
+            if let Some(t) = combat.round_tally.get_mut(target_slot) {
+                t[1] = t[1].saturating_add(1);
+            }
+        } else if let Some(t) = combat.round_tally.get_mut(attacker_slot) {
+            t[0] = t[0].saturating_add(1);
+        }
+    }
 
     let hp_before = combat.fighters[target_slot].health;
     // Health as the client holds it: the integer pool less any fractional damage

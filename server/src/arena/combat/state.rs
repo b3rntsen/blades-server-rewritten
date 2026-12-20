@@ -4965,6 +4965,13 @@ pub struct MatchCombat {
     /// legacy [`Self::bot_latency_compensation`] is zero (replaced, never stacked);
     /// `None` — the legacy compensation applies. Set at each round start.
     pub bot_fairplay_lag: Option<Duration>,
+    /// Fairplay telemetry for the round in progress, per slot: `[landed, blocked]`
+    /// — direct hits this slot landed unblocked, and incoming direct hits it
+    /// blocked (swings, spells and maneuvers; ticks, echoes and Revenge are not
+    /// counted). Reset
+    /// at each round start; read when the round is decided
+    /// ([`crate::arena::fairplay_stats`]).
+    pub round_tally: [[u32; 2]; 2],
     /// The round-end burst of a round-ending DEATH, decided but not yet on the wire —
     /// see [`PendingRoundEnd`]. `None` outside that ~216 ms window.
     pub round_end_pending: Option<PendingRoundEnd>,
@@ -5119,6 +5126,7 @@ impl MatchCombat {
             pending_impacts: Vec::new(),
             slot_rtt: vec![Duration::ZERO; capacity],
             bot_fairplay_lag: None,
+            round_tally: [[0; 2]; 2],
             round_end_pending: None,
         }
     }

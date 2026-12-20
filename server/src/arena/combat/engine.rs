@@ -566,6 +566,15 @@ pub struct MatchInstance {
     /// frames so both players get the same reaction window. Switched per match by
     /// the registry from the admin setting ([`crate::arena::ping_fairplay`]).
     fairplay: super::input_delay::InputDelay,
+    /// This round's fairplay decision, kept for its telemetry row
+    /// ([`crate::arena::fairplay_stats`]); taken when the round is decided.
+    fairplay_round: Option<crate::arena::fairplay_stats::RoundStart>,
+    /// Decided rounds (`combat.round_winners`) already turned into telemetry rows.
+    fairplay_rows_sent: usize,
+    /// Every telemetry row this match produced (tests read it; the live path only
+    /// queues them).
+    #[cfg(test)]
+    fairplay_rows: Vec<crate::arena::fairplay_stats::FairplayRoundRow>,
     /// The latest instant the engine has been driven at (c2s or tick). A held frame
     /// is applied at `max(its due time, this)`, so engine time never runs backwards
     /// when the other player's frame was handled in between.
@@ -650,6 +659,10 @@ impl MatchInstance {
             hides_guffaw: vec![false; capacity],
             guffaw_kill_switch: crate::global_shop::DISABLE_GUFFAW_EMOTE_638,
             fairplay: super::input_delay::InputDelay::new(capacity),
+            fairplay_round: None,
+            fairplay_rows_sent: 0,
+            #[cfg(test)]
+            fairplay_rows: Vec::new(),
             engine_clock: now,
         }
     }
@@ -705,6 +718,32 @@ impl MatchInstance {
             super::input_delay::RoundDecision::AiFollows(lag) => Some(lag),
             _ => None,
         };
+        // Telemetry: remember the decision; the row is written once the round is
+        // decided ([`Self::emit_fairplay_rows`]).
+        {
+            use crate::arena::fairplay_stats::{RoundKind, RoundStart};
+            let kind = if is_bot_match {
+                Some(RoundKind::Ai)
+            } else if human_vs_human {
+                Some(RoundKind::H2h)
+            } else {
+                None
+            };
+            self.fairplay_round = kind.map(|kind| RoundStart {
+                kind,
+                fairplay_on: self.fairplay.enabled(),
+                ai_fairplay_on: self.fairplay.ai_enabled(),
+                cap: self.fairplay.cap(),
+                rtts: rtts.clone(),
+                humans,
+                delays: match &decision {
+                    super::input_delay::RoundDecision::Delays(d) => d.clone(),
+                    _ => Vec::new(),
+                },
+                ai_lag: self.combat.bot_fairplay_lag,
+            });
+            self.combat.round_tally = [[0; 2]; 2];
+        }
         for f in self.combat.fighters.iter_mut() {
             f.bot_ai.seen.clear();
         }
@@ -1286,6 +1325,38 @@ impl MatchInstance {
         self.finish_by_concession(departed_slot, now, "peer departure")
     }
 
+    /// Fairplay telemetry: one row per newly decided round, queued for the
+    /// database ([`crate::arena::fairplay_stats::record`] — non-blocking; a failed
+    /// write only logs). `conceded` marks rounds awarded by a concession.
+    fn emit_fairplay_rows(&mut self, conceded: bool) {
+        while self.fairplay_rows_sent < self.combat.round_winners.len() {
+            let idx = self.fairplay_rows_sent;
+            self.fairplay_rows_sent += 1;
+            let Some(start) = self.fairplay_round.take() else {
+                continue;
+            };
+            let Some(row) = crate::arena::fairplay_stats::build_row(
+                &self.combat.game_session_id,
+                i16::try_from(idx + 1).unwrap_or(i16::MAX),
+                &start,
+                self.combat.round_winners[idx],
+                conceded,
+                self.combat.round_tally,
+            ) else {
+                continue;
+            };
+            #[cfg(test)]
+            self.fairplay_rows.push(row.clone());
+            crate::arena::fairplay_stats::record(row);
+        }
+    }
+
+    /// The telemetry rows this match produced so far.
+    #[cfg(test)]
+    pub(crate) fn fairplay_rows(&self) -> &[crate::arena::fairplay_stats::FairplayRoundRow] {
+        &self.fairplay_rows
+    }
+
     /// Finish a match because `loser_slot` conceded, while keeping the match alive
     /// long enough to deliver the complete terminal state walk to every peer that
     /// is still connected. Used both by the explicit op28 exit button and by an
@@ -1317,10 +1388,12 @@ impl MatchInstance {
 
         // The departure counts as the final round, won by the survivor. op48 is
         // cumulative, so it carries every completed round plus this one.
+        self.emit_fairplay_rows(false);
         self.combat.round_winners.push(Some(winner));
         if winner < self.combat.rounds_won.len() {
             self.combat.rounds_won[winner] += 1;
         }
+        self.emit_fairplay_rows(true);
 
         let round_results = self.combat.decided_round_results();
 
@@ -1384,6 +1457,9 @@ impl MatchInstance {
     /// a lapsed block, so for a player who stops sending input mid-swing this is the
     /// path that finishes the animation.
     pub fn on_tick(&mut self, connected: usize, now: Instant) -> Vec<(usize, Vec<u8>)> {
+        // Fairplay telemetry for any round decided since the last tick (a round can
+        // end inside `on_c2s` too); queued, never awaited.
+        self.emit_fairplay_rows(false);
         // Ping fairplay: apply every held frame that is due, each at its own due time
         // (clamped so engine time never runs backwards), before the tick resolves
         // hits — a guard due before a hit is read by that hit.
@@ -8711,6 +8787,95 @@ pub(in crate::arena::combat) mod tests {
                 t0 + ms(130) + super::super::super::resolve::FOLLOW_THROUGH_DELAY + ms(1),
             );
             assert!(m.fighter_health(1) < full, "and lands like any swing");
+        }
+
+        // -- Telemetry (`fairplay_stats`): one row per decided round --------------
+
+        #[test]
+        fn a_conceded_h2h_round_records_the_hold_the_hit_and_the_winner() {
+            use crate::arena::fairplay_stats::RoundKind;
+            let (mut m, t0) = live_pvp(20, 150, true);
+            // The slow slot's swing is applied on arrival and lands.
+            m.on_c2s(1, &[0x84, 0x36], t0);
+            m.on_tick(
+                2,
+                t0 + super::super::super::resolve::FOLLOW_THROUGH_DELAY + ms(1),
+            );
+            assert!(
+                m.fairplay_rows().is_empty(),
+                "nothing until the round is decided"
+            );
+            m.concede_by_departure(0, t0 + ms(900));
+            let rows = m.fairplay_rows();
+            assert_eq!(rows.len(), 1);
+            let r = &rows[0];
+            assert_eq!((r.kind, r.round, r.fairplay_on), (RoundKind::H2h, 1, true));
+            assert_eq!(r.rtt_ms, [Some(20), Some(150)]);
+            assert_eq!(
+                (r.delayed_slot, r.delay_ms, r.capped),
+                (Some(0), 130, false)
+            );
+            assert_eq!((r.winner_slot, r.conceded), (Some(1), true));
+            assert_eq!(r.hits, [0, 1], "slot b landed its swing");
+            assert_eq!(r.human, [true, true]);
+            // The match goes on to its end walk without another row.
+            m.on_tick(2, t0 + ms(2000));
+            assert_eq!(m.fairplay_rows().len(), 1);
+        }
+
+        #[test]
+        fn fairplay_off_and_capped_rounds_are_recorded_too() {
+            let (mut m, t0) = live_pvp(20, 150, false);
+            m.concede_by_departure(1, t0 + ms(10));
+            let r = &m.fairplay_rows()[0];
+            assert!(!r.fairplay_on);
+            assert_eq!(
+                (r.delayed_slot, r.delay_ms, r.winner_slot),
+                (None, 0, Some(0))
+            );
+            let (mut m, t0) = live_pvp(20, 400, true);
+            m.concede_by_departure(1, t0 + ms(10));
+            let r = &m.fairplay_rows()[0];
+            assert!(r.capped && r.fairplay_on);
+            assert_eq!(r.delay_ms, 150);
+        }
+
+        #[test]
+        fn a_timed_out_round_is_recorded_by_the_next_tick() {
+            let (mut m, t0) = live_pvp(60, 60, true);
+            m.on_tick(2, t0 + ROUND_TIMEOUT + ms(1));
+            m.on_tick(2, t0 + ROUND_TIMEOUT + ms(20));
+            let rows = m.fairplay_rows();
+            assert_eq!(rows.len(), 1);
+            let r = &rows[0];
+            assert!(!r.conceded && r.winner_slot.is_some());
+            assert_eq!(
+                (r.delayed_slot, r.delay_ms),
+                (None, 0),
+                "equal RTT holds nothing"
+            );
+        }
+
+        #[test]
+        fn a_bot_round_records_the_ai_lag_and_legacy_rounds_too() {
+            use crate::arena::fairplay_stats::RoundKind;
+            let mut m = live_bot(80, true, true);
+            let t = m.engine_clock;
+            m.concede_by_departure(0, t + ms(10));
+            let r = &m.fairplay_rows()[0];
+            assert_eq!(r.kind, RoundKind::Ai);
+            assert_eq!(r.human, [true, false]);
+            assert_eq!(r.rtt_ms, [Some(80), None]);
+            assert_eq!(
+                (r.delayed_slot, r.delay_ms, r.winner_slot),
+                (Some(1), 80, Some(1))
+            );
+            let mut m = live_bot(80, true, false);
+            let t = m.engine_clock;
+            m.concede_by_departure(0, t + ms(10));
+            let r = &m.fairplay_rows()[0];
+            assert!(r.fairplay_on && !r.ai_fairplay_on);
+            assert_eq!((r.delayed_slot, r.delay_ms), (None, 0));
         }
 
         /// The slow slot is never held: its swing commits on arrival as before.
