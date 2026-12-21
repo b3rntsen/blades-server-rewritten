@@ -298,6 +298,27 @@ pub fn destroy_items(
     }
 }
 
+/// Destroy stackable items (potions, materials) by template id and count — the
+/// `stackableItems` half of the client's `DestroyItemRequest` (report #906: a
+/// potion discarded on the chest-reward screen came back, because only the
+/// instanced `items` half was honoured). Takes at most what the backpack holds;
+/// an unknown template or a zero count is a no-op.
+pub fn destroy_stackables(
+    inv: &mut CompleteInventory,
+    stackables: &[(Uuid, u64)],
+    tracker: &mut InventoryChangeTracker,
+) {
+    for &(template, count) in stackables {
+        let take = count.min(inv.backpack.stackable_items.count(template));
+        if take == 0 {
+            continue;
+        }
+        if inv.backpack.stackable_items.remove(template, take).is_ok() {
+            tracker.modified_backpack.stackable_items.insert(template);
+        }
+    }
+}
+
 /// Apply equipment changes (`{slotId: itemId | null}`): equip moves an item from the
 /// backpack into the slot (returning any previously-equipped item to the backpack);
 /// `null` unequips the slot back to the backpack.
@@ -628,6 +649,31 @@ pub fn set_equipped_consumables(
 
 #[cfg(test)]
 mod tests {
+    /// Report #906: a potion discarded on the chest-reward screen came back.
+    #[test]
+    fn discarded_stackables_leave_the_backpack() {
+        use crate::user_data::{Backpack, Loadout, Treasury};
+        let mut inv = super::CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: Loadout::default(),
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        let potion = super::Uuid::from_u128(906);
+        let other = super::Uuid::from_u128(907);
+        inv.backpack.stackable_items.add(potion, 5);
+        let mut tr = super::InventoryChangeTracker::default();
+        super::destroy_stackables(&mut inv, &[(potion, 2), (other, 3)], &mut tr);
+        assert_eq!(inv.backpack.stackable_items.count(potion), 3);
+        assert!(tr.modified_backpack.stackable_items.contains(&potion));
+        assert!(!tr.modified_backpack.stackable_items.contains(&other), "absent template untouched");
+        // Asking for more than held destroys what is there, not an error.
+        super::destroy_stackables(&mut inv, &[(potion, 99)], &mut tr);
+        assert_eq!(inv.backpack.stackable_items.count(potion), 0);
+    }
+
     #[test]
     fn an_empty_profile_slot_is_served_without_an_itemid_like_retail() {
         let mut ch = CompleteCharacter::default();
