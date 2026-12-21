@@ -483,9 +483,36 @@ fn apply_inventory_upgrade(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DestroyRequest {
     #[serde(default)]
     items: Vec<Uuid>,
+    /// Stackables (potions, materials): `{templateId: count}`. The client's
+    /// `DestroyItemRequest` sends them apart from instanced `items` (report #906).
+    #[serde(default)]
+    stackable_items: serde_json::Value,
+}
+
+/// Read `stackableItems` in the wire's usual `{templateId: count}` shape, and
+/// defensively also as a list of `{templateId|id, count|quantity}` objects.
+/// Anything unreadable is skipped, never an error: a discard must not fail.
+fn parse_destroy_stackables(v: &serde_json::Value) -> Vec<(Uuid, u64)> {
+    let count_of = |x: &serde_json::Value| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64));
+    match v {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .filter_map(|(k, n)| Some((Uuid::parse_str(k).ok()?, count_of(n)?)))
+            .collect(),
+        serde_json::Value::Array(list) => list
+            .iter()
+            .filter_map(|e| {
+                let id = e.get("templateId").or_else(|| e.get("id"))?.as_str()?;
+                let n = e.get("count").or_else(|| e.get("quantity"))?;
+                Some((Uuid::parse_str(id).ok()?, count_of(n)?))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `POST /inventories/current/destroy` — destroy instanced backpack items.
@@ -501,7 +528,9 @@ pub async fn destroy_items(
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
     let character_id = path.into_inner();
-    let items = body.into_inner().items;
+    let body = body.into_inner();
+    let items = body.items;
+    let stackables = parse_destroy_stackables(&body.stackable_items);
     let mut conn = app_state.db_pool.get().await.unwrap();
 
     conn.transaction(move |mut conn| {
@@ -509,6 +538,7 @@ pub async fn destroy_items(
             let mut entry = load_owned(&mut conn, character_id, user_id).await?;
             let mut tracker = InventoryChangeTracker::default();
             character_ops::destroy_items(&mut entry.inventory.0, &items, &mut tracker);
+            character_ops::destroy_stackables(&mut entry.inventory.0, &stackables, &mut tracker);
             entry.inventory.0.backpack_version += 1;
             let inventory = entry.inventory.0.generate_client_update(&tracker);
             write_back(&mut conn, entry).await?;
@@ -1408,5 +1438,29 @@ mod tests {
                 "refusals must not look like server faults"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod destroy_request_tests_906 {
+    use super::*;
+
+    #[test]
+    fn the_stackable_half_of_a_discard_is_read() {
+        let potion = Uuid::parse_str("42d91529-c88b-4c5b-815b-b55508b4e7ef").unwrap();
+        let r: DestroyRequest = serde_json::from_value(serde_json::json!({
+            "items": [],
+            "stackableItems": { potion.to_string(): 2 }
+        }))
+        .unwrap();
+        assert_eq!(parse_destroy_stackables(&r.stackable_items), vec![(potion, 2)]);
+        let r: DestroyRequest = serde_json::from_value(serde_json::json!({
+            "stackableItems": [{ "templateId": potion.to_string(), "count": 1 }]
+        }))
+        .unwrap();
+        assert_eq!(parse_destroy_stackables(&r.stackable_items), vec![(potion, 1)]);
+        // The old body (instanced items only) still parses and destroys no stackable.
+        let r: DestroyRequest = serde_json::from_value(serde_json::json!({ "items": [] })).unwrap();
+        assert!(parse_destroy_stackables(&r.stackable_items).is_empty());
     }
 }
