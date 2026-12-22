@@ -17,6 +17,7 @@ pub mod cups_rule;
 pub mod debug_inject;
 pub mod enet_host;
 pub mod fair_play;
+pub mod fairplay_stats;
 pub mod fight_ai;
 pub mod gear_calc;
 pub mod hide_guffaw;
