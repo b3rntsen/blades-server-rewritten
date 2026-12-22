@@ -91,6 +91,7 @@ mod supporter_agents;
 mod testchar;
 mod town;
 mod town_construction;
+mod town_rules;
 mod util;
 mod wallet;
 mod xp_bank;

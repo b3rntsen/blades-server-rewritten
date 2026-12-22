@@ -375,6 +375,10 @@ enum CostError {
     TownLevelTooLow { need: u64, have: u64 },
     /// The town already holds `_buildingLimit` of this building's family.
     LimitReached,
+    /// The placement's sites are taken, or it runs past the group's last site.
+    SiteNotFree,
+    /// The site group does not offer this building type.
+    TypeNotAllowed,
 }
 
 impl CostError {
@@ -391,6 +395,13 @@ impl CostError {
                 BladeApiError::new(StatusCode::CONFLICT, TOWN_SERVICE_ID, 3)
             }
             CostError::LimitReached => BladeApiError::new(StatusCode::CONFLICT, TOWN_SERVICE_ID, 7),
+            // 400: a request the retail client never sends (town spec S5).
+            CostError::SiteNotFree => {
+                BladeApiError::new(StatusCode::BAD_REQUEST, TOWN_SERVICE_ID, 8)
+            }
+            CostError::TypeNotAllowed => {
+                BladeApiError::new(StatusCode::BAD_REQUEST, TOWN_SERVICE_ID, 9)
+            }
         }
     }
 }
@@ -699,6 +710,75 @@ fn restyle_cost(building_upgrades: &Value, type_id: Uuid, level: u64, style_id: 
         max_level: 0,
         prestige: 0,
     }
+}
+
+/// Refuse a placement the client would never offer (town spec S5): a type the
+/// site group does not allow (`_allowedBuildingTypes`), or sites
+/// `[start, start + lotSize)` that run past the group's last site or overlap a
+/// building standing in that segment, in any state.
+///
+/// A segment the rules table does not know is checked against its own
+/// `lotsCleared` length and its buildings only; a segment the town does not
+/// hold is left to [`insert_building`]'s 404. Retail never sent a placement
+/// this refuses: 35 of 35 captured placements with the town in view were on
+/// free sites, of an allowed type, inside the group.
+fn check_placement_site(
+    town: &Value,
+    segment_group_id: Uuid,
+    type_id: Uuid,
+    start_index: u64,
+) -> Result<(), CostError> {
+    let construction = crate::town_construction::data();
+    let lot = |t: Uuid| {
+        construction
+            .building(t)
+            .map(|b| b.lot_size)
+            .unwrap_or(1)
+            .max(1)
+    };
+    let Some(seg) = town
+        .get("districts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|d| d.get("segments")?.get(segment_group_id.to_string()))
+    else {
+        return Ok(());
+    };
+    let capacity = match crate::town_rules::data().site_group(segment_group_id) {
+        Some(group) => {
+            if !group.allowed_building_types.contains(&type_id) {
+                return Err(CostError::TypeNotAllowed);
+            }
+            Some(group.number_of_sites)
+        }
+        None => seg
+            .get("lotsCleared")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as u64),
+    };
+    let end = start_index + lot(type_id);
+    if capacity.is_some_and(|c| end > c) {
+        return Err(CostError::SiteNotFree);
+    }
+    let taken = seg
+        .get("buildings")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.values())
+        .any(|b| {
+            let s = b.get("startIndex").and_then(Value::as_u64).unwrap_or(0);
+            let t = b
+                .get("typeId")
+                .and_then(Value::as_str)
+                .and_then(|x| Uuid::parse_str(x).ok());
+            let e = s + t.map(lot).unwrap_or(1);
+            s < end && start_index < e
+        });
+    if taken {
+        return Err(CostError::SiteNotFree);
+    }
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1394,6 +1474,13 @@ pub async fn place_building(
             .map_err(|e| e.to_api())?;
 
             check_town_level(&cost, &town).map_err(|e| e.to_api())?;
+            check_placement_site(
+                &town,
+                req.segment_group_id,
+                req.building_type,
+                req.start_index,
+            )
+            .map_err(|e| e.to_api())?;
 
             let mut tracker = InventoryChangeTracker::default();
             charge_cost(
@@ -7423,5 +7510,120 @@ mod destroy_gems {
         );
         assert!(find_building(&t, Uuid::from_u128(2)).is_some());
         assert_eq!(inv.backpack_version, 1);
+    }
+}
+
+/// Town spec S5: a placement must be of a type its site group allows, and
+/// its sites must be inside the group and free.
+#[cfg(test)]
+mod placement_site {
+    use super::restyle_charge::{fixture, u};
+    use super::*;
+
+    const LOTS: &str = "d014c7af-0759-4927-9fb3-b48ecdc33695"; // 2 sites, shops + houses
+    const HALL_LOT: &str = "2a967439-6476-4974-940a-d6b1b7469eeb"; // 1 site, Town Hall only
+    const HOUSE_B: &str = "bfd7213e-b988-4237-8847-5e65e898f011"; // lot size 1
+    const FORGE: &str = "26fdb92f-a4df-4928-a97b-dee8699af605"; // lot size 2
+    const TOWN_HALL: &str = "a6a2de53-d65c-445a-8b55-d2a73c15b635";
+    const TIMBER: &str = "aa133662-053d-434e-8779-3f2a41d1271e";
+
+    fn town() -> Value {
+        serde_json::from_str(include_str!("../../deploy/static/default_town.json")).unwrap()
+    }
+
+    #[test]
+    fn free_sites_of_an_allowed_type_are_accepted() {
+        let t = town();
+        assert_eq!(check_placement_site(&t, u(LOTS), u(HOUSE_B), 0), Ok(()));
+        assert_eq!(check_placement_site(&t, u(LOTS), u(HOUSE_B), 1), Ok(()));
+        assert_eq!(check_placement_site(&t, u(LOTS), u(FORGE), 0), Ok(()));
+        assert_eq!(
+            check_placement_site(&t, u(HALL_LOT), u(TOWN_HALL), 0),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_type_the_group_does_not_offer_is_refused() {
+        let t = town();
+        assert_eq!(
+            check_placement_site(&t, u(HALL_LOT), u(HOUSE_B), 0),
+            Err(CostError::TypeNotAllowed)
+        );
+        assert_eq!(
+            check_placement_site(&t, u(LOTS), u(TOWN_HALL), 0),
+            Err(CostError::TypeNotAllowed)
+        );
+    }
+
+    #[test]
+    fn taken_sites_and_sites_past_the_end_are_refused() {
+        let mut t = town();
+        // A two-site Forge from site 1 runs past a two-site group.
+        assert_eq!(
+            check_placement_site(&t, u(LOTS), u(FORGE), 1),
+            Err(CostError::SiteNotFree)
+        );
+        insert_building(
+            &mut t,
+            u(LOTS),
+            Uuid::from_u128(7),
+            u(HOUSE_B),
+            u(TIMBER),
+            1,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            check_placement_site(&t, u(LOTS), u(HOUSE_B), 1),
+            Err(CostError::SiteNotFree),
+            "the house's own site"
+        );
+        assert_eq!(
+            check_placement_site(&t, u(LOTS), u(FORGE), 0),
+            Err(CostError::SiteNotFree),
+            "a Forge over sites 0-1 overlaps the house on 1"
+        );
+        assert_eq!(check_placement_site(&t, u(LOTS), u(HOUSE_B), 0), Ok(()));
+        // Errors map to the fork's 400 envelope.
+        assert_eq!(
+            actix_web::ResponseError::status_code(&CostError::SiteNotFree.to_api()),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    /// Every captured retail placement passes the type and fit checks (the
+    /// free-sites half needs the town as it stood, measured outside: 35 of
+    /// 35 with the town in view). Control: the same requests sent to the Town
+    /// Hall's group are refused unless they are the Town Hall.
+    #[test]
+    fn every_retail_placement_was_allowed_and_fits() {
+        let t = town();
+        let (mut n, mut refused_elsewhere) = (0, 0);
+        for o in fixture("town_ops.json") {
+            if o["op"] != "place" {
+                continue;
+            }
+            let r = &o["request"];
+            let ty = u(r["buildingType"].as_str().unwrap());
+            let seg = u(r["segmentGroupId"].as_str().unwrap());
+            let start = r["startIndex"].as_u64().unwrap();
+            // The default town has no buildings, so this checks type and fit.
+            assert_eq!(
+                check_placement_site(&t, seg, ty, start),
+                Ok(()),
+                "capture {}",
+                o["captureId"]
+            );
+            n += 1;
+            if ty != u(TOWN_HALL) {
+                refused_elsewhere += (check_placement_site(&t, u(HALL_LOT), ty, 0)
+                    == Err(CostError::TypeNotAllowed)) as u32;
+            }
+        }
+        assert_eq!(n, 33);
+        assert_eq!(refused_elsewhere, 32);
     }
 }
