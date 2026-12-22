@@ -4629,15 +4629,7 @@ struct EmittedDamage {
     poison_damage: f32,
 }
 
-/// Retail `Damage.IsPeriodic`: StatusEffect 4, AreaEffect 7, ContinuousSpell 8,
-/// ContinuousAttack 10 (combat-spec 01 D6).
-fn is_periodic_source(source: super::state::DamageSource) -> bool {
-    use super::state::DamageSource as DS;
-    matches!(
-        source,
-        DS::StatusEffect | DS::AreaEffect | DS::ContinuousSpell | DS::ContinuousAttack
-    )
-}
+use super::state::is_periodic_source;
 
 /// **Absorb Health / Stamina / Magicka** on the attacker, for one landed hit that
 /// dealt `health_dealt` post-mitigation Health damage. Returns the whole points paid
@@ -4828,6 +4820,8 @@ fn emit_damage_with_outcome(
             heal: 0.0,
             restore_magicka: 0.0,
             restore_cooldown_secs: 0.0,
+            restore_vfx_health: false,
+            restore_vfx_magicka: false,
         }
     };
     let health_of = |cs: &[(super::state::DamageType, f32)]| -> f32 {
@@ -4862,6 +4856,8 @@ fn emit_damage_with_outcome(
     neg.heal += non_dodge.heal;
     neg.restore_magicka += non_dodge.restore_magicka;
     neg.restore_cooldown_secs += non_dodge.restore_cooldown_secs;
+    neg.restore_vfx_health |= non_dodge.restore_vfx_health;
+    neg.restore_vfx_magicka |= non_dodge.restore_vfx_magicka;
     let total: f32 = components
         .iter()
         .filter(|(t, _)| super::damage::is_health_type(*t))
@@ -4899,8 +4895,8 @@ fn emit_damage_with_outcome(
     out.extend(restoration_vfx_frames(
         combat,
         target_slot,
-        neg.heal,
-        neg.restore_magicka,
+        neg.restore_vfx_health,
+        neg.restore_vfx_magicka,
     ));
     if neg.heal > 0.0 {
         let f = &mut combat.fighters[target_slot];
@@ -13057,11 +13053,13 @@ fn on_consume_consumable(
     // players: propId 4 is the drinker's first-person effect, propId 5 the
     // third-person one their opponent sees.
     //
-    // NOT retail wire behaviour, kept on purpose: in the decoded corpus no op78
-    // falls within 600 ms of any of the 58 health/magicka potion drinks. Retail's
-    // op78 health/magicka effects ride ABSORB heals (op50 + Absorb(17) in the same
-    // frame batch). The visual here answers a player report (#78) and is pending an
-    // owner call — see the arena consumables PR.
+    // NOT retail wire behaviour, kept on purpose: retail sends op78 only for a
+    // restoration payout (Absorb, Adrenaline / Renewing Dodge; see
+    // `restoration_vfx_frames`) — none of the 478 corpus drinks with no restorer cast
+    // within ±3 s is followed by one, for any potion. The visual here answers a player
+    // report (#78) and is pending an owner call — see the arena consumables PR. For
+    // the same reason no other potion (resistance, stamina) gets one: there is no
+    // retail frame to copy.
     if let Some(vfx) = potion_vfx_for_stat(&uuid) {
         let f = messages::player_play_vfx(obj, vfx.0, vfx.1);
         for slot in 0..combat.fighters.len() {
@@ -13109,19 +13107,28 @@ const MAGICKA_RESTORE_VFX: (&str, &str) = (
 ///
 /// Focusing Dodge refunds cooldowns, not a stat, and has no restoration pointers, so
 /// it stays silent; so does Ward, whose restoration factor is 0.
+///
+/// The corpus pins this as gmid 78's ONLY retail use: each of the 268 op78 frames in
+/// the 46 decoded sessions follows, within 3 s, an op38 Absorb, Adrenaline Dodge or
+/// Renewing Dodge cast by the same avatar (Adrenaline → health 139, Absorb → health
+/// 106, Renewing → magicka 23), and none of the 478 potion drinks with no such cast
+/// within ±3 s is followed by one.
+///
+/// When it plays is decided by the pool (see `NegationResult::restore_vfx_*`), not
+/// by the amount healed: `AbilityDoAbsorb$$NegateDamage@0x1e911f4` skips the effect
+/// for a periodic hit (a channel or continuous-attack tick) though it still heals,
+/// and `AbilityDoRestoringDodge$$OnDodge@0x1e989b4` plays it once per connected
+/// dodge even when the late-dodge curve paid 0.
 fn restoration_vfx_frames(
     combat: &MatchCombat,
     slot: usize,
-    heal: f32,
-    restore_magicka: f32,
+    health: bool,
+    magicka: bool,
 ) -> Vec<(usize, Vec<u8>)> {
     let obj = combat.fighters[slot].net_object_id;
     let mut out = Vec::new();
-    for (amount, vfx) in [
-        (heal, HEALTH_RESTORE_VFX),
-        (restore_magicka, MAGICKA_RESTORE_VFX),
-    ] {
-        if amount > 0.0 {
+    for (play, vfx) in [(health, HEALTH_RESTORE_VFX), (magicka, MAGICKA_RESTORE_VFX)] {
+        if play {
             let f = messages::player_play_vfx(obj, vfx.0, vfx.1);
             for viewer in 0..combat.fighters.len() {
                 out.push((viewer, f.clone()));
@@ -28359,6 +28366,98 @@ mod restoration_vfx_tests {
             let out = emit_damage(&mut c, 0, 1, &sword_hit(20.0), now);
             assert!(op78s(&out).is_empty(), "{name}: no stat restored, no op78");
         }
+    }
+
+    /// `AbilityDoAbsorb$$NegateDamage@0x1e911f4`: `PlayVfx` only when
+    /// `!IsPeriodic(source)`. A channel tick an Absorb eats heals the caster but plays
+    /// nothing — before, every 0.1 s tick of a Fire Spray against an Absorb sent the
+    /// health pair again. Control: the same hit as a one-shot Spell plays it.
+    #[test]
+    fn an_absorb_eating_a_periodic_tick_heals_without_the_visual() {
+        let now = Instant::now();
+        for (source, want_vfx) in [
+            (DamageSource::ContinuousSpell, false),
+            (DamageSource::ContinuousAttack, false),
+            (DamageSource::Spell, true),
+        ] {
+            let mut c = combat2(now);
+            c.fighters[1].health = c.fighters[1].max_health / 2;
+            let before = c.fighters[1].health;
+            c.fighters[1].negation_pools.push(pool(
+                DamageNegationSource::Absorb,
+                100.0,
+                1.0,
+                (0.0, 0.0, 0.0),
+                now,
+            ));
+            let mut hit = sword_hit(20.0);
+            hit.source = source;
+            let out = emit_damage(&mut c, 0, 1, &hit, now);
+            assert!(
+                c.fighters[1].health > before,
+                "{source:?}: the Absorb still heals ({before} -> {})",
+                c.fighters[1].health
+            );
+            assert_eq!(
+                !op78s(&out).is_empty(),
+                want_vfx,
+                "{source:?}: restoration visual expected = {want_vfx}"
+            );
+        }
+    }
+
+    /// `AbilityDoRestoringDodge$$OnDodge@0x1e989b4` calls `RestoreStat` and then
+    /// `PlayVfx` unconditionally: a dodge that connects after the payout curve has
+    /// fallen to 0 restores nothing but still shows the effect.
+    #[test]
+    fn a_restoring_dodge_past_its_payout_curve_still_plays_the_visual() {
+        let now = Instant::now();
+        for (restore, want) in [
+            ((40.0, 0.0, 0.0), HEALTH_RESTORE_VFX),
+            ((0.0, 40.0, 0.0), MAGICKA_RESTORE_VFX),
+        ] {
+            let mut c = combat2(now);
+            c.fighters[1].health = c.fighters[1].max_health / 2;
+            c.fighters[1].loadout.fortify_healing = 0.0;
+            let mut p = pool(DamageNegationSource::Dodge, 100.0, 0.0, restore, now);
+            // 1.5 s into the dodge: `dodge_payout_factor` is 0 from 1 s on.
+            p.dodge_started_at = Some(now - Duration::from_millis(1500));
+            assert_eq!(super::super::state::dodge_payout_factor(1.5), 0.0);
+            c.fighters[1].negation_pools.push(p);
+            let (hp, mp) = (c.fighters[1].health, c.fighters[1].magicka);
+            let out = emit_damage(&mut c, 0, 1, &sword_hit(20.0), now);
+            assert_eq!(
+                (c.fighters[1].health, c.fighters[1].magicka),
+                (hp, mp),
+                "nothing paid"
+            );
+            let vfx = op78s(&out);
+            assert_eq!(vfx.len(), 2, "{vfx:?}");
+            assert!(vfx.iter().all(|(_, _, f, t)| f == want.0 && t == want.1));
+        }
+    }
+
+    /// `_hasRestored`: one restoration (and one visual) per dodge, however many hits
+    /// it eats. The second hit inside the same dodge window sends no op78.
+    #[test]
+    fn a_restoring_dodge_plays_its_visual_once() {
+        let now = Instant::now();
+        let mut c = combat2(now);
+        c.fighters[1].health = c.fighters[1].max_health / 2;
+        c.fighters[1].negation_pools.push(pool(
+            DamageNegationSource::Dodge,
+            1000.0,
+            0.0,
+            (40.0, 0.0, 0.0),
+            now,
+        ));
+        let first = emit_damage(&mut c, 0, 1, &sword_hit(20.0), now);
+        let second = emit_damage(&mut c, 0, 1, &sword_hit(20.0), now);
+        assert_eq!(op78s(&first).len(), 2, "first hit pays and plays");
+        assert!(
+            op78s(&second).is_empty(),
+            "second hit in the same dodge: no op78"
+        );
     }
 }
 
