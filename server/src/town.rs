@@ -1494,7 +1494,6 @@ fn insert_building(
 #[serde(rename_all = "camelCase")]
 struct DestroyRequest {
     #[serde(default)]
-    #[allow(dead_code)]
     gems_payment: bool,
 }
 
@@ -1505,11 +1504,12 @@ pub async fn destroy_building(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
-    _body: Json<DestroyRequest>,
+    body: Json<DestroyRequest>,
 ) -> Result<Json<Value>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
     let (character_id, building_id) = path.into_inner();
+    let gems_payment = body.into_inner().gems_payment;
     let app_state_clone = app_state.clone();
     let mut conn = app_state.db_pool.get().await?;
 
@@ -1524,6 +1524,7 @@ pub async fn destroy_building(
                 building_id,
                 &app_state_clone.building_upgrades,
                 draw_refund_fraction(),
+                gems_payment,
                 &mut entry.wallet.0,
                 &mut entry.inventory.0,
                 &mut tracker,
@@ -1757,8 +1758,11 @@ fn destruction_refund(building_upgrades: &Value, type_id: Uuid, fraction: f64) -
 /// `refund_fraction`. 404 for a building the town does not hold, 400 (nothing
 /// removed, nothing debited, nothing refunded) when the wallet cannot cover it.
 ///
-/// Always gold. The request's `gemsPayment` is not honoured here: all captured
-/// destroys sent `false`, so what a gem-paid destroy would cost is unmeasured.
+/// `gems_payment` is honoured the way place / upgrade / restyle honour it
+/// ([`charge_cost`]): the gold held is used and only the shortfall is billed in
+/// gems (town spec S4). No gem-paid destroy was ever captured, so this is the
+/// client's one resource check applied to the destruction gold, not a
+/// measurement; before, BUY on the missing-gold dialog got a 400.
 ///
 /// Town XP is left alone and so are the site's `lotsCleared` flags: retail's 23
 /// captured destroys moved the town's experience by exactly zero, and a site
@@ -1768,32 +1772,30 @@ fn charge_destruction(
     building_id: Uuid,
     building_upgrades: &Value,
     refund_fraction: f64,
+    gems_payment: bool,
     wallet: &mut CompleteWallet,
     inventory: &mut CompleteInventory,
     tracker: &mut InventoryChangeTracker,
 ) -> Result<u64, BladeApiError> {
-    let type_id = read_building_facts(town, building_id).map(|(t, _, _)| t);
-    let gold = type_id.map(|t| destruction_cost(town, t)).unwrap_or(0);
-    if wallet.balance(GOLD) < gold {
-        return Err(BladeApiError::new(
-            StatusCode::BAD_REQUEST,
-            TOWN_SERVICE_ID,
-            4,
-        ));
-    }
-    if !remove_building(town, building_id) {
+    let Some((type_id, _, _)) = read_building_facts(town, building_id) else {
         return Err(BladeApiError::new(
             StatusCode::NOT_FOUND,
             TOWN_SERVICE_ID,
             1,
         ));
-    }
-    wallet
-        .debit(GOLD, gold)
-        .map_err(BladeApiError::from_economy)?;
-    let refund = type_id
-        .map(|t| destruction_refund(building_upgrades, t, refund_fraction))
-        .unwrap_or_default();
+    };
+    let gold = destruction_cost(town, type_id);
+    let cost = LevelCost {
+        gold,
+        construction_time_ms: 0,
+        materials: vec![],
+        require_town_level: 0,
+        max_level: 0,
+        prestige: 0,
+    };
+    charge_cost(&cost, gems_payment, wallet, inventory, tracker)?;
+    remove_building(town, building_id);
+    let refund = destruction_refund(building_upgrades, type_id, refund_fraction);
     credit_materials(inventory, &refund, tracker);
     Ok(gold)
 }
@@ -5418,6 +5420,7 @@ mod construction_rules {
                 id(0, 0),
                 &table,
                 0.1,
+                false,
                 &mut wallet,
                 &mut inv,
                 &mut tracker
@@ -5433,6 +5436,7 @@ mod construction_rules {
                 id(1, 0),
                 &table,
                 0.1,
+                false,
                 &mut wallet,
                 &mut inv,
                 &mut tracker
@@ -5451,6 +5455,7 @@ mod construction_rules {
                 id(1, 0),
                 &table,
                 0.1,
+                false,
                 &mut wallet,
                 &mut inv,
                 &mut tracker
@@ -5471,6 +5476,7 @@ mod construction_rules {
                 id(1, 0),
                 &table,
                 0.1,
+                false,
                 &mut wallet,
                 &mut inv,
                 &mut tracker
@@ -7211,6 +7217,7 @@ mod destroy_refund {
                 Uuid::from_u128(2),
                 &bu,
                 0.15,
+                false,
                 &mut wallet,
                 &mut inv,
                 &mut tracker
@@ -7227,6 +7234,7 @@ mod destroy_refund {
                 Uuid::from_u128(2),
                 &bu,
                 0.149,
+                false,
                 &mut wallet,
                 &mut inv,
                 &mut tracker
@@ -7266,5 +7274,154 @@ mod destroy_refund {
             let f = draw_refund_fraction();
             assert!((DESTRUCTION_REFUND_MIN..DESTRUCTION_REFUND_MAX).contains(&f));
         }
+    }
+}
+
+/// Town spec S4: a destroy honours `gemsPayment` with the same shortfall rule
+/// as place / upgrade / restyle.
+#[cfg(test)]
+mod destroy_gems {
+    use super::restyle_charge::{shipped_upgrades, u};
+    use super::*;
+
+    const HOUSE_B: &str = "bfd7213e-b988-4237-8847-5e65e898f011";
+    const TIMBER: &str = "aa133662-053d-434e-8779-3f2a41d1271e";
+
+    fn two_houses() -> Value {
+        let seg = Uuid::from_u128(1);
+        let mut t = json!({"districts": [{"id": Uuid::from_u128(9).to_string(),
+            "segments": {seg.to_string(): {"id": seg.to_string(), "lotsCleared": [true, true]}}}]});
+        for (i, start) in [(2u128, 0u64), (3, 1)] {
+            insert_building(
+                &mut t,
+                seg,
+                Uuid::from_u128(i),
+                u(HOUSE_B),
+                u(TIMBER),
+                start,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+        }
+        t
+    }
+
+    fn inventory() -> CompleteInventory {
+        CompleteInventory {
+            backpack: Default::default(),
+            loadout: Default::default(),
+            treasury: Default::default(),
+            overflow_treasury: Default::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        }
+    }
+
+    /// 89 gold to tear down one of two houses, 50 held: with gems the 50 are
+    /// spent and the 39 missing are bought (ceil(39 × 0.015) = 1 gem); without
+    /// gems the same destroy is refused and nothing moves (the control).
+    #[test]
+    fn a_gem_paid_destroy_buys_only_the_missing_gold() {
+        let bu = shipped_upgrades();
+        let mut inv = inventory();
+        let mut tracker = InventoryChangeTracker::default();
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(GOLD, 50);
+        wallet.credit(GEMS, 10);
+
+        let mut t = two_houses();
+        assert!(
+            charge_destruction(
+                &mut t,
+                Uuid::from_u128(2),
+                &bu,
+                0.1,
+                false,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .is_err(),
+            "control: without gems, 50 gold cannot pay 89"
+        );
+        assert!(find_building(&t, Uuid::from_u128(2)).is_some());
+        assert_eq!((wallet.balance(GOLD), wallet.balance(GEMS)), (50, 10));
+
+        assert_eq!(
+            charge_destruction(
+                &mut t,
+                Uuid::from_u128(2),
+                &bu,
+                0.1,
+                true,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .unwrap(),
+            89
+        );
+        assert!(find_building(&t, Uuid::from_u128(2)).is_none());
+        assert_eq!(wallet.balance(GOLD), 0);
+        assert_eq!(wallet.balance(GEMS), 9);
+        // The refund still lands.
+        assert!(!destruction_refund(&bu, u(HOUSE_B), 0.1).is_empty());
+        assert!(
+            inv.backpack
+                .stackable_items
+                .count(destruction_refund(&bu, u(HOUSE_B), 0.1)[0].0)
+                > 0
+        );
+    }
+
+    /// Plenty of gold: gemsPayment changes nothing, no gem is spent.
+    #[test]
+    fn a_gem_paid_destroy_with_the_gold_held_spends_no_gems() {
+        let bu = shipped_upgrades();
+        let mut inv = inventory();
+        let mut tracker = InventoryChangeTracker::default();
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(GOLD, 1000);
+        wallet.credit(GEMS, 10);
+        let mut t = two_houses();
+        charge_destruction(
+            &mut t,
+            Uuid::from_u128(3),
+            &bu,
+            0.1,
+            true,
+            &mut wallet,
+            &mut inv,
+            &mut tracker,
+        )
+        .unwrap();
+        assert_eq!((wallet.balance(GOLD), wallet.balance(GEMS)), (911, 10));
+    }
+
+    /// Short of gems too: refused, nothing removed, debited or refunded.
+    #[test]
+    fn a_gem_paid_destroy_short_of_gems_moves_nothing() {
+        let bu = shipped_upgrades();
+        let mut inv = inventory();
+        let mut tracker = InventoryChangeTracker::default();
+        let mut wallet = CompleteWallet::default();
+        let mut t = two_houses();
+        assert!(
+            charge_destruction(
+                &mut t,
+                Uuid::from_u128(2),
+                &bu,
+                0.1,
+                true,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .is_err()
+        );
+        assert!(find_building(&t, Uuid::from_u128(2)).is_some());
+        assert_eq!(inv.backpack_version, 1);
     }
 }
