@@ -1125,18 +1125,20 @@ pub fn player_maneuver_state_change(
 /// ```text
 ///   {0:Int avatarObj · 1:Byte 56 Avatar · 2:Byte 1 Authority · 3:Byte 78
 ///    · 4:String firstPersonVfx · 5:String thirdPersonVfx
-///    · 6:Byte 1 · 7:Byte 1 · 8:Byte 2}
+///    · 6:Int 1 · 7:Int 1 · 8:Int 2}
 /// ```
 ///
 /// propId 4 is what the acting player sees and propId 5 what everyone else sees —
 /// the game ships a first- and third-person variant of each effect and names both
 /// in one message.
 ///
-/// **Every one of the 284 captured frames is a potion effect**, health or magicka.
-/// So this is the drink visual, and the "missing visual effects" line on the
-/// public issues list is at least partly this message never being sent: gmid 78
-/// existed in the opcode enum with nothing behind it, exactly as gmid 58 did
-/// before the shield-bash fix.
+/// **Retail sends it only for a restoration payout**, never for a drink. The
+/// uuids are the Regen health / magicka pair the potions also use, which first
+/// read as "the drink visual", but every one of the 268 frames in the 46 decoded
+/// sessions follows an Absorb, Adrenaline Dodge or Renewing Dodge cast by the same
+/// avatar, and no potion drink without such a cast nearby is followed by one
+/// (see `resolve::restoration_vfx_frames`). Our post-drink op78 is a deliberate
+/// non-retail addition (#78).
 ///
 /// Weapon glow is NOT this message — it does not appear in the corpus at all, and
 /// is most likely client-side from the item's enchantment. Do not extend this to
@@ -1154,10 +1156,13 @@ pub fn player_play_vfx(
         .string(4, first_person_vfx)
         .string(5, third_person_vfx)
         // 1 / 1 / 2 in all 284 frames. Constant, so carried as constants rather
-        // than modelled as fields whose meaning we would be guessing at.
-        .byte(6, 1)
-        .byte(7, 1)
-        .byte(8, 2);
+        // than modelled as fields whose meaning we would be guessing at. They are
+        // the two `AbilityVFXTarget`s and the `AbilityVFXAnchor`, and retail writes
+        // them as 4-byte Ints (type nibble 0), not Bytes: s293 #1958815, pinned by
+        // `player_play_vfx_matches_capture`.
+        .int(6, 1)
+        .int(7, 1)
+        .int(8, 2);
     frame(MSGTYPE_USERMESSAGE, w.finish())
 }
 
@@ -4080,6 +4085,29 @@ mod tests {
         );
         assert_eq!(user_message_gmid(&got), Some(64));
         assert_eq!(retail_channel(&got), 0, "op64 rides ENet channel 0");
+    }
+
+    /// **Byte-differential**: op78 `PlayerPlayVFX` vs s293 #1958815, the health
+    /// restoration pair an Absorb (op38 `4e760726…`) paid out on avatar 66.
+    #[test]
+    fn player_play_vfx_matches_capture() {
+        let want = unhex(
+            "be3608ff017077aa0000420000003801\
+4e240037313339366163642d316361612d343134622d613234392d353765333565316536396236\
+240030666566306566652d353762352d343663312d383134612d343732313131303361363733\
+010000000100000002000000",
+        );
+        let got = player_play_vfx(
+            66,
+            "71396acd-1caa-414b-a249-57e35e1e69b6",
+            "0fef0efe-57b5-46c1-814a-47211103a673",
+        );
+        assert_eq!(
+            hex_of(&got),
+            hex_of(&want),
+            "op78 must be byte-identical to the capture"
+        );
+        assert_eq!(user_message_gmid(&got), Some(78));
     }
 
     fn hex_of(b: &[u8]) -> String {

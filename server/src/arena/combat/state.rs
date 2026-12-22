@@ -4592,6 +4592,8 @@ impl Fighter {
                 heal: 0.0,
                 restore_magicka: 0.0,
                 restore_cooldown_secs: 0.0,
+                restore_vfx_health: false,
+                restore_vfx_magicka: false,
             };
         }
         let stat_drains_eligible = include_dodge
@@ -4615,11 +4617,18 @@ impl Fighter {
                 heal: 0.0,
                 restore_magicka: 0.0,
                 restore_cooldown_secs: 0.0,
+                restore_vfx_health: false,
+                restore_vfx_magicka: false,
             };
         }
         let mut heal = 0.0;
         let mut restore_magicka = 0.0;
         let mut restore_cooldown_secs = 0.0;
+        let mut restore_vfx_health = false;
+        let mut restore_vfx_magicka = false;
+        // `AbilityDoAbsorb$$NegateDamage@0x1e911f4` heals on every hit it eats but
+        // plays its `_restorationPointers` only when `!Damage.IsPeriodic(source)`.
+        let periodic = is_periodic_source(source);
         let mut absorbed = false;
         let mut spellbreaker_broke = false;
         let fortify_healing = self.loadout.fortify_healing.max(0.0);
@@ -4743,6 +4752,11 @@ impl Fighter {
                     }
                     restore_magicka += m * dodge_factor;
                     restore_cooldown_secs += c * dodge_factor;
+                    // `OnDodge` plays `_restorationPointers` right after `RestoreStat`,
+                    // whatever the curve paid — even 0 — once per dodge (`_hasRestored`).
+                    // The flag rides the ability's restored stat, not the scaled amount.
+                    restore_vfx_health |= h > 0.0;
+                    restore_vfx_magicka |= m > 0.0;
                 }
             } else {
                 // Drain this pool across the eligible health components (in order).
@@ -4757,6 +4771,9 @@ impl Fighter {
                     *v -= eaten;
                     pool.remaining -= eaten;
                     heal += eaten * pool.restoration_factor;
+                    // Absorb is the only non-dodge pool that heals back (Ward and the
+                    // storm armors carry a restoration factor of 0).
+                    restore_vfx_health |= eaten > 0.0 && pool.restoration_factor > 0.0 && !periodic;
                     if eaten > 0.0 {
                         // This pool connected: pay its one-off restoration and disarm it
                         // so a multi-component hit cannot pay it several times.
@@ -4764,6 +4781,8 @@ impl Fighter {
                         heal += h * dodge_factor;
                         restore_magicka += m * dodge_factor;
                         restore_cooldown_secs += c * dodge_factor;
+                        restore_vfx_health |= h > 0.0;
+                        restore_vfx_magicka |= m > 0.0;
                     }
                 }
             }
@@ -4803,6 +4822,8 @@ impl Fighter {
             heal,
             restore_magicka,
             restore_cooldown_secs,
+            restore_vfx_health,
+            restore_vfx_magicka,
         }
     }
 
@@ -4858,6 +4879,11 @@ pub struct NegationResult {
     /// Seconds to take off the dodger's own cooldowns
     /// (Focusing Dodge's `_maximumCooldownReduction`).
     pub restore_cooldown_secs: f32,
+    /// Play the Health restoration effect (op78, the `VFX_ALCH_Regen_Health` pair):
+    /// an Absorb ate a non-periodic hit, or Adrenaline Dodge connected.
+    pub restore_vfx_health: bool,
+    /// Play the Magicka restoration effect: Renewing Dodge connected.
+    pub restore_vfx_magicka: bool,
 }
 
 /// Retail `Damage$$IsBlockable@0x1bd4cc8`: sources 1, 2, 3, 8, 9, 10, 11 (mask `0x90e`
@@ -4872,6 +4898,18 @@ pub fn is_dodgeable_source(source: DamageSource) -> bool {
             | DamageSource::EchoWeapon
             | DamageSource::ContinuousAttack
             | DamageSource::ShieldManeuver
+    )
+}
+
+/// Retail `Damage$$IsPeriodic@0x1bd4d2c`: StatusEffect 4, AreaEffect 7,
+/// ContinuousSpell 8, ContinuousAttack 10 (combat-spec 01 D6).
+pub fn is_periodic_source(source: DamageSource) -> bool {
+    matches!(
+        source,
+        DamageSource::StatusEffect
+            | DamageSource::AreaEffect
+            | DamageSource::ContinuousSpell
+            | DamageSource::ContinuousAttack
     )
 }
 
