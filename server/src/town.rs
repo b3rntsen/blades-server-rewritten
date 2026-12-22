@@ -1486,8 +1486,8 @@ fn insert_building(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 4. DESTROY — remove a building; refund nothing (retail doesn't), charge
-//    the APK's destruction gold (see `charge_destruction`).
+// 4. DESTROY — remove a building, charge the APK's destruction gold and give
+//    back a share of its construction materials (see `charge_destruction`).
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize, Debug, Default)]
@@ -1518,9 +1518,17 @@ pub async fn destroy_building(
             let mut entry = load_town_economy(&mut conn, character_id, user_id).await?;
             let mut town = take_town(&mut entry.town, &mut entry.server_state.0, &app_state_clone)?;
 
-            charge_destruction(&mut town, building_id, &mut entry.wallet.0)?;
+            let mut tracker = InventoryChangeTracker::default();
+            charge_destruction(
+                &mut town,
+                building_id,
+                &app_state_clone.building_upgrades,
+                draw_refund_fraction(),
+                &mut entry.wallet.0,
+                &mut entry.inventory.0,
+                &mut tracker,
+            )?;
 
-            let tracker = InventoryChangeTracker::default();
             let inventory = entry.inventory.0.generate_client_update(&tracker);
             let wallet = entry.wallet.0.clone();
 
@@ -1693,9 +1701,61 @@ fn apply_building_style(town: &mut Value, building_id: Uuid, style_id: Uuid) -> 
     true
 }
 
+/// `_destructionIngredientsRefundMin` / `…Max` of the client's
+/// `BuildingConstructionDataList` (town spec 4.1): a destroy gives back this
+/// share of the building's construction materials.
+const DESTRUCTION_REFUND_MIN: f64 = 0.05;
+const DESTRUCTION_REFUND_MAX: f64 = 0.15;
+
+/// One destroy's refund share, uniform in `[MIN, MAX)`. One draw per destroy,
+/// shared by every material (see [`destruction_refund`]).
+fn draw_refund_fraction() -> f64 {
+    DESTRUCTION_REFUND_MIN
+        + (DESTRUCTION_REFUND_MAX - DESTRUCTION_REFUND_MIN) * rand::random::<f64>()
+}
+
+/// What destroying a `type_id` gives back at refund share `fraction`:
+/// `ceil(q × fraction)` of each of its LEVEL-0 `buildInputs` — whatever level
+/// it reached and whatever style it wears.
+///
+/// Measured, town spec S3 (`town_refunds.json`, 26 clean retail destroys, all
+/// players — 23 level-0 House B, 2 level-2 House C, 1 level-2 House A): every
+/// destroy is reproduced by one shared fraction in [0.05, 0.15] over the
+/// level-0 build inputs, rounded up. The alternatives fail: the level's own
+/// inputs (672 lumber at a level-2 house) would give back tens, retail gave
+/// 2-4; adding the style inputs with ceil refunds a Castle house's bronze and
+/// iron, which retail never listed; rounding to nearest or down cannot make
+/// 4 / 3 / 3 out of 24 / 20 / 15. One other rule also fits all 26 —
+/// build + style inputs, rounded to nearest, an independent draw per
+/// material — but it is ~27 nats less likely on the same data (a shared
+/// draw explains why the three amounts always rise and fall together).
+/// Which of the two retail used is not provable from the corpus.
+fn destruction_refund(building_upgrades: &Value, type_id: Uuid, fraction: f64) -> Vec<(Uuid, u64)> {
+    let mut out: Vec<(Uuid, u64)> = building_upgrades
+        .get("buildings")
+        .and_then(|b| b.get(type_id.to_string()))
+        .and_then(|b| b.get("levels"))
+        .and_then(|l| l.get("0"))
+        .and_then(|l| l.get("buildInputs"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| {
+            let q = v.as_u64()? as f64;
+            // The epsilon keeps 20 × 0.15 from rounding up to 4 on float noise.
+            let n = (q * fraction - 1e-9).ceil().max(0.0) as u64;
+            Some((Uuid::parse_str(k).ok()?, n))
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    out.sort();
+    out
+}
+
 /// Tear a building down and bill it: [`destruction_cost`] in gold, priced before
-/// the building leaves the count. 404 for a building the town does not hold, 400
-/// (nothing removed, nothing debited) when the wallet cannot cover it.
+/// the building leaves the count, and give back [`destruction_refund`] at
+/// `refund_fraction`. 404 for a building the town does not hold, 400 (nothing
+/// removed, nothing debited, nothing refunded) when the wallet cannot cover it.
 ///
 /// Always gold. The request's `gemsPayment` is not honoured here: all captured
 /// destroys sent `false`, so what a gem-paid destroy would cost is unmeasured.
@@ -1706,11 +1766,14 @@ fn apply_building_style(town: &mut Value, building_id: Uuid, style_id: Uuid) -> 
 fn charge_destruction(
     town: &mut Value,
     building_id: Uuid,
+    building_upgrades: &Value,
+    refund_fraction: f64,
     wallet: &mut CompleteWallet,
+    inventory: &mut CompleteInventory,
+    tracker: &mut InventoryChangeTracker,
 ) -> Result<u64, BladeApiError> {
-    let gold = read_building_facts(town, building_id)
-        .map(|(type_id, _, _)| destruction_cost(town, type_id))
-        .unwrap_or(0);
+    let type_id = read_building_facts(town, building_id).map(|(t, _, _)| t);
+    let gold = type_id.map(|t| destruction_cost(town, t)).unwrap_or(0);
     if wallet.balance(GOLD) < gold {
         return Err(BladeApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1728,7 +1791,26 @@ fn charge_destruction(
     wallet
         .debit(GOLD, gold)
         .map_err(BladeApiError::from_economy)?;
+    let refund = type_id
+        .map(|t| destruction_refund(building_upgrades, t, refund_fraction))
+        .unwrap_or_default();
+    credit_materials(inventory, &refund, tracker);
     Ok(gold)
+}
+
+/// Add `items` to the backpack and report them as changed.
+fn credit_materials(
+    inventory: &mut CompleteInventory,
+    items: &[(Uuid, u64)],
+    tracker: &mut InventoryChangeTracker,
+) {
+    for (item, n) in items {
+        inventory.backpack.stackable_items.add(*item, *n);
+        tracker.modified_backpack.stackable_items.insert(*item);
+    }
+    if !items.is_empty() {
+        inventory.backpack_version += 1;
+    }
 }
 
 /// Remove a building by id from whichever segment holds it. `true` if removed.
@@ -5319,14 +5401,44 @@ mod construction_rules {
         t["levelInfo"] = json!({ "level": 1, "experiencePoints": 900 });
         let mut wallet = CompleteWallet::default();
         wallet.credit(GOLD, 100);
+        let table = upgrades();
+        let mut inv = blades_lib::user_data::CompleteInventory {
+            backpack: Default::default(),
+            loadout: Default::default(),
+            treasury: Default::default(),
+            overflow_treasury: Default::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        let mut tracker = InventoryChangeTracker::default();
 
         assert_eq!(
-            charge_destruction(&mut t, id(0, 0), &mut wallet).unwrap(),
+            charge_destruction(
+                &mut t,
+                id(0, 0),
+                &table,
+                0.1,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .unwrap(),
             89
         );
         assert_eq!(wallet.balance(GOLD), 11);
         // 25 for the last house, and 11 gold cannot cover it: refused, untouched.
-        assert!(charge_destruction(&mut t, id(1, 0), &mut wallet).is_err());
+        assert!(
+            charge_destruction(
+                &mut t,
+                id(1, 0),
+                &table,
+                0.1,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .is_err()
+        );
         assert!(
             find_building(&t, id(1, 0)).is_some(),
             "an unpaid destroy removes nothing"
@@ -5334,7 +5446,16 @@ mod construction_rules {
         assert_eq!(wallet.balance(GOLD), 11);
         wallet.credit(GOLD, 14);
         assert_eq!(
-            charge_destruction(&mut t, id(1, 0), &mut wallet).unwrap(),
+            charge_destruction(
+                &mut t,
+                id(1, 0),
+                &table,
+                0.1,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .unwrap(),
             25
         );
         assert_eq!(wallet.balance(GOLD), 0);
@@ -5345,7 +5466,16 @@ mod construction_rules {
         );
         assert_eq!(cleared(&t), 2, "cleared sites stay cleared");
         assert!(
-            charge_destruction(&mut t, id(1, 0), &mut wallet).is_err(),
+            charge_destruction(
+                &mut t,
+                id(1, 0),
+                &table,
+                0.1,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .is_err(),
             "404 once gone"
         );
     }
@@ -6913,5 +7043,228 @@ mod restyle_charge {
         assert_eq!(wallet.balance(GEMS), 100 - 9, "9 lumber at 1 gem");
         assert_eq!(inv.backpack.stackable_items.count(u(LUMBER)), 0);
         assert_eq!(inv.backpack.stackable_items.count(u(LIMESTONE)), 0);
+    }
+}
+
+/// Town spec S3: a destroy gives back a share of the building's level-0
+/// build inputs. Read against every clean retail destroy in
+/// `town_refunds.json`, with controls that show the comparison can fail.
+#[cfg(test)]
+mod destroy_refund {
+    use super::restyle_charge::{fixture, shipped_upgrades, u};
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn retail() -> Vec<(Uuid, u64, BTreeMap<Uuid, u64>)> {
+        fixture("town_refunds.json")
+            .into_iter()
+            .filter(|o| o["clean"] == true)
+            .map(|o| {
+                let refund = o["refund"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (u(k), v.as_u64().unwrap()))
+                    .collect();
+                (
+                    u(o["typeId"].as_str().unwrap()),
+                    o["level"].as_u64().unwrap(),
+                    refund,
+                )
+            })
+            .collect()
+    }
+
+    /// Whether some share in [MIN, MAX) makes `rule` give exactly `want`.
+    fn some_share_fits(rule: impl Fn(f64) -> Vec<(Uuid, u64)>, want: &BTreeMap<Uuid, u64>) -> bool {
+        (0..1000).any(|i| {
+            let f = DESTRUCTION_REFUND_MIN
+                + (DESTRUCTION_REFUND_MAX - DESTRUCTION_REFUND_MIN) * (i as f64 / 1000.0);
+            rule(f).into_iter().collect::<BTreeMap<_, _>>() == *want
+        })
+    }
+
+    /// `ceil` or `round` of `fraction` × an input list.
+    fn scaled(inputs: &[(Uuid, u64)], f: f64, round: bool) -> Vec<(Uuid, u64)> {
+        inputs
+            .iter()
+            .map(|(k, q)| {
+                let x = *q as f64 * f - 1e-9;
+                (*k, if round { x.round() } else { x.ceil() } as u64)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+
+    #[test]
+    fn every_clean_retail_destroy_is_a_share_of_the_level_0_build_inputs() {
+        let bu = shipped_upgrades();
+        let obs = retail();
+        assert_eq!(obs.len(), 26, "clean destroys in the fixture");
+        assert!(
+            obs.iter().any(|(_, level, _)| *level > 0),
+            "upgraded ones too"
+        );
+        let fits = obs
+            .iter()
+            .filter(|(ty, _, want)| some_share_fits(|f| destruction_refund(&bu, *ty, f), want))
+            .count();
+        assert_eq!(fits, 26);
+    }
+
+    /// Controls: the same comparison refuses the rules retail did not use.
+    #[test]
+    fn the_other_rules_do_not_reproduce_retail() {
+        let bu = shipped_upgrades();
+        let obs = retail();
+        let level_inputs = |ty: Uuid, level: u64| {
+            lookup_level_cost(&bu, ty, level, None, false)
+                .unwrap()
+                .materials
+        };
+        // The level's own inputs (a level-2 house: hundreds of each).
+        let by_level = obs
+            .iter()
+            .filter(|(ty, lv, want)| {
+                some_share_fits(|f| scaled(&level_inputs(*ty, *lv), f, false), want)
+            })
+            .count();
+        assert_eq!(
+            by_level, 23,
+            "only the level-0 houses, where it is the same list"
+        );
+        // Rounded to nearest instead of up.
+        let rounded = obs
+            .iter()
+            .filter(|(ty, _, want)| {
+                some_share_fits(|f| scaled(&level_inputs(*ty, 0), f, true), want)
+            })
+            .count();
+        assert!(rounded < 26, "rounding to nearest misses {}", 26 - rounded);
+        // Outside the shipped range: a flat 20 %.
+        let flat = obs
+            .iter()
+            .filter(|(ty, _, want)| {
+                destruction_refund(&bu, *ty, 0.2)
+                    .into_iter()
+                    .collect::<BTreeMap<_, _>>()
+                    == *want
+            })
+            .count();
+        assert_eq!(flat, 0);
+    }
+
+    /// The refund lands in the backpack, is reported, and an unpaid destroy
+    /// gives nothing back.
+    #[test]
+    fn a_destroy_credits_the_refund_and_an_unpaid_one_does_not() {
+        const HOUSE_B: &str = "bfd7213e-b988-4237-8847-5e65e898f011";
+        const TIMBER: &str = "aa133662-053d-434e-8779-3f2a41d1271e";
+        const LUMBER: &str = "e7193116-d761-479b-8a20-5633737977f5";
+        let bu = shipped_upgrades();
+        let seg = Uuid::from_u128(1);
+        let mk = || {
+            let mut t = json!({"districts": [{"id": Uuid::from_u128(9).to_string(),
+                "segments": {seg.to_string(): {"id": seg.to_string(), "lotsCleared": [true, true]}}}]});
+            insert_building(
+                &mut t,
+                seg,
+                Uuid::from_u128(2),
+                u(HOUSE_B),
+                u(TIMBER),
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+            insert_building(
+                &mut t,
+                seg,
+                Uuid::from_u128(3),
+                u(HOUSE_B),
+                u(TIMBER),
+                1,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+            t
+        };
+        let mut inv = blades_lib::user_data::CompleteInventory {
+            backpack: Default::default(),
+            loadout: Default::default(),
+            treasury: Default::default(),
+            overflow_treasury: Default::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        let mut tracker = InventoryChangeTracker::default();
+        let mut wallet = CompleteWallet::default();
+
+        // Unpaid (two houses: 89 gold): refused, nothing given back.
+        let mut t = mk();
+        assert!(
+            charge_destruction(
+                &mut t,
+                Uuid::from_u128(2),
+                &bu,
+                0.15,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .is_err()
+        );
+        assert_eq!(inv.backpack.stackable_items.count(u(LUMBER)), 0);
+        assert_eq!(inv.backpack_version, 1);
+
+        wallet.credit(GOLD, 89);
+        assert_eq!(
+            charge_destruction(
+                &mut t,
+                Uuid::from_u128(2),
+                &bu,
+                0.149,
+                &mut wallet,
+                &mut inv,
+                &mut tracker
+            )
+            .unwrap(),
+            89
+        );
+        // 24 / 20 / 15 at 14.9 %: 4 / 3 / 3, the most retail ever gave.
+        assert_eq!(inv.backpack.stackable_items.count(u(LUMBER)), 4);
+        assert_eq!(
+            destruction_refund(&bu, u(HOUSE_B), 0.149)
+                .iter()
+                .map(|x| x.1)
+                .sum::<u64>(),
+            10
+        );
+        assert!(
+            tracker
+                .modified_backpack
+                .stackable_items
+                .contains(&u(LUMBER))
+        );
+        assert_eq!(inv.backpack_version, 2);
+        // At the floor, 5 %: 2 / 1 / 1.
+        assert_eq!(
+            destruction_refund(&bu, u(HOUSE_B), DESTRUCTION_REFUND_MIN)
+                .iter()
+                .map(|x| x.1)
+                .sum::<u64>(),
+            4
+        );
+    }
+
+    #[test]
+    fn the_drawn_share_stays_in_the_shipped_range() {
+        for _ in 0..1000 {
+            let f = draw_refund_fraction();
+            assert!((DESTRUCTION_REFUND_MIN..DESTRUCTION_REFUND_MAX).contains(&f));
+        }
     }
 }
