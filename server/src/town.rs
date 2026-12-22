@@ -362,7 +362,7 @@ struct LevelCost {
 }
 
 /// Errors from resolving/validating a building operation against the cost table.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum CostError {
     /// No entry for this building `typeId` in the cost table.
     UnknownBuilding,
@@ -605,7 +605,34 @@ fn check_town_level(cost: &LevelCost, town: &Value) -> Result<(), CostError> {
 /// flat price per type, measured off whichever placement a capture happened to
 /// catch — a first house priced like a tenth, a first Forge at 15,000 instead
 /// of 600.
+// The routes go through `quote_place`, which needs the price even when the
+// limit is reached; this pairing is what the tests pin.
+#[cfg_attr(not(test), allow(dead_code))]
 fn placement_cost(
+    building_upgrades: &Value,
+    town: &Value,
+    type_id: Uuid,
+    style_id: Uuid,
+) -> Result<LevelCost, CostError> {
+    check_building_limit(town, type_id)?;
+    placement_price(building_upgrades, town, type_id, style_id)
+}
+
+/// `LimitReached` when the town already holds `_buildingLimit` of the family.
+fn check_building_limit(town: &Value, type_id: Uuid) -> Result<(), CostError> {
+    match crate::town_construction::data().building(type_id) {
+        Some(spec)
+            if crate::town_construction::family_count(town, type_id) >= spec.building_limit =>
+        {
+            Err(CostError::LimitReached)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`placement_cost`] without the building-limit refusal: the price the page
+/// shows beside a "limit reached" lock.
+fn placement_price(
     building_upgrades: &Value,
     town: &Value,
     type_id: Uuid,
@@ -616,9 +643,6 @@ fn placement_cost(
         required_town_level(type_id, Some(style_id), 0, cost.require_town_level);
     if let Some(spec) = crate::town_construction::data().building(type_id) {
         let n = crate::town_construction::family_count(town, type_id);
-        if n >= spec.building_limit {
-            return Err(CostError::LimitReached);
-        }
         if let Some((gold, ms)) = spec.placement(n) {
             cost.gold =
                 gold + style_field(building_upgrades, type_id, 0, Some(style_id), "goldCost");
@@ -807,6 +831,137 @@ fn check_quests(required: &[Uuid], completed_quests: &Value) -> Result<(), CostE
     } else {
         Err(CostError::QuestRequired { quests: missing })
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Quotes: one function per action prices it and lists what stands in its way.
+// The POST routes charge `quote.into_cost()`; GET …/prices reports the same
+// quote. One source of truth for the client's original-mode price page.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// An action's price and the locks standing in its way, in the order the POST
+/// route refuses them (the first lock is the error it returns).
+#[derive(Debug, Clone, PartialEq)]
+struct Quote {
+    cost: LevelCost,
+    locks: Vec<CostError>,
+}
+
+impl Quote {
+    fn new(cost: LevelCost) -> Self {
+        Quote {
+            cost,
+            locks: vec![],
+        }
+    }
+
+    fn lock(&mut self, check: Result<(), CostError>) {
+        if let Err(e) = check {
+            self.locks.push(e);
+        }
+    }
+
+    /// The POST routes' view: the cost, or the first lock as its error.
+    fn into_cost(self) -> Result<LevelCost, BladeApiError> {
+        match self.locks.into_iter().next() {
+            Some(lock) => Err(lock.to_api()),
+            None => Ok(self.cost),
+        }
+    }
+}
+
+/// Placing `type_id` in `style_id` on `[start_index, …)` of `segment_group_id`.
+fn quote_place(
+    building_upgrades: &Value,
+    town: &Value,
+    completed_quests: &Value,
+    type_id: Uuid,
+    style_id: Uuid,
+    segment_group_id: Uuid,
+    start_index: u64,
+) -> Result<Quote, CostError> {
+    let mut q = Quote::new(placement_price(building_upgrades, town, type_id, style_id)?);
+    q.lock(check_building_limit(town, type_id));
+    q.lock(check_town_level(&q.cost, town));
+    q.lock(check_quests(
+        crate::town_rules::data().required_quests(type_id, style_id, 0),
+        completed_quests,
+    ));
+    q.lock(check_placement_site(
+        town,
+        segment_group_id,
+        type_id,
+        start_index,
+    ));
+    Ok(q)
+}
+
+/// Upgrading `building_id` one level, in the style it wears.
+fn quote_upgrade(
+    building_upgrades: &Value,
+    town: &Value,
+    completed_quests: &Value,
+    building_id: Uuid,
+) -> Result<Quote, CostError> {
+    let (type_id, style_id, level) =
+        read_building_facts(town, building_id).ok_or(CostError::UnknownBuilding)?;
+    let mut q = Quote::new(upgrade_cost(
+        building_upgrades,
+        type_id,
+        level + 1,
+        style_id,
+    )?);
+    q.lock(check_town_level(&q.cost, town));
+    if let Some(style) = style_id {
+        q.lock(check_quests(
+            crate::town_rules::data().required_quests(type_id, style, level + 1),
+            completed_quests,
+        ));
+    }
+    Ok(q)
+}
+
+/// Restyling `building_id` to `style_id` at its current level.
+fn quote_restyle(
+    building_upgrades: &Value,
+    town: &Value,
+    completed_quests: &Value,
+    building_id: Uuid,
+    style_id: Uuid,
+) -> Result<Quote, CostError> {
+    let (type_id, _, level) =
+        read_building_facts(town, building_id).ok_or(CostError::UnknownBuilding)?;
+    let mut q = Quote::new(restyle_cost(building_upgrades, type_id, level, style_id));
+    q.lock(check_town_level(&q.cost, town));
+    q.lock(check_quests(
+        crate::town_rules::data().required_quests(type_id, style_id, level),
+        completed_quests,
+    ));
+    Ok(q)
+}
+
+/// Tearing `building_id` down: [`destruction_cost`] in gold (what
+/// [`charge_destruction`] bills), gated on `_requiredToClearQuestIds`.
+fn quote_destroy(
+    town: &Value,
+    completed_quests: &Value,
+    building_id: Uuid,
+) -> Result<Quote, CostError> {
+    let (type_id, _, _) =
+        read_building_facts(town, building_id).ok_or(CostError::UnknownBuilding)?;
+    let mut q = Quote::new(LevelCost {
+        gold: destruction_cost(town, type_id),
+        construction_time_ms: 0,
+        materials: vec![],
+        require_town_level: 0,
+        max_level: 0,
+        prestige: 0,
+    });
+    q.lock(check_quests(
+        crate::town_rules::data().required_to_clear(type_id),
+        completed_quests,
+    ));
+    Ok(q)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1020,22 +1175,19 @@ pub async fn upgrade_building(
             let mut entry = load_town_economy(&mut conn, character_id, user_id).await?;
             let mut town = take_town(&mut entry.town, &mut entry.server_state.0, &globals)?;
 
-            // Resolve the building's current facts, then the cost of the NEXT level.
-            let (type_id, style_id, cur_level) = read_building_facts(&town, building_id)
-                .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, TOWN_SERVICE_ID, 1))?;
-            let target_level = cur_level + 1;
-            let cost = upgrade_cost(&globals.building_upgrades, type_id, target_level, style_id)
-                .map_err(|e| e.to_api())?;
-
-            // Town-level and quest gates.
-            check_town_level(&cost, &town).map_err(|e| e.to_api())?;
-            if let Some(style) = style_id {
-                check_quests(
-                    crate::town_rules::data().required_quests(type_id, style, target_level),
-                    &entry.character.0.completed_quests,
-                )
-                .map_err(|e| e.to_api())?;
-            }
+            // The cost of the NEXT level, refused on the first lock (town
+            // level, quests) — see `quote_upgrade`.
+            let cost = quote_upgrade(
+                &globals.building_upgrades,
+                &town,
+                &entry.character.0.completed_quests,
+                building_id,
+            )
+            .map_err(|e| e.to_api())?
+            .into_cost()?;
+            let target_level = read_building_facts(&town, building_id)
+                .map(|(_, _, level)| level + 1)
+                .unwrap_or(1);
 
             // Charge (gold/gems + materials); fails cleanly on insufficient funds.
             let mut tracker = InventoryChangeTracker::default();
@@ -1500,27 +1652,18 @@ pub async fn place_building(
             // Placement is the level-0 build (initial construction on an empty lot).
             // Placement PICKS the style, so it pays for it. The price and timer
             // climb with how many of the family the town already holds.
-            let cost = placement_cost(
+            // Refused on the first lock: limit, town level, quests, site.
+            let cost = quote_place(
                 &globals.building_upgrades,
                 &town,
+                &entry.character.0.completed_quests,
                 req.building_type,
                 req.style_id,
-            )
-            .map_err(|e| e.to_api())?;
-
-            check_town_level(&cost, &town).map_err(|e| e.to_api())?;
-            check_quests(
-                crate::town_rules::data().required_quests(req.building_type, req.style_id, 0),
-                &entry.character.0.completed_quests,
-            )
-            .map_err(|e| e.to_api())?;
-            check_placement_site(
-                &town,
                 req.segment_group_id,
-                req.building_type,
                 req.start_index,
             )
-            .map_err(|e| e.to_api())?;
+            .map_err(|e| e.to_api())?
+            .into_cost()?;
 
             let mut tracker = InventoryChangeTracker::default();
             charge_cost(
@@ -1645,13 +1788,10 @@ pub async fn destroy_building(
             let mut entry = load_town_economy(&mut conn, character_id, user_id).await?;
             let mut town = take_town(&mut entry.town, &mut entry.server_state.0, &app_state_clone)?;
 
-            if let Some((type_id, _, _)) = read_building_facts(&town, building_id) {
-                check_quests(
-                    crate::town_rules::data().required_to_clear(type_id),
-                    &entry.character.0.completed_quests,
-                )
-                .map_err(|e| e.to_api())?;
-            }
+            // 404 for an unknown building; the quest gate before anything moves.
+            quote_destroy(&town, &entry.character.0.completed_quests, building_id)
+                .map_err(|e| e.to_api())?
+                .into_cost()?;
             let mut tracker = InventoryChangeTracker::default();
             charge_destruction(
                 &mut town,
@@ -1698,6 +1838,195 @@ pub async fn destroy_building(
         .scope_boxed()
     })
     .await
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. PRICES — a FORK ADDITION, not a retail route.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `GET …/towns/current/prices` query. `action` is one of `place` (needs
+/// `typeId`, `styleId`, `segmentGroupId`, `startIndex`), `upgrade` (needs
+/// `buildingId`), `restyle` (`buildingId`, `styleId`) or `destroy`
+/// (`buildingId`).
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PricesQuery {
+    action: String,
+    type_id: Option<Uuid>,
+    style_id: Option<Uuid>,
+    segment_group_id: Option<Uuid>,
+    #[serde(default)]
+    start_index: u64,
+    building_id: Option<Uuid>,
+}
+
+/// What one town action costs this character right now, and why it is locked
+/// if it is — computed by the same `quote_*` functions the POST routes charge
+/// with, so the page cannot show a price the server would not take.
+///
+/// **Not a retail route.** Retail's client priced every action from its own
+/// copy of `BuildingConstructionData` (town spec 4.2). client6's original
+/// mode ships no retail price table and shows "price set by the server"; this
+/// is where that price comes from. Read-only: nothing is written.
+///
+/// Response (camelCase): `action`, `gold`, `materials` [{`itemTemplateId`,
+/// `quantity`}], `timeMs` (the timer the action would start, scaled as the
+/// POST scales it), `prestige` (town XP paid when it completes — a restyle
+/// pays at once), `refund` (destroy only: [{`itemTemplateId`, `min`, `max`}]),
+/// `affordable` (the POST with `gemsPayment:false` would succeed),
+/// `gemsForShortfall` (gems the POST with `gemsPayment:true` would take, or
+/// null if it would be refused), `locked` [{`reason`, …}] in the order the POST
+/// refuses (`buildingLimitReached`, `townLevelTooLow` {need, have},
+/// `questRequired` {questIds}, `siteNotFree`, `typeNotAllowed`).
+/// 400 code 11 for a malformed query; 404 for an unknown building / type.
+#[get("/blades.bgs.services/api/game/v1/public/characters/{character_id}/towns/current/prices")]
+pub async fn get_town_prices(
+    session: SessionLookedUpMaybe,
+    app_state: web::Data<Arc<ServerGlobal>>,
+    path: web::Path<Uuid>,
+    query: web::Query<PricesQuery>,
+) -> Result<Json<Value>, BladeApiError> {
+    let session = session.get_session_or_error()?;
+    let user_id = session.session.user_id;
+    let character_id = path.into_inner();
+    let globals: Arc<ServerGlobal> = app_state.get_ref().clone();
+    let mut conn = app_state.db_pool.get().await?;
+    let mut entry = load_town_economy(&mut conn, character_id, user_id).await?;
+    let town = take_town(&mut entry.town, &mut entry.server_state.0, &globals)?;
+    price_report(
+        &globals.building_upgrades,
+        &globals.style_prestige,
+        &town,
+        &entry.character.0.completed_quests,
+        &entry.wallet.0,
+        &entry.inventory.0,
+        &query.into_inner(),
+    )
+    .map(Json)
+}
+
+/// The body of [`get_town_prices`], without the database.
+fn price_report(
+    building_upgrades: &Value,
+    style_prestige: &Value,
+    town: &Value,
+    completed_quests: &Value,
+    wallet: &CompleteWallet,
+    inventory: &CompleteInventory,
+    q: &PricesQuery,
+) -> Result<Value, BladeApiError> {
+    let bad = || BladeApiError::new(StatusCode::BAD_REQUEST, TOWN_SERVICE_ID, 11);
+    let api = |e: CostError| e.to_api();
+    let scaled = |ms: u64| blades_lib::economy::timer_scale::scale_ms_u64(ms);
+    let (quote, time_ms, prestige, refund) = match q.action.as_str() {
+        "place" => {
+            let (ty, style, seg) = (
+                q.type_id.ok_or_else(bad)?,
+                q.style_id.ok_or_else(bad)?,
+                q.segment_group_id.ok_or_else(bad)?,
+            );
+            let quote = quote_place(
+                building_upgrades,
+                town,
+                completed_quests,
+                ty,
+                style,
+                seg,
+                q.start_index,
+            )
+            .map_err(api)?;
+            // What completing it pays: run the completion on a copy.
+            let mut sim = town.clone();
+            let id = Uuid::nil();
+            insert_building(&mut sim, seg, id, ty, style, q.start_index, 0, 0, 0)
+                .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, TOWN_SERVICE_ID, 6))?;
+            let prestige = prestige_on_complete(building_upgrades, &mut sim, id);
+            let ms = scaled(quote.cost.construction_time_ms);
+            (quote, ms, prestige, vec![])
+        }
+        "upgrade" => {
+            let id = q.building_id.ok_or_else(bad)?;
+            let quote =
+                quote_upgrade(building_upgrades, town, completed_quests, id).map_err(api)?;
+            let mut sim = town.clone();
+            let level = read_building_facts(&sim, id).map(|f| f.2).unwrap_or(0);
+            if let Some(b) = find_building_mut(&mut sim, id) {
+                apply_upgrade_transition(b, level + 1, 0, 0);
+            }
+            let prestige = prestige_on_complete(building_upgrades, &mut sim, id);
+            let ms = scaled(quote.cost.construction_time_ms);
+            (quote, ms, prestige, vec![])
+        }
+        "restyle" => {
+            let (id, style) = (q.building_id.ok_or_else(bad)?, q.style_id.ok_or_else(bad)?);
+            let quote =
+                quote_restyle(building_upgrades, town, completed_quests, id, style).map_err(api)?;
+            let prestige =
+                prestige_on_style_change(building_upgrades, style_prestige, town, id, style);
+            (quote, 0, prestige, vec![])
+        }
+        "destroy" => {
+            let id = q.building_id.ok_or_else(bad)?;
+            let quote = quote_destroy(town, completed_quests, id).map_err(api)?;
+            let ty = read_building_facts(town, id).map(|f| f.0).ok_or_else(bad)?;
+            let lo = destruction_refund(building_upgrades, ty, DESTRUCTION_REFUND_MIN);
+            let hi = destruction_refund(building_upgrades, ty, DESTRUCTION_REFUND_MAX - 1e-9);
+            let refund = hi
+                .iter()
+                .map(|(item, max)| {
+                    let min = lo.iter().find(|(i, _)| i == item).map(|x| x.1).unwrap_or(0);
+                    json!({"itemTemplateId": item, "min": min, "max": max})
+                })
+                .collect();
+            (quote, 0, 0, refund)
+        }
+        _ => return Err(bad()),
+    };
+
+    // Affordability: the POST's own charge, on copies.
+    let try_charge = |gems: bool| {
+        let (mut w, mut i) = (wallet.clone(), inventory.clone());
+        charge_cost(
+            &quote.cost,
+            gems,
+            &mut w,
+            &mut i,
+            &mut InventoryChangeTracker::default(),
+        )
+        .ok()
+        .map(|_| wallet.balance(GEMS).saturating_sub(w.balance(GEMS)))
+    };
+    let mut materials: Vec<&(Uuid, u64)> = quote.cost.materials.iter().collect();
+    materials.sort();
+    Ok(json!({
+        "action": q.action,
+        "gold": quote.cost.gold,
+        "materials": materials
+            .iter()
+            .map(|(item, n)| json!({"itemTemplateId": item, "quantity": n}))
+            .collect::<Vec<_>>(),
+        "timeMs": time_ms,
+        "prestige": prestige,
+        "refund": refund,
+        "affordable": try_charge(false).is_some(),
+        "gemsForShortfall": try_charge(true),
+        "locked": quote.locks.iter().map(lock_json).collect::<Vec<_>>(),
+    }))
+}
+
+fn lock_json(lock: &CostError) -> Value {
+    match lock {
+        CostError::LimitReached => json!({"reason": "buildingLimitReached"}),
+        CostError::TownLevelTooLow { need, have } => {
+            json!({"reason": "townLevelTooLow", "need": need, "have": have})
+        }
+        CostError::QuestRequired { quests } => {
+            json!({"reason": "questRequired", "questIds": quests})
+        }
+        CostError::SiteNotFree => json!({"reason": "siteNotFree"}),
+        CostError::TypeNotAllowed => json!({"reason": "typeNotAllowed"}),
+        other => json!({"reason": format!("{other:?}")}),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1757,15 +2086,15 @@ pub async fn set_building_style(
             // 404 on an unknown building — same as `destroy`. Silently succeeding
             // would tell the client a style was applied that the town does not
             // carry, and it would snap back on the next load.
-            let (type_id, _, level) = read_building_facts(&town, building_id)
-                .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, TOWN_SERVICE_ID, 1))?;
-            let cost = restyle_cost(&app_state_clone.building_upgrades, type_id, level, style_id);
-            check_town_level(&cost, &town).map_err(|e| e.to_api())?;
-            check_quests(
-                crate::town_rules::data().required_quests(type_id, style_id, level),
+            let cost = quote_restyle(
+                &app_state_clone.building_upgrades,
+                &town,
                 &entry.character.0.completed_quests,
+                building_id,
+                style_id,
             )
-            .map_err(|e| e.to_api())?;
+            .map_err(|e| e.to_api())?
+            .into_cost()?;
             let mut tracker = InventoryChangeTracker::default();
             charge_cost(
                 &cost,
@@ -7761,6 +8090,340 @@ mod quest_gates {
         assert_eq!(
             actix_web::ResponseError::status_code(&e),
             StatusCode::CONFLICT
+        );
+    }
+}
+
+/// The fork-only `GET …/towns/current/prices`: it must report exactly what
+/// the POST routes would charge and refuse, because both come from the same
+/// `quote_*` functions.
+#[cfg(test)]
+mod prices {
+    use super::restyle_charge::{shipped_upgrades, u};
+    use super::*;
+
+    const LOTS: &str = "d014c7af-0759-4927-9fb3-b48ecdc33695";
+    const LOTS2: &str = "2eda57b7-3595-45b1-b1d2-cf8bec2edd7c";
+    const HOUSE_B: &str = "bfd7213e-b988-4237-8847-5e65e898f011";
+    const FORGE: &str = "26fdb92f-a4df-4928-a97b-dee8699af605";
+    const TIMBER: &str = "aa133662-053d-434e-8779-3f2a41d1271e";
+    const STONE: &str = "1d6696b3-963b-48d4-8924-d43505cb2807";
+    const MQ06: &str = "1709a8bc-79dd-4a7f-b7f8-3a6022646dda";
+    const HOUSE: u128 = 7;
+    const FORGE_ID: u128 = 8;
+
+    fn town() -> Value {
+        let mut t: Value =
+            serde_json::from_str(include_str!("../../deploy/static/default_town.json")).unwrap();
+        t["levelInfo"] = json!({"level": 3, "experiencePoints": 5000});
+        insert_building(
+            &mut t,
+            u(LOTS),
+            Uuid::from_u128(HOUSE),
+            u(HOUSE_B),
+            u(TIMBER),
+            0,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        insert_building(
+            &mut t,
+            u(LOTS2),
+            Uuid::from_u128(FORGE_ID),
+            u(FORGE),
+            u(TIMBER),
+            0,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        for id in [HOUSE, FORGE_ID] {
+            apply_complete_transition(find_building_mut(&mut t, Uuid::from_u128(id)).unwrap());
+        }
+        t
+    }
+
+    fn inventory() -> CompleteInventory {
+        CompleteInventory {
+            backpack: Default::default(),
+            loadout: Default::default(),
+            treasury: Default::default(),
+            overflow_treasury: Default::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        }
+    }
+
+    fn query(
+        action: &str,
+        ty: Option<&str>,
+        style: Option<&str>,
+        seg: Option<&str>,
+        start: u64,
+        bid: Option<u128>,
+    ) -> PricesQuery {
+        PricesQuery {
+            action: action.to_string(),
+            type_id: ty.map(u),
+            style_id: style.map(u),
+            segment_group_id: seg.map(u),
+            start_index: start,
+            building_id: bid.map(Uuid::from_u128),
+        }
+    }
+
+    fn report(
+        q: &PricesQuery,
+        quests: &Value,
+        wallet: &CompleteWallet,
+        inv: &CompleteInventory,
+    ) -> Value {
+        price_report(
+            &shipped_upgrades(),
+            &json!({}),
+            &town(),
+            quests,
+            wallet,
+            inv,
+            q,
+        )
+        .unwrap()
+    }
+
+    fn mats(cost: &LevelCost) -> Value {
+        let mut m = cost.materials.clone();
+        m.sort();
+        json!(
+            m.iter()
+                .map(|(i, n)| json!({"itemTemplateId": i, "quantity": n}))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    /// Each action's gold and materials are the charging functions' own.
+    #[test]
+    fn the_report_is_what_the_post_routes_charge() {
+        let bu = shipped_upgrades();
+        let t = town();
+        let done = json!({ MQ06: 1 });
+        let (w, inv) = (CompleteWallet::default(), inventory());
+
+        let r = report(
+            &query("place", Some(HOUSE_B), Some(TIMBER), Some(LOTS), 1, None),
+            &done,
+            &w,
+            &inv,
+        );
+        let c = placement_cost(&bu, &t, u(HOUSE_B), u(TIMBER)).unwrap();
+        assert_eq!(
+            (r["gold"].as_u64().unwrap(), &r["materials"]),
+            (c.gold, &mats(&c))
+        );
+        assert_eq!(
+            r["timeMs"],
+            json!(blades_lib::economy::timer_scale::scale_ms_u64(
+                c.construction_time_ms
+            ))
+        );
+        assert!(
+            r["prestige"].as_u64().unwrap() > 0,
+            "level-0 + style + a fresh site"
+        );
+
+        let r = report(
+            &query("upgrade", None, None, None, 0, Some(HOUSE)),
+            &done,
+            &w,
+            &inv,
+        );
+        let c = upgrade_cost(&bu, u(HOUSE_B), 1, Some(u(TIMBER))).unwrap();
+        assert_eq!(
+            (r["gold"].as_u64().unwrap(), &r["materials"]),
+            (c.gold, &mats(&c))
+        );
+
+        let r = report(
+            &query("restyle", None, Some(STONE), None, 0, Some(HOUSE)),
+            &done,
+            &w,
+            &inv,
+        );
+        let c = restyle_cost(&bu, u(HOUSE_B), 0, u(STONE));
+        assert_eq!(
+            (r["gold"].as_u64().unwrap(), &r["materials"]),
+            (c.gold, &mats(&c))
+        );
+
+        // Destroy: the gold charge_destruction bills, and a refund it can give.
+        let r = report(
+            &query("destroy", None, None, None, 0, Some(HOUSE)),
+            &done,
+            &w,
+            &inv,
+        );
+        let (mut t2, mut w2, mut inv2) = (town(), CompleteWallet::default(), inventory());
+        w2.credit(GOLD, 1_000_000);
+        let billed = charge_destruction(
+            &mut t2,
+            Uuid::from_u128(HOUSE),
+            &bu,
+            0.1,
+            false,
+            &mut w2,
+            &mut inv2,
+            &mut InventoryChangeTracker::default(),
+        )
+        .unwrap();
+        assert_eq!(r["gold"].as_u64().unwrap(), billed);
+        for line in r["refund"].as_array().unwrap() {
+            let got = inv2
+                .backpack
+                .stackable_items
+                .count(u(line["itemTemplateId"].as_str().unwrap()));
+            assert!(line["min"].as_u64().unwrap() <= got && got <= line["max"].as_u64().unwrap());
+        }
+        assert_eq!(r["refund"].as_array().unwrap().len(), 3);
+    }
+
+    /// Locks come out in the POST's refusal order, and the POST's error is
+    /// the first of them; an unlocked quote is charged.
+    #[test]
+    fn locks_are_the_posts_refusals_in_order() {
+        let bu = shipped_upgrades();
+        let t = town();
+        let (w, inv) = (CompleteWallet::default(), inventory());
+        // A HalfTimber house before MQ06, onto the house's own site.
+        let q = quote_place(&bu, &t, &Value::Null, u(HOUSE_B), u(TIMBER), u(LOTS), 0).unwrap();
+        assert_eq!(
+            q.locks,
+            vec![
+                CostError::QuestRequired {
+                    quests: vec![u(MQ06)]
+                },
+                CostError::SiteNotFree
+            ]
+        );
+        let r = report(
+            &query("place", Some(HOUSE_B), Some(TIMBER), Some(LOTS), 0, None),
+            &Value::Null,
+            &w,
+            &inv,
+        );
+        assert_eq!(
+            r["locked"],
+            json!([{"reason": "questRequired", "questIds": [MQ06]}, {"reason": "siteNotFree"}])
+        );
+        let err = q.into_cost().unwrap_err();
+        assert_eq!(
+            actix_web::ResponseError::status_code(&err),
+            StatusCode::CONFLICT
+        );
+        // Control: the free site with the quest done is not locked and is charged.
+        let ok = quote_place(
+            &bu,
+            &t,
+            &json!({ MQ06: 1 }),
+            u(HOUSE_B),
+            u(TIMBER),
+            u(LOTS),
+            1,
+        )
+        .unwrap();
+        assert!(ok.locks.is_empty());
+        assert!(ok.into_cost().is_ok());
+        // A Castle house at town level 3 wants 5.
+        let castle = "c462a43a-0547-4cd0-a755-5c0aff0f74f8";
+        let q = quote_place(&bu, &t, &Value::Null, u(HOUSE_B), u(castle), u(LOTS), 1).unwrap();
+        assert_eq!(
+            q.locks,
+            vec![CostError::TownLevelTooLow { need: 5, have: 3 }]
+        );
+        // The Forge cannot be cleared before MQ06.
+        let r = report(
+            &query("destroy", None, None, None, 0, Some(FORGE_ID)),
+            &Value::Null,
+            &w,
+            &inv,
+        );
+        assert_eq!(r["locked"][0]["reason"], "questRequired");
+    }
+
+    /// `affordable` / `gemsForShortfall` are the POST's own charge on copies.
+    #[test]
+    fn affordability_is_the_charge_itself() {
+        let bu = shipped_upgrades();
+        let c = restyle_cost(&bu, u(HOUSE_B), 0, u(STONE));
+        let q = query("restyle", None, Some(STONE), None, 0, Some(HOUSE));
+        let done = json!({ MQ06: 1 });
+        let mut w = CompleteWallet::default();
+        let mut inv = inventory();
+        let poor = report(&q, &done, &w, &inv);
+        assert_eq!(poor["affordable"], json!(false));
+        assert_eq!(poor["gemsForShortfall"], Value::Null, "no gems either");
+        w.credit(GOLD, c.gold);
+        for (m, n) in &c.materials {
+            inv.backpack.stackable_items.add(*m, *n);
+        }
+        let rich = report(&q, &done, &w, &inv);
+        assert_eq!(rich["affordable"], json!(true));
+        assert_eq!(rich["gemsForShortfall"], json!(0));
+        // Gold short by 100: 2 gems (100 × 0.015, rounded up).
+        let mut w2 = CompleteWallet::default();
+        w2.credit(GOLD, c.gold - 100);
+        w2.credit(GEMS, 50);
+        let short = report(&q, &done, &w2, &inv);
+        assert_eq!(short["affordable"], json!(false));
+        assert_eq!(short["gemsForShortfall"], json!(2));
+    }
+
+    /// The query string the client sends parses into the query struct.
+    #[test]
+    fn the_query_string_parses() {
+        let q = web::Query::<PricesQuery>::from_query(&format!(
+            "action=place&typeId={HOUSE_B}&styleId={TIMBER}&segmentGroupId={LOTS}&startIndex=1"
+        ))
+        .unwrap()
+        .into_inner();
+        assert_eq!((q.action.as_str(), q.start_index), ("place", 1));
+        assert_eq!(q.type_id, Some(u(HOUSE_B)));
+        let q = web::Query::<PricesQuery>::from_query(
+            "action=destroy&buildingId=00000000-0000-0000-0000-000000000007",
+        )
+        .unwrap()
+        .into_inner();
+        assert_eq!(q.building_id, Some(Uuid::from_u128(HOUSE)));
+        assert!(web::Query::<PricesQuery>::from_query("typeId=x").is_err());
+    }
+
+    #[test]
+    fn a_malformed_query_is_a_400_and_an_unknown_building_a_404() {
+        let (w, inv) = (CompleteWallet::default(), inventory());
+        let run = |q: PricesQuery| {
+            price_report(
+                &shipped_upgrades(),
+                &json!({}),
+                &town(),
+                &Value::Null,
+                &w,
+                &inv,
+                &q,
+            )
+            .map_err(|e| actix_web::ResponseError::status_code(&e))
+        };
+        assert_eq!(
+            run(query("teleport", None, None, None, 0, None)).unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            run(query("place", Some(HOUSE_B), None, None, 0, None)).unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            run(query("upgrade", None, None, None, 0, Some(99))).unwrap_err(),
+            StatusCode::NOT_FOUND
         );
     }
 }
