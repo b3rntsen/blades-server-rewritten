@@ -12,6 +12,12 @@
 //! 77 attributed handlers and, with the fix, all 77 are registered — the check
 //! needs no allowlist, which is what makes it worth having.
 
+/// `(module, path literal)` for every routed handler attribute in `server/src`.
+#[cfg(test)]
+pub(crate) fn route_literals() -> Vec<(String, String)> {
+    tests::attributed_route_literals()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -80,7 +86,7 @@ mod tests {
         found
     }
 
-    fn attributed_route_literals() -> Vec<(String, String)> {
+    pub(super) fn attributed_route_literals() -> Vec<(String, String)> {
         let mut files = Vec::new();
         rs_files(&src_dir(), &mut files);
         let mut found = Vec::new();
