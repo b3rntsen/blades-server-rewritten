@@ -73,6 +73,7 @@ mod jewelry_grade;
 mod jewelry_roll;
 mod json_db;
 mod log_redact;
+mod neutral_prefix;
 pub mod models;
 mod player_activity;
 mod quest;
@@ -726,6 +727,14 @@ async fn main() -> Result<()> {
                             }
                             Ok(res)
                         }
+                    })
+                    // `/nb/...` answers exactly as `/blades.bgs.services/...`
+                    // (neutral_prefix.rs). Registered LAST so it is the
+                    // outermost middleware and rewrites before routing and
+                    // before the timing/session wrap above reads the path.
+                    .wrap_fn(|mut req, srv| {
+                        neutral_prefix::apply(&mut req);
+                        srv.call(req)
                     })
                     .service(analytics::blades_bgs_event_analytics)
                     .service(analytics::blades_bgs_stat_analytics)
