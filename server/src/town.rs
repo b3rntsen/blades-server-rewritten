@@ -655,6 +655,52 @@ fn destruction_cost(town: &Value, type_id: Uuid) -> u64 {
         .unwrap_or(0)
 }
 
+/// The price of restyling a level-`level` `type_id` to `style_id`: that
+/// style's gold and its `styleInputs` at that level — the style row of
+/// `building_upgrades.json`, without the level's own gold or `buildInputs`
+/// (the building is already built). Gated like a placement, on the APK's
+/// town level for that style at that level; no prestige here (a restyle's
+/// town XP is [`prestige_on_style_change`]).
+///
+/// Retail, town spec S2: every one of the 124 restyles in `town_ops.json`
+/// moved gold by exactly this, and every one of the 124 clean restyles in
+/// `town_materials.json` (all players) consumed exactly these materials.
+/// A style or level the table has no row for costs nothing.
+fn restyle_cost(building_upgrades: &Value, type_id: Uuid, level: u64, style_id: Uuid) -> LevelCost {
+    let row = building_upgrades
+        .get("buildings")
+        .and_then(|b| b.get(type_id.to_string()))
+        .and_then(|b| b.get("levels"))
+        .and_then(|l| l.get(level.to_string()))
+        .and_then(|l| l.get("styleInputs"))
+        .and_then(|s| s.get(style_id.to_string()))
+        .and_then(Value::as_object);
+    let num = |k: &str| {
+        row.and_then(|r| r.get(k))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let materials = row
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((Uuid::parse_str(k).ok()?, v.as_u64()?)))
+        .filter(|(_, q)| *q > 0)
+        .collect();
+    LevelCost {
+        gold: num("goldCost"),
+        construction_time_ms: 0,
+        materials,
+        require_town_level: required_town_level(
+            type_id,
+            Some(style_id),
+            level,
+            num("requireTownLevel"),
+        ),
+        max_level: 0,
+        prestige: 0,
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Town JSON navigation (buildings live in nested districts/segments).
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1515,6 +1561,14 @@ pub async fn destroy_building(
 // Style endpoints
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The body retail sends with a restyle: `{gemsPayment}` (124 of 124 captured).
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GemsPaymentRequest {
+    #[serde(default)]
+    gems_payment: bool,
+}
+
 /// Apply a cosmetic STYLE to a town building.
 ///
 /// Reported as: upgrading the city wall or crafting armour hangs on the loading
@@ -1529,10 +1583,13 @@ pub async fn destroy_building(
 /// the building's `styleId` set and `customized: true` — e.g. building
 /// `af0a05c7…` coming back with `"styleId":"aa133662…","customized":true`.
 ///
-/// No cost is charged. Retail's captured responses return the wallet UNCHANGED
-/// across the call, so whatever a restyle costs is not settled here; inventing a
-/// price would be worse than charging nothing, and the client is authoritative
-/// for what it offers the player.
+/// It is charged [`restyle_cost`]: the new style's gold and its `styleInputs`
+/// at the building's level, nothing for the level itself. Retail took exactly
+/// that on every captured restyle (town spec S2: 124 of 124 gold deltas in
+/// `town_ops.json`, 124 of 124 material sets in `town_materials.json`). This
+/// handler used to charge nothing, on the belief that retail's wallet was
+/// unchanged across the call — it was not, and flipping styles farmed town XP
+/// for free. `gemsPayment` bills only the shortfall in gems, as place/upgrade do.
 #[post(
     "/blades.bgs.services/api/game/v1/public/characters/{character_id}/towns/current/buildings/{building_id}/styles/{style_id}"
 )]
@@ -1540,10 +1597,12 @@ pub async fn set_building_style(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid, Uuid)>,
+    body: Option<Json<GemsPaymentRequest>>,
 ) -> Result<Json<Value>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
     let (character_id, building_id, style_id) = path.into_inner();
+    let gems_payment = body.map(|b| b.gems_payment).unwrap_or(false);
     let app_state_clone = app_state.clone();
     let mut conn = app_state.db_pool.get().await?;
 
@@ -1555,6 +1614,18 @@ pub async fn set_building_style(
             // 404 on an unknown building — same as `destroy`. Silently succeeding
             // would tell the client a style was applied that the town does not
             // carry, and it would snap back on the next load.
+            let (type_id, _, level) = read_building_facts(&town, building_id)
+                .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, TOWN_SERVICE_ID, 1))?;
+            let cost = restyle_cost(&app_state_clone.building_upgrades, type_id, level, style_id);
+            check_town_level(&cost, &town).map_err(|e| e.to_api())?;
+            let mut tracker = InventoryChangeTracker::default();
+            charge_cost(
+                &cost,
+                gems_payment,
+                &mut entry.wallet.0,
+                &mut entry.inventory.0,
+                &mut tracker,
+            )?;
             if !apply_building_style(&mut town, building_id, style_id) {
                 return Err(BladeApiError::new(
                     StatusCode::NOT_FOUND,
@@ -1575,7 +1646,6 @@ pub async fn set_building_style(
                 level_town_and_stamp_offer(&mut town, prestige, &mut entry.character.0, now_secs());
             }
 
-            let tracker = InventoryChangeTracker::default();
             let inventory = entry.inventory.0.generate_client_update(&tracker);
             let wallet = entry.wallet.0.clone();
 
@@ -6670,5 +6740,178 @@ mod report522_town_hall_follows_town_level {
         let mut past_ten = town(12, 200000, 9, "NORMAL");
         assert!(sync_town_hall_level(&mut past_ten));
         assert_eq!(level_of(&past_ten, HALL_ID), 10);
+    }
+}
+
+/// Town spec S2: a restyle is charged the new style's gold and `styleInputs`
+/// at the building's level. Read against retail, with a control each that
+/// shows the comparison can fail.
+#[cfg(test)]
+mod restyle_charge {
+    use super::*;
+    use std::collections::HashMap;
+
+    pub(super) fn u(s: &str) -> Uuid {
+        Uuid::parse_str(s).unwrap()
+    }
+
+    pub(super) fn shipped_upgrades() -> Value {
+        serde_json::from_str(include_str!("../../deploy/static/building_upgrades.json")).unwrap()
+    }
+
+    pub(super) fn fixture(name: &str) -> Vec<Value> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../deploy/retail-journey")
+            .join(name);
+        let raw = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        let json: Value = serde_json::from_str(&raw).unwrap();
+        json["observations"].as_array().unwrap().clone()
+    }
+
+    /// The level the building had when it was restyled. A Town Hall restyle
+    /// can raise the town and come back a level up, so the level going IN.
+    fn level_in(o: &Value) -> u64 {
+        o["previousLevel"]
+            .as_u64()
+            .or_else(|| o["building"]["level"].as_u64())
+            .or_else(|| o["level"].as_u64())
+            .unwrap()
+    }
+
+    #[test]
+    fn every_retail_restyle_paid_the_new_styles_gold() {
+        let bu = shipped_upgrades();
+        let (mut n, mut ours, mut worn) = (0, 0, 0);
+        for o in fixture("town_ops.json") {
+            let Some(delta) = o["goldDelta"].as_i64().filter(|_| o["op"] == "style") else {
+                continue;
+            };
+            let b = &o["building"];
+            let ty = u(b["typeId"].as_str().unwrap());
+            n += 1;
+            let new = restyle_cost(&bu, ty, level_in(&o), u(b["styleId"].as_str().unwrap()));
+            ours += (-delta == new.gold as i64) as u32;
+            // Control: the style the building wore going in.
+            if let Some(prev) = o["previousStyleId"].as_str() {
+                let old = restyle_cost(&bu, ty, level_in(&o), u(prev));
+                worn += (-delta == old.gold as i64) as u32;
+            }
+        }
+        assert_eq!(n, 124, "the fixture's restyles");
+        assert_eq!(ours, 124, "retail charged the new style's gold");
+        assert_eq!(worn, 0, "control: the worn style's gold never matches");
+    }
+
+    #[test]
+    fn every_clean_retail_restyle_consumed_the_styles_materials_and_no_build_inputs() {
+        let bu = shipped_upgrades();
+        let (mut n, mut ours, mut with_build, mut has_build) = (0, 0, 0, 0);
+        for o in fixture("town_materials.json") {
+            if o["op"] != "style" || o["clean"] != true {
+                continue;
+            }
+            n += 1;
+            let ty = u(o["typeId"].as_str().unwrap());
+            let style = u(o["styleId"].as_str().unwrap());
+            let level = level_in(&o);
+            let theirs: HashMap<Uuid, u64> = o["materials"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (u(k), v.as_u64().unwrap()))
+                .collect();
+            let agrees = |cost: &LevelCost| {
+                let m: HashMap<Uuid, u64> = cost.materials.iter().copied().collect();
+                theirs
+                    .iter()
+                    .all(|(k, v)| m.get(k).copied().unwrap_or(0) == *v)
+            };
+            ours += agrees(&restyle_cost(&bu, ty, level, style)) as u32;
+            // Control: the placement rule (build inputs + style inputs).
+            let place_rule = lookup_level_cost(&bu, ty, level, Some(style), true).unwrap();
+            let base = lookup_level_cost(&bu, ty, level, None, false).unwrap();
+            if !base.materials.iter().all(|(_, q)| *q == 0) {
+                has_build += 1;
+                with_build += agrees(&place_rule) as u32;
+            }
+        }
+        assert_eq!(n, 124);
+        assert_eq!(ours, 124, "retail took exactly the style's materials");
+        assert!(has_build > 0, "the control needs levels with build inputs");
+        assert_eq!(
+            with_build, 0,
+            "control: no restyle also took the build inputs"
+        );
+    }
+
+    /// No captured restyle was below the gate we now apply, and the gate does
+    /// refuse: a Castle wall wants town level 5.
+    #[test]
+    fn the_restyle_gate_never_refused_retail_and_refuses_a_castle_wall_at_3() {
+        let bu = shipped_upgrades();
+        let mut n = 0;
+        for o in fixture("town_ops.json") {
+            if o["op"] != "style" {
+                continue;
+            }
+            let (Some(have), b) = (o["townLevelBefore"].as_u64(), &o["building"]) else {
+                continue;
+            };
+            n += 1;
+            let cost = restyle_cost(
+                &bu,
+                u(b["typeId"].as_str().unwrap()),
+                level_in(&o),
+                u(b["styleId"].as_str().unwrap()),
+            );
+            assert!(
+                have >= cost.require_town_level,
+                "capture {} at town {have}",
+                o["captureId"]
+            );
+        }
+        assert!(n > 100);
+        const WALL: &str = "52291bce-3585-49e5-85e4-afbdfa5ba422";
+        const CASTLE: &str = "c462a43a-0547-4cd0-a755-5c0aff0f74f8";
+        let cost = restyle_cost(&bu, u(WALL), 0, u(CASTLE));
+        let town = json!({"levelInfo": {"level": 3}});
+        assert_eq!(
+            check_town_level(&cost, &town),
+            Err(CostError::TownLevelTooLow { need: 5, have: 3 })
+        );
+    }
+
+    /// `gemsPayment` on a restyle goes through the same shortfall rule as
+    /// place/upgrade: what is held is used, only the rest is billed in gems.
+    #[test]
+    fn a_gem_paid_restyle_buys_only_the_shortfall() {
+        const WALL: &str = "52291bce-3585-49e5-85e4-afbdfa5ba422";
+        const TIMBER: &str = "aa133662-053d-434e-8779-3f2a41d1271e";
+        const LUMBER: &str = "e7193116-d761-479b-8a20-5633737977f5";
+        const LIMESTONE: &str = "fd67bbc6-20f4-44a3-9614-28265ebb8c67";
+        let cost = restyle_cost(&shipped_upgrades(), u(WALL), 0, u(TIMBER));
+        assert_eq!(cost.gold, 650);
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(GOLD, 650);
+        wallet.credit(GEMS, 100);
+        let mut inv = blades_lib::user_data::CompleteInventory {
+            backpack: Default::default(),
+            loadout: Default::default(),
+            treasury: Default::default(),
+            overflow_treasury: Default::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        inv.backpack.stackable_items.add(u(LUMBER), 40); // 9 of 49 short
+        inv.backpack.stackable_items.add(u(LIMESTONE), 42);
+        let mut tracker = InventoryChangeTracker::default();
+        // Without gems: refused, nothing moves (control).
+        assert!(charge_cost(&cost, false, &mut wallet, &mut inv, &mut tracker).is_err());
+        assert_eq!(wallet.balance(GOLD), 650);
+        charge_cost(&cost, true, &mut wallet, &mut inv, &mut tracker).unwrap();
+        assert_eq!(wallet.balance(GOLD), 0);
+        assert_eq!(wallet.balance(GEMS), 100 - 9, "9 lumber at 1 gem");
+        assert_eq!(inv.backpack.stackable_items.count(u(LUMBER)), 0);
+        assert_eq!(inv.backpack.stackable_items.count(u(LIMESTONE)), 0);
     }
 }
