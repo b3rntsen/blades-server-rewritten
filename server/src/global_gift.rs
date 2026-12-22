@@ -551,6 +551,26 @@ async fn deferred_payout_def(
         .map(|(def, _)| def)
 }
 
+/// A dialogue gift (an NPC's `GiftItemNode`) of one of the character's quests,
+/// or `None`: [`blades_lib::features::dialogue_gifts`]. Its id is derived from
+/// the quest, so this reads the character's quest ids (the same filter the
+/// quest list uses). Only reached for an id no other gift claims. A failed read
+/// is "no such gift".
+async fn dialogue_gift(
+    conn: &mut diesel_async::AsyncPgConnection,
+    character_id: Uuid,
+    gift_id: Uuid,
+) -> Option<GiftDef> {
+    use crate::schema::quests::dsl as q;
+    let quests: Vec<Uuid> = q::quests
+        .filter(q::character_id.eq(character_id))
+        .select(q::id)
+        .load(conn)
+        .await
+        .unwrap_or_default();
+    blades_lib::features::dialogue_gifts::resolve(gift_id, &quests)
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -830,9 +850,12 @@ async fn global_gift_view(
     // directly would serve the payload this process booted with, and would miss
     // every gift created at runtime — a Free for All opened today would not
     // exist at all until the next restart.
-    let def = crate::free_for_all::effective_gift(&app_state, &mut conn, gift_id)
-        .await
-        .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
+    let def = match crate::free_for_all::effective_gift(&app_state, &mut conn, gift_id).await {
+        Some(def) => def,
+        None => dialogue_gift(&mut conn, character_id, gift_id)
+            .await
+            .ok_or_else(|| map_gift_err(GiftError::NotFound))?,
+    };
     let claim_count = entry
         .server_state
         .0
@@ -1377,9 +1400,12 @@ pub async fn claim_global_gift(
     // directly would serve the payload this process booted with, and would miss
     // every gift created at runtime — a Free for All opened today would not
     // exist at all until the next restart.
-    let def = crate::free_for_all::effective_gift(&app_state, &mut conn, gift_id)
-        .await
-        .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
+    let def = match crate::free_for_all::effective_gift(&app_state, &mut conn, gift_id).await {
+        Some(def) => def,
+        None => dialogue_gift(&mut conn, character_id, gift_id)
+            .await
+            .ok_or_else(|| map_gift_err(GiftError::NotFound))?,
+    };
 
     // Cloned before the transaction closure takes ownership: the gear branch of
     // the reward needs the item table and the durability table.
