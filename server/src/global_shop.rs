@@ -2413,6 +2413,11 @@ pub async fn purchase_global_shop(
         current_product_purchase_tracking_ids(&app_state.static_data, product_id, now);
     let visible_tracking_ids = current_purchase_tracking_ids(&app_state.static_data, now);
     let lifetime_tracking_ids = current_lifetime_purchase_tracking_ids(&app_state.static_data, now);
+    // "Auto-sell gear from chests" (#882): a store chest is opened right here at
+    // purchase, so it is a chest-opening path like `/chests/{id}/collect` and
+    // must honour the switch too (tracker #912). Read outside the transaction,
+    // as there: a failed lookup reads as OFF and delivers the gear.
+    let autosell = crate::chest_autosell::enabled_for(&app_state.db_pool, user_id).await;
     let mut conn = app_state.db_pool.get().await.unwrap();
 
     conn.transaction(move |mut conn| {
@@ -2535,6 +2540,16 @@ pub async fn purchase_global_shop(
                     &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
                     Some(&globals.static_data.chest_loots),
                 )
+                .map(|mut rolled| {
+                    // Only a rolled store chest is a chest; every other product
+                    // (gear bundles, single items) is bought gear and is never sold.
+                    crate::chest_autosell::apply(
+                        crate::chest_autosell::seller(&globals, autosell).as_ref(),
+                        &mut rolled,
+                        &format!("store chest {product_id}"),
+                    );
+                    rolled
+                })
                 .unwrap_or(reward)
             };
 
@@ -5212,6 +5227,30 @@ mod report353_store_prestige {
         assert_eq!(
             serde_json::to_value(paid).unwrap()["town"]["levelInfo"]["experiencePoints"],
             77352
+        );
+    }
+
+    /// Tracker #912 (HauDrauf, 2026-12-22): a store chest is OPENED at purchase,
+    /// so the "Auto-sell gear from chests" switch (#882) must reach it like every
+    /// other chest-opening path. The switch is read before the transaction (a
+    /// failed query inside it would abort the purchase) and applied only to the
+    /// rolled chest, never to a bought gear bundle.
+    #[test]
+    fn store_chests_honour_chest_autosell() {
+        let src = include_str!("global_shop.rs");
+        let start = src.find("pub async fn purchase_global_shop(").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        let read = body
+            .find("chest_autosell::enabled_for(&app_state.db_pool, user_id)")
+            .expect("the purchase reads the auto-sell switch");
+        let tx = body.find("conn.transaction(").expect("transaction");
+        assert!(read < tx, "read outside (before) the transaction");
+        let roll = body.find("roll_store_chest(").expect("store chest roll");
+        let apply = body.find("chest_autosell::apply(").expect("auto-sell applied");
+        let fallback = body[roll..].find(".unwrap_or(reward)").unwrap() + roll;
+        assert!(
+            roll < apply && apply < fallback,
+            "applied to the rolled chest only, not to the recorded grant"
         );
     }
 
