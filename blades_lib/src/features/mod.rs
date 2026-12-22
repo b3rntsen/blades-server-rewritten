@@ -15,6 +15,7 @@ pub mod chests;
 pub mod craft_inputs;
 pub mod daily_reward;
 pub mod december_2026;
+pub mod dialogue_gifts;
 pub mod decoration_prestige;
 pub mod event_materials;
 pub mod free_for_all;
