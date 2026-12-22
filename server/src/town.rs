@@ -379,6 +379,9 @@ enum CostError {
     SiteNotFree,
     /// The site group does not offer this building type.
     TypeNotAllowed,
+    /// These quests must be completed first (`_requiredQuestIds` /
+    /// `_requiredToClearQuestIds`).
+    QuestRequired { quests: Vec<Uuid> },
 }
 
 impl CostError {
@@ -401,6 +404,10 @@ impl CostError {
             }
             CostError::TypeNotAllowed => {
                 BladeApiError::new(StatusCode::BAD_REQUEST, TOWN_SERVICE_ID, 9)
+            }
+            // 409, like the town-level gate it sits beside (town spec S6).
+            CostError::QuestRequired { .. } => {
+                BladeApiError::new(StatusCode::CONFLICT, TOWN_SERVICE_ID, 10)
             }
         }
     }
@@ -781,6 +788,27 @@ fn check_placement_site(
     Ok(())
 }
 
+/// Refuse with `QuestRequired` (409, code 10) unless every quest in `required`
+/// is on the character's `completedQuests` (keyed by the quest's template id
+/// for story quests — `quest::completed_quests_key` — the same set the abyss
+/// gate reads). Town spec S6: the client locks these rows itself
+/// (`GetBuildingLockedStatus` flag `QuestRequired`, `IsBuildingClearable`),
+/// and the server took any request. Retail never sent one it would refuse:
+/// all 47 captured HalfTimber placements and restyles (the only gated rows)
+/// came from a character whose last served `completedQuests` held MQ06.
+fn check_quests(required: &[Uuid], completed_quests: &Value) -> Result<(), CostError> {
+    let missing: Vec<Uuid> = required
+        .iter()
+        .copied()
+        .filter(|q| completed_quests.get(q.to_string()).is_none())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(CostError::QuestRequired { quests: missing })
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Town JSON navigation (buildings live in nested districts/segments).
 // ─────────────────────────────────────────────────────────────────────────────
@@ -999,8 +1027,15 @@ pub async fn upgrade_building(
             let cost = upgrade_cost(&globals.building_upgrades, type_id, target_level, style_id)
                 .map_err(|e| e.to_api())?;
 
-            // Town-level gate.
+            // Town-level and quest gates.
             check_town_level(&cost, &town).map_err(|e| e.to_api())?;
+            if let Some(style) = style_id {
+                check_quests(
+                    crate::town_rules::data().required_quests(type_id, style, target_level),
+                    &entry.character.0.completed_quests,
+                )
+                .map_err(|e| e.to_api())?;
+            }
 
             // Charge (gold/gems + materials); fails cleanly on insufficient funds.
             let mut tracker = InventoryChangeTracker::default();
@@ -1474,6 +1509,11 @@ pub async fn place_building(
             .map_err(|e| e.to_api())?;
 
             check_town_level(&cost, &town).map_err(|e| e.to_api())?;
+            check_quests(
+                crate::town_rules::data().required_quests(req.building_type, req.style_id, 0),
+                &entry.character.0.completed_quests,
+            )
+            .map_err(|e| e.to_api())?;
             check_placement_site(
                 &town,
                 req.segment_group_id,
@@ -1605,6 +1645,13 @@ pub async fn destroy_building(
             let mut entry = load_town_economy(&mut conn, character_id, user_id).await?;
             let mut town = take_town(&mut entry.town, &mut entry.server_state.0, &app_state_clone)?;
 
+            if let Some((type_id, _, _)) = read_building_facts(&town, building_id) {
+                check_quests(
+                    crate::town_rules::data().required_to_clear(type_id),
+                    &entry.character.0.completed_quests,
+                )
+                .map_err(|e| e.to_api())?;
+            }
             let mut tracker = InventoryChangeTracker::default();
             charge_destruction(
                 &mut town,
@@ -1714,6 +1761,11 @@ pub async fn set_building_style(
                 .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, TOWN_SERVICE_ID, 1))?;
             let cost = restyle_cost(&app_state_clone.building_upgrades, type_id, level, style_id);
             check_town_level(&cost, &town).map_err(|e| e.to_api())?;
+            check_quests(
+                crate::town_rules::data().required_quests(type_id, style_id, level),
+                &entry.character.0.completed_quests,
+            )
+            .map_err(|e| e.to_api())?;
             let mut tracker = InventoryChangeTracker::default();
             charge_cost(
                 &cost,
@@ -7625,5 +7677,90 @@ mod placement_site {
         }
         assert_eq!(n, 33);
         assert_eq!(refused_elsewhere, 32);
+    }
+}
+
+/// Town spec S6: the client's quest gates, enforced from the character's
+/// `completedQuests`.
+#[cfg(test)]
+mod quest_gates {
+    use super::restyle_charge::u;
+    use super::*;
+
+    const MQ06: &str = "1709a8bc-79dd-4a7f-b7f8-3a6022646dda";
+    const HOUSE_B: &str = "bfd7213e-b988-4237-8847-5e65e898f011";
+    const FORGE: &str = "26fdb92f-a4df-4928-a97b-dee8699af605";
+    const WALL: &str = "52291bce-3585-49e5-85e4-afbdfa5ba422";
+    const TIMBER: &str = "aa133662-053d-434e-8779-3f2a41d1271e";
+    const STONE: &str = "1d6696b3-963b-48d4-8924-d43505cb2807";
+
+    fn done() -> Value {
+        // The shape retail and the fork store: template id -> tier counter.
+        json!({ MQ06: 1, "06ee08f3-ebda-421d-9530-6cb0ed43a330": 1 })
+    }
+
+    fn not_done() -> Value {
+        json!({ "06ee08f3-ebda-421d-9530-6cb0ed43a330": 1 })
+    }
+
+    #[test]
+    fn a_halftimber_house_needs_mq06_to_be_placed_or_upgraded() {
+        let rules = crate::town_rules::data();
+        for level in 0..=2 {
+            let req = rules.required_quests(u(HOUSE_B), u(TIMBER), level);
+            assert_eq!(check_quests(req, &done()), Ok(()));
+            assert_eq!(
+                check_quests(req, &not_done()),
+                Err(CostError::QuestRequired {
+                    quests: vec![u(MQ06)]
+                }),
+                "level {level}"
+            );
+            assert_eq!(
+                check_quests(req, &Value::Null),
+                Err(CostError::QuestRequired {
+                    quests: vec![u(MQ06)]
+                }),
+                "a fresh character"
+            );
+        }
+        // Control: an ungated style passes with nothing completed.
+        assert_eq!(
+            check_quests(rules.required_quests(u(HOUSE_B), u(STONE), 0), &Value::Null),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_halftimber_wall_restyle_needs_mq06() {
+        let req = crate::town_rules::data().required_quests(u(WALL), u(TIMBER), 0);
+        assert!(check_quests(req, &not_done()).is_err());
+        assert_eq!(check_quests(req, &done()), Ok(()));
+    }
+
+    #[test]
+    fn the_forge_cannot_be_cleared_before_mq06_and_a_house_always_can() {
+        let rules = crate::town_rules::data();
+        assert!(check_quests(rules.required_to_clear(u(FORGE)), &not_done()).is_err());
+        assert_eq!(
+            check_quests(rules.required_to_clear(u(FORGE)), &done()),
+            Ok(())
+        );
+        assert_eq!(
+            check_quests(rules.required_to_clear(u(HOUSE_B)), &Value::Null),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_missing_quest_is_a_409_code_10() {
+        let e = CostError::QuestRequired {
+            quests: vec![u(MQ06)],
+        }
+        .to_api();
+        assert_eq!(
+            actix_web::ResponseError::status_code(&e),
+            StatusCode::CONFLICT
+        );
     }
 }

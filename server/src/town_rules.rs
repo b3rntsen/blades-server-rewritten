@@ -68,7 +68,6 @@ impl TownRules {
 
     /// Quests that must be completed to build / upgrade / restyle `type_id`
     /// TO `level` in `style`. Empty when the data names none.
-    #[allow(dead_code)] // read by the quest gates (S6)
     pub fn required_quests(&self, type_id: Uuid, style: Uuid, level: u64) -> &[Uuid] {
         self.quest_gates
             .get(&type_id)
@@ -79,7 +78,6 @@ impl TownRules {
     }
 
     /// Quests that must be completed before `type_id` can be torn down.
-    #[allow(dead_code)] // read by the quest gates (S6)
     pub fn required_to_clear(&self, type_id: Uuid) -> &[Uuid] {
         self.quest_gates
             .get(&type_id)
