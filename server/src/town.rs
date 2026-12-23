@@ -171,6 +171,11 @@ pub async fn set_town_name(
     let user_id = session.session.user_id;
     let character_id = path.into_inner();
     let req = body.into_inner();
+    // Retail's rules (crate::town_name): refused before anything is loaded or
+    // written, with retail's TOWN 108_50x error rows.
+    let name = crate::town_name::validate_town_name(&req.name)
+        .map_err(crate::town_name::TownNameRefusal::to_api_error)?
+        .to_string();
     let globals: Arc<ServerGlobal> = app_state.get_ref().clone();
     let mut conn = app_state.db_pool.get().await?;
 
@@ -179,7 +184,7 @@ pub async fn set_town_name(
             let mut entry = load_town_economy(&mut conn, character_id, user_id).await?;
             let mut town = take_town(&mut entry.town, &mut entry.server_state.0, &globals)?;
 
-            name_town(&mut town, &req.name);
+            name_town(&mut town, &name);
 
             // Persist the changes
             use crate::schema::characters;

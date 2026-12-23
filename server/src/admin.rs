@@ -2215,7 +2215,7 @@ const GAME_NAME_MAX_LEN: usize = 16;
 
 /// `CharacterTagData._nameValidation`: its `_validCodePointRanges` with its 507
 /// `_invalidCodePoints` removed — 253 characters, all in the BMP.
-const GAME_NAME_CHARS: &[(u32, u32)] = &[
+pub(crate) const GAME_NAME_CHARS: &[(u32, u32)] = &[
     (0x20, 0x20),   // space
     (0x27, 0x27),   // '
     (0x2d, 0x2d),   // -
