@@ -1,0 +1,454 @@
+{
+ "_meta": {
+  "generator": "script/extract_town_rules.py",
+  "source": "AssetRipper export: Levels_Districts_TownDistrict_0_Level.prefab + BuildingConstructionData.asset"
+ },
+ "siteGroups": {
+  "04a63f53-541d-444c-a4cc-8e1c63ae06ad": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "101d1b87-76fc-40b0-b00f-b7906b069fdb": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "1ebb88e2-2ca2-4ae3-9e71-5f88ebd9e239": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "2a967439-6476-4974-940a-d6b1b7469eeb": {
+   "numberOfSites": 1,
+   "allowedBuildingTypes": [
+    "a6a2de53-d65c-445a-8b55-d2a73c15b635"
+   ],
+   "permanent": true,
+   "upgradableByPlayer": false
+  },
+  "2eda57b7-3595-45b1-b1d2-cf8bec2edd7c": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "31d7026f-2467-43c9-8bdd-8b2189d29c46": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "33b764a8-f7ae-404a-a977-ac58eaae59b7": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "3a967373-b12c-446f-bf67-a223ce5dc80b": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "3c512aaf-081a-44fe-b5f5-5539994e97fa": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "43ac30e4-c6ec-4c55-a8f1-08456e6b0415": {
+   "numberOfSites": 1,
+   "allowedBuildingTypes": [
+    "84bd568d-4009-4aa7-8984-22327a383277"
+   ],
+   "permanent": true,
+   "upgradableByPlayer": false
+  },
+  "5bf05251-bc83-4dc8-b354-21e987ba7083": {
+   "numberOfSites": 1,
+   "allowedBuildingTypes": [
+    "8c6f4962-6522-42fb-bfcb-f653da832d04"
+   ],
+   "permanent": true,
+   "upgradableByPlayer": false
+  },
+  "71c4b321-825a-4fde-bdcc-c584f1d2db83": {
+   "numberOfSites": 1,
+   "allowedBuildingTypes": [
+    "52291bce-3585-49e5-85e4-afbdfa5ba422"
+   ],
+   "permanent": true,
+   "upgradableByPlayer": false
+  },
+  "84d65aec-f9df-4da0-9252-d802bcd17d9a": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "a82bd73a-532d-4210-bc3d-ff6bca748df1": {
+   "numberOfSites": 1,
+   "allowedBuildingTypes": [
+    "ce2b1c43-3391-499a-80cf-fc4fa6b92718"
+   ],
+   "permanent": true,
+   "upgradableByPlayer": false
+  },
+  "af788d76-2b66-4803-9ee5-58d14100ca37": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "af96cf3e-1e5d-4ca1-96fb-d26f7b85f8c7": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "b5a5241c-1ef8-4efa-82bd-b8f191edab95": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "d014c7af-0759-4927-9fb3-b48ecdc33695": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "e72b7e7d-4986-41b3-a3ab-073eb132419b": {
+   "numberOfSites": 1,
+   "allowedBuildingTypes": [
+    "488f91a9-7a3b-421e-82a9-e2571915beff"
+   ],
+   "permanent": true,
+   "upgradableByPlayer": false
+  },
+  "e844bade-52e5-4bdc-bf66-21548cf34e4f": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "f1131c3b-4780-447d-879f-7a17c9f64f1b": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  },
+  "fd8c182d-a12a-4806-bed0-a1ae860dc6d8": {
+   "numberOfSites": 2,
+   "allowedBuildingTypes": [
+    "0c77c0bc-b75b-4147-87b5-19230234d196",
+    "26fdb92f-a4df-4928-a97b-dee8699af605",
+    "2cbd901c-acff-463b-bfc6-bacb3f827865",
+    "597f678f-b49e-4559-96a8-266aafeca6ad",
+    "82108d94-ebf7-434f-8623-ca66d7504f27",
+    "b6c023e6-3b81-497f-9c2c-f532ecff3bb2",
+    "bfd7213e-b988-4237-8847-5e65e898f011",
+    "c2edca96-f1d6-4867-b212-e7ff81517436",
+    "e1dd10fc-8b14-4288-9b23-99b0d58388de",
+    "f2565d8c-b258-4602-9619-fb63d1e279f4"
+   ],
+   "permanent": false,
+   "upgradableByPlayer": true
+  }
+ },
+ "questGates": {
+  "26fdb92f-a4df-4928-a97b-dee8699af605": {
+   "editorName": "Forge",
+   "requiredToClear": [
+    "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+   ],
+   "styles": {}
+  },
+  "488f91a9-7a3b-421e-82a9-e2571915beff": {
+   "editorName": "Wall_D00_W01",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  },
+  "52291bce-3585-49e5-85e4-afbdfa5ba422": {
+   "editorName": "Wall_D00_W00",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  },
+  "597f678f-b49e-4559-96a8-266aafeca6ad": {
+   "editorName": "House A",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ],
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ],
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  },
+  "84bd568d-4009-4aa7-8984-22327a383277": {
+   "editorName": "Wall_D00_W03",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  },
+  "8c6f4962-6522-42fb-bfcb-f653da832d04": {
+   "editorName": "Wall_D00_W02",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  },
+  "9a05d031-197c-4a8f-b097-ec743a77cee0": {
+   "editorName": "Archway",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  },
+  "bfd7213e-b988-4237-8847-5e65e898f011": {
+   "editorName": "House B",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ],
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ],
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  },
+  "c2edca96-f1d6-4867-b212-e7ff81517436": {
+   "editorName": "House C",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ],
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ],
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  },
+  "ce2b1c43-3391-499a-80cf-fc4fa6b92718": {
+   "editorName": "MainGate",
+   "requiredToClear": [],
+   "styles": {
+    "aa133662-053d-434e-8779-3f2a41d1271e": [
+     [
+      "1709a8bc-79dd-4a7f-b7f8-3a6022646dda"
+     ]
+    ]
+   }
+  }
+ }
+}

@@ -92,6 +92,7 @@ mod supporter_agents;
 mod testchar;
 mod town;
 mod town_construction;
+mod town_rules;
 mod util;
 mod wallet;
 mod xp_bank;
@@ -769,6 +770,7 @@ async fn main() -> Result<()> {
                     .service(abyss::end_abyss)
                     .service(abyss::get_abyss)
                     .service(town::get_town)
+                    .service(town::get_town_prices)
                     // Town building lifecycle. Register the deeper `/buildings/{id}/…`
                     // paths BEFORE the bare `/buildings` collection POST so the latter
                     // (place) doesn't shadow the per-building actions.

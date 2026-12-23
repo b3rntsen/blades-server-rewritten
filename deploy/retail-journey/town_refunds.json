@@ -1,0 +1,373 @@
+{
+ "_meta": {
+  "description": "Materials retail gave back on every captured destroy, all players. Regenerate with script/extract_journey_fixtures.py --only town_refunds.json.",
+  "source": "blades-snapshot-20260607-112415.db",
+  "count": 26
+ },
+ "observations": [
+  {
+   "captureId": 9600,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 9601,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 1
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10192,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 1
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10195,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10199,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10201,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10204,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 1
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10206,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10211,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10217,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10220,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10222,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10229,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10232,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10234,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10237,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 4,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10240,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 1
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10246,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 4,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10248,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 4,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 3
+   },
+   "clean": true
+  },
+  {
+   "captureId": 10251,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 1
+   },
+   "clean": true
+  },
+  {
+   "captureId": 11425,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 25074,
+   "op": "destroy",
+   "typeId": "597f678f-b49e-4559-96a8-266aafeca6ad",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 2,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 25075,
+   "op": "destroy",
+   "typeId": "c2edca96-f1d6-4867-b212-e7ff81517436",
+   "styleId": "c462a43a-0547-4cd0-a755-5c0aff0f74f8",
+   "level": 2,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 25086,
+   "op": "destroy",
+   "typeId": "c2edca96-f1d6-4867-b212-e7ff81517436",
+   "styleId": "c462a43a-0547-4cd0-a755-5c0aff0f74f8",
+   "level": 2,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 30250,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 3,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 3,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 2
+   },
+   "clean": true
+  },
+  {
+   "captureId": 30251,
+   "op": "destroy",
+   "typeId": "bfd7213e-b988-4237-8847-5e65e898f011",
+   "styleId": "aa133662-053d-434e-8779-3f2a41d1271e",
+   "level": 0,
+   "gemsPayment": false,
+   "refund": {
+    "e7193116-d761-479b-8a20-5633737977f5": 2,
+    "fd67bbc6-20f4-44a3-9614-28265ebb8c67": 2,
+    "42d91529-c88b-4c5b-815b-b55508b4e7ef": 1
+   },
+   "clean": true
+  }
+ ]
+}
