@@ -171,6 +171,65 @@ fn repair_stored_story_row(info: &mut blades_lib::user_data::Quest) -> bool {
     repair_story_quest_difficulty(info)
 }
 
+/// Move the open event quests whose every stage is done to `gameEventQuestsFinished`.
+///
+/// Retail lists a finished event quest of a still-open event there (10 of 222
+/// captured quest lists carry one), and the stage count is
+/// `character.completedQuests[<instance questId>]`: every captured `/complete`
+/// sets it to the stages done, last served + 1 (154 of 154; control "unchanged"
+/// 0 of 154), and `gameEventQuestFinished` comes exactly when it reaches
+/// `rewards.len()` (154 of 154) — `client6/Tools/events_check.py`. The fork
+/// always sent an empty list, so a finished event stayed in `gameEventQuests`
+/// as if startable (client6 events spec, S2). A row with no `rewards` is never
+/// treated as finished.
+fn split_finished_event_quests(
+    event_quests: Vec<QuestWithId>,
+    completed_quests: &serde_json::Value,
+) -> (Vec<QuestWithId>, Vec<QuestWithId>) {
+    event_quests.into_iter().partition(|q| {
+        let tiers = q.quest.rewards.as_ref().map_or(0, Vec::len);
+        let done = completed_quests[q.quest_id.to_string()].as_i64().unwrap_or(0);
+        !(tiers > 0 && done >= tiers as i64)
+    })
+}
+
+#[cfg(test)]
+mod s2_finished_event_quests {
+    use super::*;
+
+    fn event(id: Uuid, tiers: usize) -> QuestWithId {
+        let rewards: Vec<serde_json::Value> = (0..tiers).map(|_| json!({})).collect();
+        let quest = serde_json::from_value(json!({
+            "version": 2, "type": "GAME_EVENT", "objectiveStatuses": {},
+            "difficultyLevel": 20, "seed": -5, "completed": false,
+            "gldQuestId": "a008cbbc-a164-4183-8b69-470ac8cd5707",
+            "rewards": rewards
+        }))
+        .expect("event row");
+        QuestWithId { quest_id: id, quest }
+    }
+
+    #[test]
+    fn a_quest_with_every_stage_done_is_listed_as_finished() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let cq = json!({ a.to_string(): 5, b.to_string(): 4 });
+        let (open, finished) =
+            split_finished_event_quests(vec![event(a, 5), event(b, 5), event(c, 5)], &cq);
+        assert_eq!(finished.iter().map(|q| q.quest_id).collect::<Vec<_>>(), vec![a]);
+        // control: four of five stages, and no count at all, stay open
+        assert_eq!(open.iter().map(|q| q.quest_id).collect::<Vec<_>>(), vec![b, c]);
+    }
+
+    #[test]
+    fn a_row_without_rewards_is_never_finished() {
+        let a = Uuid::new_v4();
+        let mut q = event(a, 0);
+        q.quest.rewards = None;
+        let (open, finished) = split_finished_event_quests(vec![q], &json!({ a.to_string(): 9 }));
+        assert_eq!((open.len(), finished.len()), (1, 0));
+    }
+}
+
 /// "Ordinary" excludes the two row kinds that have their own lifecycle: town jobs
 /// (rotated on the daily reset) and event quests (retired when their window
 /// closes). What is left is the quest log proper, and a completed entry there is
@@ -2058,6 +2117,11 @@ pub async fn get_quests(
                 now as i64,
             );
 
+            let (game_event_quests, game_event_quests_finished) = split_finished_event_quests(
+                game_event_quests,
+                &character.character.0.completed_quests,
+            );
+
             let mut boot_character = character.character.0;
             boot_character.current_quest_dungeon = boot_current_dungeon(
                 &mut conn,
@@ -2080,7 +2144,7 @@ pub async fn get_quests(
                 },
                 jobs,
                 game_event_quests,
-                game_event_quests_finished: Vec::new(),
+                game_event_quests_finished,
                 game_event_quests_in_warning,
                 job_pools,
             }))

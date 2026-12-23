@@ -929,7 +929,6 @@ pub async fn claim_global_gift(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
-    _body: Json<Option<serde_json::Value>>,
 ) -> Result<Json<GiftClaimResponse>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;

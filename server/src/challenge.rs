@@ -294,26 +294,14 @@ async fn resolve(
                 &globals.static_data.challenge_templates,
             );
 
-            // Resolve the targeted challenge in place.
-            let mut resolved = {
-                let c = entry
-                    .server_state
-                    .0
-                    .challenges
-                    .active
-                    .iter_mut()
-                    .find(|c| c.id == challenge_id)
-                    .ok_or_else(|| {
-                        BladeApiError::new(StatusCode::NOT_FOUND, CHALLENGE_SERVICE_ID, 1)
-                    })?;
-                c.status = if complete {
-                    ChallengeStatus::Completed
-                } else {
-                    ChallengeStatus::Abandoned
-                };
-                c.completed_timestamp = Some(now_secs());
-                c.clone()
-            };
+            // Resolve the targeted challenge in place (a refused claim returns before
+            // anything is paid or written).
+            let mut resolved = mark_resolved(
+                &mut entry.server_state.0.challenges,
+                challenge_id,
+                complete,
+                now_secs(),
+            )?;
 
             let mut tracker = InventoryChangeTracker::default();
             if complete {
@@ -367,10 +355,113 @@ async fn resolve(
     .await
 }
 
+/// Error code of a claim on a challenge whose progress has not reached its quota.
+const CLAIM_BELOW_QUOTA: u64 = 2;
+
+/// Mark one active challenge completed (`complete`) or abandoned, in place, and
+/// return it. Retail sends a claim only once the progress it last posted had
+/// reached the quota (31 of 31 captured claims; client6 events spec 2.3, gap S3),
+/// so a claim below the quota is refused here, before the caller pays anything:
+/// the challenge stays `ACTIVE` with its progress. A challenge that is not in the
+/// active set (unknown, or already resolved and dropped by [`refill`]) is a 404,
+/// which is what makes a repeated claim pay nothing.
+fn mark_resolved(
+    state: &mut ChallengeState,
+    challenge_id: Uuid,
+    complete: bool,
+    now: i64,
+) -> Result<ChallengeInstance, BladeApiError> {
+    let c = state
+        .active
+        .iter_mut()
+        .find(|c| c.id == challenge_id && c.status == ChallengeStatus::Active)
+        .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, CHALLENGE_SERVICE_ID, 1))?;
+    if complete && !c.is_complete() {
+        return Err(BladeApiError::new(
+            StatusCode::BAD_REQUEST,
+            CHALLENGE_SERVICE_ID,
+            CLAIM_BELOW_QUOTA,
+        ));
+    }
+    c.status = if complete {
+        ChallengeStatus::Completed
+    } else {
+        ChallengeStatus::Abandoned
+    };
+    c.completed_timestamp = Some(now);
+    Ok(c.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    fn one_active(progress: f64, quota: f64) -> (ChallengeState, Uuid) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
+        let pool = crate::static_loader::load(&dir).challenge_templates;
+        let mut c = ChallengeInstance::from_template(
+            &pool[0],
+            Uuid::from_u128(7),
+            Uuid::from_u128(8),
+            0,
+            0,
+        );
+        c.objective.quota = quota;
+        c.progress = progress;
+        let id = c.id;
+        (
+            ChallengeState {
+                active: vec![c],
+                ..Default::default()
+            },
+            id,
+        )
+    }
+
+    /// Gap S3: a claim below the quota is refused and changes nothing; retail never
+    /// sends one (31 of 31 claims were at quota).
+    #[test]
+    fn s3_a_claim_below_quota_is_refused_and_leaves_the_challenge_active() {
+        let (mut st, id) = one_active(4.0, 5.0);
+        let err = mark_resolved(&mut st, id, true, 100).unwrap_err();
+        assert_eq!(err.error_code(), CLAIM_BELOW_QUOTA);
+        assert_eq!(st.active[0].status, ChallengeStatus::Active);
+        assert_eq!(st.active[0].progress, 4.0);
+        assert_eq!(st.active[0].completed_timestamp, None);
+    }
+
+    /// Control: at the quota the same claim resolves; a second claim of the same id
+    /// (after the refill dropped it, or while it is still listed as COMPLETED) is a
+    /// 404, so a challenge pays once.
+    #[test]
+    fn s3_a_claim_at_quota_resolves_once() {
+        let (mut st, id) = one_active(5.0, 5.0);
+        let c = mark_resolved(&mut st, id, true, 100).unwrap();
+        assert_eq!(c.status, ChallengeStatus::Completed);
+        assert_eq!(c.completed_timestamp, Some(100));
+        assert_eq!(
+            mark_resolved(&mut st, id, true, 101)
+                .unwrap_err()
+                .error_code(),
+            1
+        );
+        st.active.retain(|c| c.status == ChallengeStatus::Active);
+        assert_eq!(
+            mark_resolved(&mut st, id, true, 102)
+                .unwrap_err()
+                .error_code(),
+            1
+        );
+    }
+
+    /// Abandon needs no progress: retail abandons at any progress (3 of 3 captured).
+    #[test]
+    fn abandon_below_quota_is_allowed() {
+        let (mut st, id) = one_active(0.0, 5.0);
+        let c = mark_resolved(&mut st, id, false, 100).unwrap();
+        assert_eq!(c.status, ChallengeStatus::Abandoned);
+    }
 
     #[test]
     fn completion_categories_are_client_known_asset_ids() {

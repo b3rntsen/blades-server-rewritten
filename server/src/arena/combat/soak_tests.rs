@@ -249,6 +249,9 @@ struct Outcome {
     victory_cards: usize,
     ended_by_timeout: usize,
     conceded: bool,
+    /// The ending sent no round result for its round (a departure, or a concession
+    /// between rounds): retail sends no op48 then (C6-CONCEDE-CORPUS).
+    ended_without_round_result: bool,
     deaths: usize,
     round_results_sent: usize,
     double_kos: usize,
@@ -418,10 +421,13 @@ fn legal(prev: u8, next: u8) -> bool {
         || e(S::PostMatch, S::DisconnectingPlayersAfterMatch)
 }
 
-/// A concession out of a walk that is not already the match-end walk.
+/// A concession or departure out of a walk that is not already the match-end walk:
+/// into PostRound(14) for a concession with a round result, or straight into
+/// BackendMatchEnd(17) without one — retail's departures and concessions between rounds
+/// (C6-CONCEDE-CORPUS: 8 → 17 in s127/s394/s517, 13 → 17 in s464/s605).
 fn legal_concede(prev: u8, next: u8) -> bool {
     use MatchState as S;
-    next == S::PostRound as u8
+    (next == S::PostRound as u8 || next == S::BackendMatchEnd as u8)
         && ![
             S::PostRound as u8,
             S::BackendMatchEnd as u8,
@@ -714,6 +720,7 @@ fn run_match(
                 };
                 if !matches!(before, FlowState::RoundEnd | FlowState::Finished) {
                     o.conceded = true;
+                    o.ended_without_round_result = m.matchend_without_post_round;
                 }
                 absorb(out, &m, &mut o, &mut wire, &mut internal)?;
             }
@@ -874,7 +881,7 @@ fn run_match(
             o.deaths, o.rounds
         ));
     }
-    if o.round_results_sent != o.rounds {
+    if o.round_results_sent + usize::from(o.ended_without_round_result) != o.rounds {
         return Err(format!(
             "{} op48 round results for {} rounds",
             o.round_results_sent, o.rounds

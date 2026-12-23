@@ -508,6 +508,66 @@ def extract_town_materials(conn, archive):
     return out
 
 
+def extract_town_refunds(conn, archive):
+    """Materials a destroy gave back, all players (town spec S3).
+
+    Same bookkeeping as `extract_town_materials`, the other way round: a destroy
+    response lists only the stackables it changed, so every listed item should
+    have RISEN by the refund. `clean` is False when a listed item had no earlier
+    count or did not rise (something unseen moved it in the window — prod's
+    corpus has one House B destroy whose copper count was 3 429 stale). The
+    building's type / style / level come from the running picture: a destroy
+    response no longer lists the building.
+    """
+    if archive:
+        body = ("COALESCE(ar.capture_bodies.request_body, c.request_body), "
+                "COALESCE(ar.capture_bodies.response_body, c.response_body)")
+        join = "LEFT JOIN ar.capture_bodies ON c.id = ar.capture_bodies.capture_id"
+    else:
+        body, join = "c.request_body, c.response_body", ""
+    sql = (f"SELECT c.id, c.method, c.url, {body} FROM api_captures c {join} "
+           f"WHERE c.url LIKE ? AND c.response_status = 200 ORDER BY c.id")
+
+    counts = defaultdict(dict)
+    known = defaultdict(dict)
+    out = []
+    for cid, method, url, req, resp in conn.execute(sql, (RETAIL_PREFIX + "/%",)):
+        path = url[len(RETAIL_PREFIX):].split("?")[0]
+        m = CHARACTER_RE.match(path)
+        resp = _json(resp)
+        if not (m and isinstance(resp, dict)):
+            continue
+        ch = m.group(1)
+        after = {}
+        inv = resp.get("inventory")
+        part = inv.get("backpack") if isinstance(inv, dict) else None
+        for it in (part.get("stackableItems") if isinstance(part, dict) else None) or []:
+            if isinstance(it, dict) and it.get("itemTemplateId"):
+                after[it["itemTemplateId"]] = it.get("count", 0)
+        op, building_id = classify_town_op(path) if method == "POST" else (None, None)
+        if op == "destroy":
+            b = known[ch].get(building_id) or {}
+            refund, clean = {}, bool(after)
+            for item, n in after.items():
+                had = counts[ch].get(item)
+                if had is None or n <= had:
+                    clean = False
+                    continue
+                refund[item] = n - had
+            out.append({
+                "captureId": cid, "op": "destroy",
+                "typeId": b.get("typeId"), "styleId": b.get("styleId"), "level": b.get("level"),
+                "gemsPayment": (_json(req) or {}).get("gemsPayment"),
+                "refund": refund, "clean": clean and bool(b),
+            })
+        if method == "GET" and "/inventories/current" in path:
+            counts[ch] = dict(after)
+        else:
+            counts[ch].update(after)
+        known[ch].update(buildings(resp.get("town")))
+    return out
+
+
 # ── 7. the endpoint inventory ────────────────────────────────────────────────
 
 def extract_endpoint_coverage(conn, archive):
@@ -546,7 +606,24 @@ def main():
     ap.add_argument("--archive", help="sibling body archive db, when bodies were moved out")
     ap.add_argument("--user", default=DEFAULT_USER)
     ap.add_argument("--out", required=True, help="output directory")
+    ap.add_argument("--only", help="write just this all-player fixture (town_refunds.json), "
+                                   "leaving the others as they are")
     args = ap.parse_args()
+
+    if args.only == "town_refunds.json":
+        conn = open_corpus(args.db, args.archive)
+        data = extract_town_refunds(conn, args.archive)
+        payload = {"_meta": {
+            "description": "Materials retail gave back on every captured destroy, all players. "
+                           "Regenerate with script/extract_journey_fixtures.py --only town_refunds.json.",
+            "source": os.path.basename(args.db), "count": len(data)}, "observations": data}
+        with open(os.path.join(args.out, args.only), "w") as fh:
+            json.dump(payload, fh, indent=1)
+            fh.write("\n")
+        print(f"  {args.only}: {len(data)}", file=sys.stderr)
+        return
+    if args.only:
+        sys.exit("--only supports town_refunds.json")
 
     conn = open_corpus(args.db, args.archive)
     rows = list(stream(conn, args.user, args.archive))
@@ -574,6 +651,7 @@ def main():
         ("objective_rewards.json", extract_objective_rewards(rows)),
         ("spawn_levels.json", extract_spawn_levels(conn, args.archive)),
         ("town_materials.json", extract_town_materials(conn, args.archive)),
+        ("town_refunds.json", extract_town_refunds(conn, args.archive)),
         ("endpoint_coverage.json", extract_endpoint_coverage(conn, args.archive)),
     ]:
         if isinstance(data, dict) and "playerEnemyPairs" in data:
@@ -589,7 +667,7 @@ def main():
             print(f"  {name}: {len(data['playerEnemyPairs'])} pairs", file=sys.stderr)
             continue
         payload = {"_meta": dict(meta, count=len(data)), "observations": data}
-        if name == "town_materials.json":
+        if name in ("town_materials.json", "town_refunds.json"):
             payload["_meta"]["user"] = "(every captured player — see extract_town_materials)"
             payload["_meta"].pop("captures")  # that count is --user's, not this scan's
         with open(os.path.join(args.out, name), "w") as fh:

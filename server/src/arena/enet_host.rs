@@ -603,6 +603,26 @@ fn drain_ws(
                 addr,
                 player_session_id,
             } => {
+                // A browser's mid-match resume: same psid, old key kept, nothing
+                // sent. Speak first with the current state, as for ENet (#430).
+                if let Some(rebind) = registry.resume_ws(addr, &player_session_id) {
+                    info!(
+                        "arena-ws: {} resumed as {addr} (psess {player_session_id}); \
+                         replaying {} current-state frame(s)",
+                        rebind.old_addr,
+                        rebind.replay.len()
+                    );
+                    if rebind.old_addr != addr {
+                        // The superseded socket, if the server has not seen it close.
+                        crate::arena::ws_transport::close_later(
+                            &rebind.old_addr,
+                            crate::arena::match_registry::disconnect_reason::TIMEOUT,
+                        );
+                    }
+                    for (channel, bytes) in &rebind.replay {
+                        send_to(host, peer_at, &addr, *channel, bytes);
+                    }
+                }
                 ws_psid.insert(addr, player_session_id);
             }
             WsEvent::Receive {
@@ -2470,6 +2490,272 @@ mod tests {
         assert!(
             registry.awaits_player(other, "psess-other"),
             "the other match keeps its slot"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // The WebSocket mid-match resume (the #430 reconnect, for browsers).
+    // ---------------------------------------------------------------------------
+
+    /// The ENet thread's view of a two-WebSocket-player match, driven by hand.
+    struct WsRig {
+        server: ArenaHost,
+        registry: Arc<MatchRegistry>,
+        peer_at: HashMap<SocketAddr, PeerID>,
+        bridge: Arc<WsBridge>,
+        ws_psid: HashMap<SocketAddr, String>,
+        http: SocketAddr,
+        vnow: std::time::Instant,
+    }
+
+    impl WsRig {
+        fn new() -> Self {
+            let _ = env_logger::builder().is_test(true).try_init();
+            let registry = MatchRegistry::new_with_reconnect(
+                4,
+                crate::arena::match_registry::ReconnectPolicy {
+                    grace: Some(Duration::from_secs(20)),
+                    new_ip: false,
+                },
+            );
+            assert!(registry.allocate(
+                &["psess-a".to_string(), "psess-b".to_string()],
+                Vec::new(),
+                Uuid::new_v4()
+            ));
+            let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server =
+                Host::new(BladesEnetSocket::new(server_sock), HostSettings::default()).unwrap();
+            let bridge = WsBridge::new();
+            let http = spawn_ws_server(bridge.clone());
+            WsRig {
+                server,
+                registry,
+                peer_at: HashMap::new(),
+                bridge,
+                ws_psid: HashMap::new(),
+                http,
+                vnow: std::time::Instant::now(),
+            }
+        }
+
+        /// One service-loop iteration (WebSocket events, optionally the match tick).
+        fn step(&mut self, tick: bool) {
+            drain_ws(
+                &mut self.server,
+                &self.registry,
+                &self.peer_at,
+                &self.bridge,
+                &mut self.ws_psid,
+            );
+            if tick {
+                self.vnow += Duration::from_millis(250);
+                for (addr, channel, bytes) in self.registry.tick_matches(self.vnow) {
+                    send_to(&mut self.server, &self.peer_at, &addr, channel, &bytes);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        /// Step until `cond` holds over the clients (drained after every step).
+        fn drive(
+            &mut self,
+            tick: bool,
+            clients: &mut [&mut WsClient],
+            cond: impl Fn(&WsRig, &[&mut WsClient]) -> bool,
+            msg: &str,
+        ) {
+            for _ in 0..2000 {
+                self.step(tick);
+                for c in clients.iter_mut() {
+                    c.drain();
+                }
+                if cond(self, clients) {
+                    return;
+                }
+            }
+            panic!("{msg}");
+        }
+
+        /// Both players keyed over WebSockets and the round live.
+        fn live_match(&mut self) -> (WsClient, WsClient) {
+            let mut a = WsClient::connect(self.http, "/ws/psess-a");
+            let mut b = WsClient::connect(self.http, "/ws/psess-b");
+            for c in [&mut a, &mut b] {
+                let (sk, pk) = gen_keypair();
+                c.send(0, &hs_c2s(&pk));
+                self.drive(
+                    false,
+                    &mut [&mut *c],
+                    |_, c| !c[0].inbox.is_empty(),
+                    "key-exchange reply",
+                );
+                assert_eq!(
+                    c.inbox[0].len(),
+                    55,
+                    "a fresh socket's first frame is the op-0x38 reply, not a replay"
+                );
+                c.crypto = Some(key_from_reply(&sk, &c.inbox[0]));
+                c.inbox.clear();
+            }
+            self.drive(
+                true,
+                &mut [&mut a, &mut b],
+                |_, c| c[1].inbox.iter().any(|m| m.ends_with(b"StateTimeout")),
+                "the round goes live",
+            );
+            a.inbox.clear();
+            b.inbox.clear();
+            (a, b)
+        }
+    }
+
+    fn saw_inround(c: &WsClient) -> bool {
+        c.inbox.iter().any(|m| {
+            m.get(1) == Some(&0x35)
+                && arena_proto::parse_netdata(&m[2..]).int(5)
+                    == Some(crate::arena::combat::state::MatchState::InRound as i64)
+        })
+    }
+
+    fn damaged(c: &WsClient) -> bool {
+        c.inbox.iter().any(|m| {
+            m.len() > 2 && m[1] == 0x36 && arena_proto::parse_netdata(&m[2..]).int(3) == Some(50)
+        })
+    }
+
+    /// A browser player's socket drops mid-match; the server parks the slot. A new
+    /// socket for the same playerSessionId that keeps the old key and sends NOTHING is
+    /// sent the current state under that key, and its input then reaches the match.
+    /// Control: after the match finishes, the same resume gets nothing.
+    #[test]
+    fn ws_resume_of_a_parked_slot_replays_state_under_the_old_key() {
+        let mut rig = WsRig::new();
+        let (mut a, mut b) = rig.live_match();
+        let old_key = b.crypto.clone();
+
+        // The drop: the server sees the socket close and parks the slot.
+        b.s.shutdown(std::net::Shutdown::Both).unwrap();
+        rig.drive(
+            false,
+            &mut [&mut a],
+            |r, _| r.ws_psid.len() == 1,
+            "the server notices the drop",
+        );
+        assert_eq!(
+            rig.registry.active_count(),
+            1,
+            "the match survives the drop"
+        );
+        assert!(a.inbox.is_empty(), "the opponent is told nothing");
+
+        // The resume: same psid, old key, silent.
+        let mut b2 = WsClient::connect(rig.http, "/ws/psess-b");
+        b2.crypto = old_key;
+        rig.drive(
+            false,
+            &mut [&mut b2],
+            |_, c| saw_inround(c[0]) && c[0].inbox.iter().any(|m| m.ends_with(b"StateTimeout")),
+            "the silent resumed socket is sent the live MatchState and flow trigger",
+        );
+        assert!(
+            b2.inbox.iter().all(|m| m.first() == Some(&0xBE)),
+            "every replayed frame decrypts under the old key"
+        );
+        assert_eq!(rig.registry.debug_list()[0].peers.len(), 2);
+        assert!(
+            rig.registry.debug_list()[0]
+                .peers
+                .iter()
+                .any(|p| p.player_session_id == "psess-b" && p.rebind_count == 1)
+        );
+
+        // Inbound routing: the resumed socket's input lands on the opponent.
+        b2.inbox.clear();
+        b2.send_enc(0x84, 0x36);
+        rig.drive(
+            true,
+            &mut [&mut a, &mut b2],
+            |_, c| damaged(c[0]),
+            "the opponent receives ReceiveDamage from the resumed socket's input",
+        );
+        // Outbound routing: the match keeps talking to the new socket.
+        b2.inbox.clear();
+        rig.drive(
+            true,
+            &mut [&mut b2],
+            |_, c| !c[0].inbox.is_empty(),
+            "the resumed socket keeps receiving the match",
+        );
+
+        // Control: once the match is finished, a resume is not one.
+        a.send_enc(0x1C, arena_proto::GameMessageId::ConcedeMatch as u8);
+        rig.drive(
+            true,
+            &mut [&mut a, &mut b2],
+            |r, _| !r.registry.take_finished_peers().is_empty(),
+            "the match finishes",
+        );
+        let mut late = WsClient::connect(rig.http, "/ws/psess-b");
+        late.crypto = b2.crypto.clone();
+        for _ in 0..200 {
+            rig.step(false);
+            late.drain();
+        }
+        assert!(late.inbox.is_empty(), "a finished match replays nothing");
+    }
+
+    /// The resume arrives before the server has seen the old socket close (a
+    /// half-open TCP connection): the new socket takes the slot at once and the old
+    /// one is closed with DisconnectReason.Timeout; its late close concedes nothing.
+    /// Controls: a playerSessionId with no admitted player and one that is not the
+    /// caller's get nothing, and the fresh match's op-0x38 path is untouched.
+    #[test]
+    fn ws_resume_supersedes_a_socket_the_server_still_thinks_is_open() {
+        let mut rig = WsRig::new();
+
+        // Control 1: before op-0x38, connecting with the psid replays nothing (the
+        // fresh path still needs a key exchange — `live_match` asserts the first
+        // frame is the 55-byte reply).
+        let mut stranger = WsClient::connect(rig.http, "/ws/psess-nobody");
+        let (mut a, mut b) = rig.live_match();
+        for _ in 0..50 {
+            rig.step(false);
+            stranger.drain();
+        }
+        assert!(stranger.inbox.is_empty(), "an unknown psid is sent nothing");
+
+        let mut b2 = WsClient::connect(rig.http, "/ws/psess-b");
+        b2.crypto = b.crypto.clone();
+        rig.drive(
+            false,
+            &mut [&mut b, &mut b2],
+            |_, c| c[0].closed.is_some() && saw_inround(c[1]),
+            "the resumed socket gets the state and the superseded one is closed",
+        );
+        let (code, why) = b.closed.clone().unwrap();
+        assert_eq!(code, 1000);
+        assert!(why.contains("DisconnectReason 2"), "{why}");
+        // The old socket's Disconnect arrives after the rebind and must not concede.
+        rig.drive(
+            false,
+            &mut [],
+            |r, _| r.ws_psid.len() == 3,
+            "the superseded socket's close is drained",
+        );
+        assert_eq!(rig.registry.active_count(), 1);
+        assert_eq!(
+            rig.registry.debug_list()[0].peers.len(),
+            2,
+            "nobody conceded"
+        );
+        b2.inbox.clear();
+        b2.send_enc(0x84, 0x36);
+        rig.drive(
+            true,
+            &mut [&mut a, &mut b2],
+            |_, c| damaged(c[0]),
+            "the resumed socket's input reaches the opponent",
         );
     }
 }

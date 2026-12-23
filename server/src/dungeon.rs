@@ -821,6 +821,22 @@ pub(crate) async fn character_level(
 /// -378231763, -563233043, -698353239, -969030930, 1825418945). Keeping one seed
 /// for the whole window put every container, breakable and enemy in the same spot
 /// run after run (report #567).
+/// The `dungeonStatus.seed` a first enter reports: the quest's own `seed`.
+///
+/// The client lays the dungeon out from `quest.seed`; `dungeonStatus.seed` only
+/// repeats it. Captured retail: on 154 of 154 event enters with a
+/// `dungeonInstance` the status seed equals the quest's seed as last served
+/// (control: equal to the previous run's first-entry seed, 0 of 115). Both were
+/// a fresh unsigned `rand::random::<u32>()`, unrelated to the quest (client6
+/// events spec, S1). Retail's seed is signed 32-bit; a value outside that range
+/// or a non-integer (never served by this server) falls back to a fresh signed one.
+pub(crate) fn layout_seed(quest_seed: &serde_json::Number) -> i64 {
+    quest_seed
+        .as_i64()
+        .filter(|s| i32::try_from(*s).is_ok())
+        .unwrap_or_else(|| i64::from(rand::random::<i32>()))
+}
+
 pub(crate) fn reset_event_instance_for_next_run(info: &mut Quest) {
     info.completed = false;
     info.seed = serde_json::Number::from(rand::random::<i32>());
@@ -1180,7 +1196,7 @@ async fn enter_ordinary_dungeon(
                     algorithm_version: 1,
                     current_state: body.current_state,
                     enemy_status: HashMap::default(),
-                    seed: rand::random::<u32>() as i64,
+                    seed: layout_seed(&quest.info.0.seed),
                     level: quest_dungeon_level(
                         quest.info.0.difficulty_level,
                         quest.generated_data.0.as_ref(),
@@ -1277,6 +1293,33 @@ mod event_dungeon_shadowing_guard {
 #[cfg(test)]
 mod event_seed_567 {
     use super::*;
+
+    /// Client6 events spec S1: a first enter reports the quest's own seed,
+    /// negative values included; control: a fresh run's seed (after the reset
+    /// that follows a completion) is reported, not the old one.
+    #[test]
+    fn enter_reports_the_quests_own_seed() {
+        for s in [1234_i64, -1_853_221_907, 0, i64::from(i32::MAX), i64::from(i32::MIN)] {
+            assert_eq!(layout_seed(&serde_json::Number::from(s)), s);
+        }
+        let mut info: Quest = serde_json::from_value(serde_json::json!({
+            "version": 2, "type": "GAME_EVENT", "objectiveStatuses": {},
+            "difficultyLevel": 40, "seed": 1234,
+            "gldQuestId": "a008cbbc-a164-4183-8b69-470ac8cd5707", "completed": true
+        }))
+        .expect("quest row");
+        reset_event_instance_for_next_run(&mut info);
+        let fresh = layout_seed(&info.seed);
+        assert_eq!(fresh, info.seed.as_i64().unwrap(), "the reset row's seed is the one reported");
+        assert_ne!(fresh, 1234, "control: not the finished run's seed");
+    }
+
+    /// Out of the signed 32-bit range (never served) falls back to a signed value.
+    #[test]
+    fn an_out_of_range_seed_falls_back_to_a_signed_one() {
+        let s = layout_seed(&serde_json::Number::from(5_000_000_000_i64));
+        assert!(i32::try_from(s).is_ok());
+    }
 
     /// Report #567: retail rolled a new event layout seed on every exit after a
     /// completed run; we kept the instance's seed forever, so containers stood in
@@ -2431,6 +2474,9 @@ async fn handle_event_dungeon_entry(
             // instance after every completed run, and so does ours now; this catches
             // rows left `completed` by the old exit, which never reset them, so that
             // the run's `/complete` is not mistaken for a replay and left unpaid.
+            // The quest row's seed after any reset below: retail's dungeonStatus.seed
+            // repeats it (154 of 154 captured event enters), so it is read back here.
+            let mut row_seed: Option<serde_json::Number> = None;
             {
                 use crate::schema::quests::dsl as q;
                 let row = q::quests
@@ -2445,6 +2491,7 @@ async fn handle_event_dungeon_entry(
                     if row.info.0.completed {
                         reset_event_instance_for_next_run(&mut row.info.0);
                     }
+                    row_seed = Some(row.info.0.seed.clone());
                     row.generated_data.0 = Some(dungeon_data.clone());
                     diesel::update(
                         q::quests.filter(q::id.eq(instance_quest_id).and(q::character_id.eq(owner_id))),
@@ -2466,7 +2513,7 @@ async fn handle_event_dungeon_entry(
                 collected_chests: HashSet::default(),
                 collected_item_loot: HashSet::default(),
                 enemy_status: HashMap::default(),
-                seed: rand::random::<u32>() as i64,
+                seed: row_seed.as_ref().map(layout_seed).unwrap_or_else(|| i64::from(rand::random::<i32>())),
                 level: enemy_level as u64,
                 version: 1,
             };
