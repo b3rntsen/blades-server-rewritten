@@ -36,6 +36,8 @@ mod analytics;
 mod analytics_events;
 mod announcements;
 mod arena;
+#[cfg(test)]
+mod bodiless_post_tests;
 mod authored_announcements;
 mod authentification;
 mod challenge;
