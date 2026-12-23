@@ -509,7 +509,6 @@ pub async fn open_shop(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<OpenShopResponse>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let (character_id, shop_id) = path.into_inner();
@@ -532,7 +531,6 @@ pub async fn refresh_loot(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<OpenShopResponse>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let (character_id, shop_id) = path.into_inner();
@@ -1121,7 +1119,6 @@ pub async fn open_social_shop(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid, Uuid, Uuid)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<SocialShopEnvelope<SocialOpenInner>>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;

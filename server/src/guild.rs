@@ -2004,7 +2004,6 @@ pub async fn join_guild(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, String)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<MemberResponse>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
@@ -2069,7 +2068,6 @@ pub async fn apply_to_guild(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, String)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<GuildApplicationResponse>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
@@ -2181,7 +2179,6 @@ pub async fn approve_application(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<MemberResponse>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
@@ -2468,7 +2465,6 @@ pub async fn deny_application(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<Value>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
@@ -2740,7 +2736,6 @@ pub async fn leave_guild(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<Uuid>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<Value>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
@@ -3647,7 +3642,6 @@ pub async fn kick_member(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<Value>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let (character_id, member_user_id) = path.into_inner();
@@ -3678,7 +3672,6 @@ pub async fn ban_member(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<(Uuid, Uuid)>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<Value>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let (character_id, member_user_id) = path.into_inner();
@@ -5642,7 +5635,6 @@ pub async fn redeem_exchange(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<Uuid>,
-    _body: Json<Option<Value>>,
 ) -> Result<Json<RedeemResponse>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let user_id = session.session.user_id;
