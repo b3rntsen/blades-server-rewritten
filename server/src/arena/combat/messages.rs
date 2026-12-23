@@ -1374,6 +1374,10 @@ pub fn match_post_round_info(
     conceded: bool,
 ) -> Vec<u8> {
     let latest = round_results.last().map(|(w, l)| (w.as_str(), l.as_str()));
+    let match_winner = match (is_match_ended, latest) {
+        (true, Some((w, _))) => w,
+        _ => "",
+    };
     post_round_info(
         match_net_object_id,
         round_results,
@@ -1381,6 +1385,43 @@ pub fn match_post_round_info(
         match_id,
         is_match_ended,
         conceded,
+        match_winner,
+    )
+}
+
+/// op48 for a CONCESSION, as one recipient sees it. `round_results` is cumulative and
+/// ends with the conceded round, (survivor, conceder).
+///
+/// The survivor's copy is [`match_post_round_info`] with `MatchConceded` and
+/// `IsMatchEnded` set — W = survivor at 12, L = conceder at 13, p16 = survivor. It
+/// matches both captured concessions field for field (s168 1039937, s394 2787937;
+/// docs/client6-arena-review.md "C6-CONCEDE-CORPUS" in newblades-project).
+///
+/// The conceder's copy is the same frame with `WinnerPlayerId` (12) EMPTY. No capture
+/// holds a conceder's copy, but retail's client only reaches its "Conceded!" branch
+/// that way: `PvpHUDMenu$$OnMatchPostRound@0x18E5D84` shows state 14
+/// (`PLAYER_CONCEDED_STRING`) for `MatchConceded` with an empty winner, and for the
+/// survivor's frame it would show a lost round instead. 13, 14, 15 and 16 stay as the
+/// survivor's, so the cumulative slots, the tally and the match winner agree.
+pub fn match_post_conceded_info(
+    match_net_object_id: i32,
+    round_results: &[(String, String)],
+    match_id: &str,
+    to_conceder: bool,
+) -> Vec<u8> {
+    let (survivor, conceder) = round_results
+        .last()
+        .map(|(w, l)| (w.as_str(), l.as_str()))
+        .unwrap_or(("", ""));
+    let latest_w = if to_conceder { "" } else { survivor };
+    post_round_info(
+        match_net_object_id,
+        round_results,
+        Some((latest_w, conceder)),
+        match_id,
+        true,
+        true,
+        survivor,
     )
 }
 
@@ -1401,6 +1442,7 @@ pub fn match_post_tied_round_info(
         match_id,
         false,
         false,
+        "",
     )
 }
 
@@ -1411,6 +1453,9 @@ fn post_round_info(
     match_id: &str,
     is_match_ended: bool,
     conceded: bool,
+    // MatchWinnerPlayerId (16): the OVERALL winner, non-empty in exactly the frames
+    // where IsMatchEnded is true (271 + 53 captured frames, no exceptions).
+    match_winner: &str,
 ) -> Vec<u8> {
     // The client tallies the displayed score from this cumulative array, so every
     // completed round must be present, in order. Slots are (5,6), (7,8), (9,10) —
@@ -1431,10 +1476,6 @@ fn post_round_info(
 
     // The most recent round's winner/loser is repeated at 12/13 in every capture.
     let (latest_w, latest_l) = latest.unwrap_or(("", ""));
-
-    // MatchWinnerPlayerId names the OVERALL winner and is non-empty in exactly the
-    // frames where IsMatchEnded is true (271 + 53 captured frames, no exceptions).
-    let match_winner = if is_match_ended { latest_w } else { "" };
 
     let mut w = NetDataWriter::new();
     w.int(0, match_net_object_id)
@@ -2975,6 +3016,54 @@ mod tests {
             Some(a),
             "the non-conceding player is the winner"
         );
+    }
+
+    /// C6-CONCEDE-CORPUS: a concession's op48 per recipient. The survivor's copy is
+    /// the captured frame (s394 2787937: 1-1 into round 2, W = survivor, L = conceder,
+    /// conceded, ended, p16 = survivor); the conceder's copy differs ONLY in an empty
+    /// `WinnerPlayerId` (12), which is what retail's `OnMatchPostRound` needs to show
+    /// "Conceded!" rather than a lost round.
+    #[test]
+    fn a_concession_op48_empties_the_winner_only_for_the_conceder() {
+        let opp = "7a94001c-0000-0000-0000-000000000000"; // conceder (won round 1)
+        let me = "00749910-0000-0000-0000-000000000000"; // survivor
+        let mid = "88e9347a-f060-40d6-b796-a61b8c4d233e";
+        let rounds = [
+            (opp.to_string(), me.to_string()),
+            (me.to_string(), opp.to_string()),
+        ];
+        let survivor = match_post_conceded_info(123, &rounds, mid, false);
+        let conceder = match_post_conceded_info(123, &rounds, mid, true);
+
+        // The survivor's copy is byte-identical to the generic conceded frame.
+        assert_eq!(
+            survivor,
+            match_post_round_info(123, &rounds, mid, true, true),
+            "the survivor's op48 is unchanged"
+        );
+        let s = arena_proto::parse_netdata(&survivor[2..]);
+        assert_eq!(s.string(5), Some(opp));
+        assert_eq!(s.string(6), Some(me));
+        assert_eq!(s.string(7), Some(me));
+        assert_eq!(s.string(8), Some(opp));
+        assert_eq!(s.int(11), Some(1));
+        assert_eq!(s.string(12), Some(me), "survivor: p12 = survivor");
+        assert_eq!(s.string(13), Some(opp));
+        assert_eq!(s.int(14), Some(1));
+        assert_eq!(s.int(15), Some(1));
+        assert_eq!(s.string(16), Some(me));
+        assert_eq!(s.int(17), Some(0));
+
+        let c = arena_proto::parse_netdata(&conceder[2..]);
+        assert_eq!(c.string(12), Some(""), "conceder: p12 WinnerPlayerId empty");
+        assert_eq!(c.string(13), Some(opp), "conceder: p13 still the conceder");
+        assert_eq!(c.int(14), Some(1), "conceder: MatchConceded");
+        assert_eq!(c.int(15), Some(1), "conceder: IsMatchEnded");
+        assert_eq!(c.string(16), Some(me), "conceder: p16 still the survivor");
+        // Every other prop agrees with the survivor's copy.
+        for p in (0..=18u8).filter(|&p| p != 12) {
+            assert_eq!(s.props.get(&p), c.props.get(&p), "prop {p} differs");
+        }
     }
 
     /// The carrier-`0x36` GameMessageId reader + the combat/non-combat split that
