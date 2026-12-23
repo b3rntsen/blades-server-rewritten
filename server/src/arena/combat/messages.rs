@@ -1565,6 +1565,30 @@ pub const ARENA_GOLD_CURRENCY_UUID: &str = "f8d27767-a85e-4fd6-a5bb-bf8a13d0daa2
 ///
 /// op48 already had this right (`match_post_round_info`, capture-pinned across 375
 /// frames) and this message's header mirrors op48, so it takes the same array.
+/// op49's ending trailer: propId 14 `MatchConceded` and propId 15 `DisconnectReason`
+/// (`BGS.Game.Network.Shared.DisconnectReason`, dump.cs TypeDefIndex 12558).
+///
+/// Retail's client plays the `Pvp_VictoryScreen_Disconnected` card for the winner
+/// when the reason is 24 `OtherPlayerTimedOut` or 25 `OtherPlayerQuit`
+/// (`PvpVictoryMenu$$SetupWinner@0x17E92CC`). Across the corpus's 129 distinct op49
+/// cards: 121 played-out matches send (false, 0); the 3 concessions in a round and
+/// the 2 between rounds send (true, 0); the 5 departures send (false, 24) with an
+/// empty `LoserPlayerId`. 25 never appears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardEnding {
+    pub match_conceded: bool,
+    pub disconnect_reason: u8,
+}
+
+impl CardEnding {
+    /// A match fought to its last round.
+    pub const PLAYED_OUT: Self = Self { match_conceded: false, disconnect_reason: 0 };
+    /// The loser pressed the exit button.
+    pub const CONCEDED: Self = Self { match_conceded: true, disconnect_reason: 0 };
+    /// The loser's connection went away: `DisconnectReason.OtherPlayerTimedOut`.
+    pub const OPPONENT_DEPARTED: Self = Self { match_conceded: false, disconnect_reason: 24 };
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn match_end_match(
     match_net_object_id: i32,
@@ -1579,6 +1603,8 @@ pub fn match_end_match(
     // this match's update. See the propId-16 doc note above; 0 is wrong except in
     // the degenerate case where the opponent's post-match trophies really are 0.
     opponent_trophy_count: i64,
+    // propIds 14 / 15 — see [`CardEnding`].
+    ending: CardEnding,
 ) -> Vec<u8> {
     // propIds 5..10 are `RoundInfos[3]` — the per-round (winner, loser) pairs, in
     // order, with unused slots empty. Exactly op48's layout, which this message's
@@ -1608,8 +1634,8 @@ pub fn match_end_match(
         .string(11, winner_char_uuid)
         .string(12, loser_char_uuid)
         .string(13, results_json)
-        .bool(14, false)
-        .byte(15, 0)
+        .bool(14, ending.match_conceded)
+        .byte(15, ending.disconnect_reason)
         // p16 OpponentTrophyCount — this recipient's opponent's post-match trophies
         // (s506=757). Clamped into i32 range; real trophy counts never approach it.
         .int(
@@ -3313,7 +3339,7 @@ mod tests {
             (winner.to_string(), loser.to_string()),
             (winner.to_string(), loser.to_string()),
         ];
-        let got = match_end_match(123, &rounds, winner, loser, 3, rj, 757);
+        let got = match_end_match(123, &rounds, winner, loser, 3, rj, 757, CardEnding::PLAYED_OUT);
 
         assert_eq!(
             &got[0..2],
@@ -3383,7 +3409,7 @@ mod tests {
             (a.to_string(), b.to_string()),
             (a.to_string(), b.to_string()),
         ];
-        let got = match_end_match(123, &rounds, a, b, 3, "{}", 0);
+        let got = match_end_match(123, &rounds, a, b, 3, "{}", 0, CardEnding::PLAYED_OUT);
         let nd = arena_proto::parse_netdata(&got[2..]);
 
         assert_eq!(nd.string(5), Some(b), "round 1 was won by B");
@@ -3409,7 +3435,7 @@ mod tests {
         let a = "1131a037-716c-49cc-b165-32d8ddc14f49";
         let b = "38c987fd-c42b-4ea6-b869-c8d4c03055f9";
         let rounds = [(a.to_string(), b.to_string())];
-        let got = match_end_match(123, &rounds, a, b, 3, "{}", 0);
+        let got = match_end_match(123, &rounds, a, b, 3, "{}", 0, CardEnding::PLAYED_OUT);
         let nd = arena_proto::parse_netdata(&got[2..]);
 
         assert_eq!(nd.string(5), Some(a));
