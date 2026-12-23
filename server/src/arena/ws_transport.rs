@@ -346,14 +346,21 @@ pub async fn arena_match_ws(
     let Ok(session) = looked_up.get_session_or_error() else {
         return Ok(HttpResponse::Unauthorized().body("unknown session"));
     };
+    let user = session.session.user_id;
     // The match this user was handed by matchmaking names their playerSessionId.
+    // Once that match is under way the remembered `Succeeded` may be gone (a
+    // reconnected matchmaking socket forgets a match that no longer awaits the
+    // player), so a mid-match resume falls back to the slot the account already
+    // holds. That slot was admitted, so this never opens a fresh match.
     let psid = match session.session.pending_match().map(|p| p.message) {
         Some(MatchmakingMessage::Succeeded {
             player_session_id, ..
         }) => player_session_id,
-        _ => return Ok(HttpResponse::Conflict().body("no pending arena match")),
+        _ => match app_state.arena.registry.resumable_psid(user) {
+            Some(psid) => psid,
+            None => return Ok(HttpResponse::Conflict().body("no pending arena match")),
+        },
     };
-    let user = session.session.user_id;
     let Some(slot) = bridge.acquire_user_slot(user) else {
         warn!("arena-ws: user {user} already holds {MAX_SOCKETS_PER_USER} arena sockets");
         return Ok(HttpResponse::TooManyRequests().finish());
@@ -435,6 +442,10 @@ async fn run_socket(
             }
             out = rx.recv() => match out {
                 Some(WsOut::Frame(frame)) => {
+                    // The server only speaks to a bound socket: a key-exchange reply,
+                    // or the state replay of a resume (whose client sends nothing
+                    // first), so the handshake deadline no longer applies.
+                    spoke = true;
                     if session.binary(frame).await.is_err() { break; }
                 }
                 Some(WsOut::Close(reason)) => {

@@ -1679,6 +1679,106 @@ impl MatchRegistry {
         Some(rebind)
     }
 
+    /// A WebSocket peer at `peer` opened for `player_session_id` (an authenticated
+    /// upgrade, see `ws_transport`). When that id names a player already admitted
+    /// into an unfinished match, this is the browser's mid-match resume: the
+    /// client keeps its key and nonce, sends nothing, and waits for the server to
+    /// speak (the WebSocket form of the #430 ENet reconnect). Move the slot here
+    /// and return the current-state replay, encrypted under the existing key.
+    ///
+    /// Resumed: a parked slot (its socket dropped inside the reconnect grace), from
+    /// either transport; and a slot still bound to an older WebSocket peer whose
+    /// Disconnect the ENet thread has not drained yet. The older socket is then the
+    /// abandoned generation and the caller closes it. A live ENet slot is never
+    /// taken over by a socket.
+    ///
+    /// Not resumed (`None`, today's behaviour): an id with no admitted player (a
+    /// fresh match still needs its op-0x38), a finished match, or an id that is
+    /// already bound to `peer`.
+    pub fn resume_ws(
+        &self,
+        peer: SocketAddr,
+        player_session_id: &str,
+    ) -> Option<EncryptedPeerRebind> {
+        if player_session_id.is_empty() {
+            return None;
+        }
+        let mut addr_index = self.addr_index.lock().unwrap();
+        if addr_index.contains_key(&peer) {
+            return None;
+        }
+        let mut matches = self.matches.lock().unwrap();
+        let mut candidate: Option<(Uuid, usize)> = None;
+        for (gsid, m) in matches.iter() {
+            if m.instance.is_finished() {
+                continue;
+            }
+            for (player_idx, player) in m.players.iter().enumerate() {
+                if player.player_session_id != player_session_id {
+                    continue;
+                }
+                let parked = player.dropped_at.is_some();
+                if !parked && !crate::arena::ws_transport::is_ws_addr(&player.addr) {
+                    continue;
+                }
+                if candidate.is_some() {
+                    warn!(
+                        "match registry: refusing ambiguous WebSocket resume for psess \
+                         {player_session_id}"
+                    );
+                    return None;
+                }
+                candidate = Some((*gsid, player_idx));
+            }
+        }
+        let (gsid, player_idx) = candidate?;
+        let m = matches
+            .get_mut(&gsid)
+            .expect("resume candidate match exists");
+        let old_peer = m.players[player_idx].addr;
+        let parked = m.players[player_idx].dropped_at.is_some();
+        info!(
+            "match registry: WebSocket resume {old_peer} → {peer} in match {gsid} (psess \
+             {player_session_id}; {})",
+            if parked {
+                "slot was parked"
+            } else {
+                "old socket not yet closed"
+            },
+        );
+        let rebind = migrate_player(m, &mut addr_index, player_idx, peer);
+        let now = Instant::now();
+        self.note_addr_owner(old_peer, gsid, now);
+        self.note_addr_owner(peer, gsid, now);
+        Some(rebind)
+    }
+
+    /// The `playerSessionId` `account` holds in an unfinished match it has already
+    /// joined, if any: what an arena socket upgrade binds to once the session's
+    /// remembered `MatchmakingSucceeded` is gone (a reconnected matchmaking socket
+    /// forgets a match that no longer awaits the player). Only a slot whose psid
+    /// was admitted counts, so this never opens a fresh match to anyone.
+    pub fn resumable_psid(&self, account: Uuid) -> Option<String> {
+        let matches = self.matches.lock().unwrap();
+        for m in matches.values() {
+            if m.instance.is_finished() {
+                continue;
+            }
+            for (slot, acc) in m.slot_accounts.iter().enumerate() {
+                if *acc != Some(account) {
+                    continue;
+                }
+                let Some((psid, _)) = m.psid_to_slot.iter().find(|(_, s)| **s == slot) else {
+                    continue;
+                };
+                if m.players.iter().any(|p| &p.player_session_id == psid) {
+                    return Some(psid.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// Record that `account` made an authenticated HTTP request from `ip` (#506).
     /// Only accounts holding a slot in an unfinished match are remembered, on that
     /// match, so this is a no-op for everyone not fighting. Called for every
@@ -3488,6 +3588,53 @@ mod tests {
         ));
         reg.set_slot_accounts(gsid, &[Some(accounts[0]), Some(accounts[1])]);
         gsid
+    }
+
+    /// An arena socket upgrade whose session forgot its `MatchmakingSucceeded` binds
+    /// to the slot its account already holds, but only once that slot was admitted
+    /// (never a fresh match), only for that account, and never after the match ended.
+    #[test]
+    fn resumable_psid_names_only_an_admitted_slot_of_the_account() {
+        let reg = MatchRegistry::new(4);
+        let gsid = Uuid::new_v4();
+        let (me, them) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(reg.allocate(&["ps-me".into(), "ps-them".into()], Vec::new(), gsid));
+        reg.set_slot_accounts(gsid, &[Some(me), Some(them)]);
+        assert_eq!(
+            reg.resumable_psid(me),
+            None,
+            "not admitted yet: fresh match"
+        );
+        let ws: SocketAddr = "[100::7]:1".parse().unwrap();
+        reg.admit(ws, "ps-me", &[9u8; 32]).expect("admitted");
+        assert_eq!(reg.resumable_psid(me).as_deref(), Some("ps-me"));
+        assert_eq!(reg.resumable_psid(them), None, "their slot is not admitted");
+        assert_eq!(reg.resumable_psid(Uuid::new_v4()), None, "a stranger");
+        // A second socket for the same psid supersedes the live WebSocket slot…
+        let ws2: SocketAddr = "[100::8]:1".parse().unwrap();
+        let rebind = reg.resume_ws(ws2, "ps-me").expect("resumed");
+        assert_eq!(rebind.old_addr, ws);
+        assert!(reg.is_active(&ws2) && !reg.is_active(&ws));
+        // …but an unknown psid, or one bound to the asking address, is not a resume.
+        assert!(
+            reg.resume_ws("[100::9]:1".parse().unwrap(), "ps-them")
+                .is_none()
+        );
+        assert!(reg.resume_ws(ws2, "ps-me").is_none());
+    }
+
+    /// A live ENet slot is never taken over by a WebSocket presenting its psid.
+    #[test]
+    fn resume_ws_leaves_a_live_enet_slot_alone() {
+        let reg = MatchRegistry::new(4);
+        assert!(reg.allocate(&["ps-enet".into()], Vec::new(), Uuid::new_v4()));
+        let enet: SocketAddr = "10.99.0.5:5000".parse().unwrap();
+        reg.admit(enet, "ps-enet", &[9u8; 32]).expect("admitted");
+        assert!(
+            reg.resume_ws("[100::a]:1".parse().unwrap(), "ps-enet")
+                .is_none()
+        );
+        assert!(reg.is_active(&enet));
     }
 
     /// The ENet CONNECT event, then the op-0x38 key exchange.
