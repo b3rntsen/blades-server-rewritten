@@ -1311,7 +1311,7 @@ impl MatchInstance {
     /// clean return to lobby instead of waiting out `MATCH_MAX_AGE` (10 min) in a
     /// frozen arena.
     ///
-    /// Returns the immediate op48 (`MatchConceded`) + op79 `RoundEnd` + PostRound(14)
+    /// Returns the immediate op79 `RoundEnd` + PostRound(14) + op48 (`MatchConceded`)
     /// frames for the surviving fighter(s); the subsequent match-end walk
     /// (BackendMatchEnd → PostMatch → DisconnectingPlayers) rides `on_tick`'s
     /// `RoundEnd` branch, exactly as for a 2-0. Empty (no-op) when the match is already
@@ -1397,13 +1397,17 @@ impl MatchInstance {
 
         let round_results = self.combat.decided_round_results();
 
-        let result = messages::match_post_round_info(
-            self.combat.match_net_object_id,
-            &round_results,
-            &self.combat.game_session_id,
-            true, // the departure ends the match
-            true, // MatchConceded — the opponent left
-        );
+        // op48 per recipient (C6-CONCEDE-CORPUS): the survivor's copy is the captured
+        // frame; the conceder's has an empty WinnerPlayerId, so retail's client shows
+        // "Conceded!" instead of a lost round.
+        let result_for = |slot: usize| {
+            messages::match_post_conceded_info(
+                self.combat.match_net_object_id,
+                &round_results,
+                &self.combat.game_session_id,
+                slot == loser_slot,
+            )
+        };
         // Match net-object → PostRound(14); same 3.0 s timeout as a round-ending death
         // (resolve.rs MATCH_STATE_POST_ROUND_TIMEOUT).
         let post_round = messages::update_match(
@@ -1418,15 +1422,19 @@ impl MatchInstance {
         // A concession inside a round-ending death's ~216 ms window supersedes that
         // round's still-unsent result: its op48 would name fewer rounds than the
         // concession just recorded. The death itself (op29 + RoundEnd) still goes out.
+        //
+        // Retail's order is a normal round end's: op79 RoundEnd → PostRound(14) → op48
+        // (s394 2787931 → 2787936 → 2787937; s168 1039930 → 1039936 → 1039937), the
+        // same order `resolve.rs` sends after a death.
         let mut out = pending_death_burst;
         for slot in 0..self.combat.fighters.len() {
-            out.push((slot, result.clone()));
             if let Some(m) =
                 messages::flow_state(self.combat.flow_controller_id, FlowState::RoundEnd)
             {
                 out.push((slot, m));
             }
             out.push((slot, post_round.clone()));
+            out.push((slot, result_for(slot)));
         }
 
         // Enter the terminal match-end walk, anchored at NOW — on_tick's RoundEnd
@@ -1442,7 +1450,7 @@ impl MatchInstance {
 
         info!(
             "combat: slot {loser_slot} {reason} → WIN BY CONCESSION to slot {winner} \
-             (score {:?}); emitting op48(conceded) + op79 RoundEnd + PostRound(14), then the engine \
+             (score {:?}); emitting op79 RoundEnd + PostRound(14) + op48(conceded), then the engine \
              walks BackendMatchEnd → PostMatch → DisconnectingPlayers",
             self.combat.rounds_won,
         );
@@ -6299,6 +6307,92 @@ pub(in crate::arena::combat) mod tests {
             m.is_finished(),
             "the full walk eventually returns both clients to the lobby"
         );
+    }
+
+    /// C6-CONCEDE-CORPUS (newblades-project docs/client6-arena-review.md): a
+    /// concession reaches each client as retail's round end does — op79 RoundEnd →
+    /// PostRound(14) → op48 — and the op48 is per recipient: the survivor's names the
+    /// survivor at WinnerPlayerId (12), as both captured concessions do; the
+    /// conceder's leaves 12 empty, the only frame retail's `OnMatchPostRound` turns
+    /// into "Conceded!" (with the survivor's frame it shows a lost round).
+    fn concession_frames_per_recipient(
+        out: &[(usize, Vec<u8>)],
+        slot: usize,
+    ) -> (Vec<&'static str>, arena_proto::NetDataParse) {
+        let mut kinds = Vec::new();
+        let mut op48 = None;
+        for (_, b) in out.iter().filter(|(t, _)| *t == slot) {
+            if b.ends_with(b"RoundEnd") {
+                kinds.push("RoundEnd");
+            } else if b.len() > 2 && b[1] == 0x35 {
+                let nd = arena_proto::parse_netdata(&b[2..]);
+                if nd.int(1) == Some(54) && nd.int(5) == Some(14) {
+                    kinds.push("PostRound");
+                }
+            } else if b.len() > 2
+                && b[1] == 0x36
+                && arena_proto::parse_netdata(&b[2..]).int(3) == Some(48)
+            {
+                kinds.push("op48");
+                op48 = Some(arena_proto::parse_netdata(&b[2..]));
+            }
+        }
+        (kinds, op48.expect("every slot receives an op48"))
+    }
+
+    #[test]
+    fn a_concession_sends_round_end_then_post_round_then_a_per_recipient_op48() {
+        let (mut m, live) = profiled_live_inst();
+        let conceder_uuid = m.combat.fighters[0].loadout.character_uuid.clone();
+        let survivor_uuid = m.combat.fighters[1].loadout.character_uuid.clone();
+        assert_ne!(conceder_uuid, survivor_uuid);
+        assert!(!conceder_uuid.is_empty() && !survivor_uuid.is_empty());
+
+        let out = m.on_c2s(
+            0,
+            &[0xBE, GameMessageId::ConcedeMatch as u8],
+            live + Duration::from_secs(3),
+        );
+
+        let (survivor_kinds, s48) = concession_frames_per_recipient(&out, 1);
+        let (conceder_kinds, c48) = concession_frames_per_recipient(&out, 0);
+        for kinds in [&survivor_kinds, &conceder_kinds] {
+            assert_eq!(
+                kinds,
+                &vec!["RoundEnd", "PostRound", "op48"],
+                "retail order: RoundEnd → PostRound(14) → op48"
+            );
+        }
+
+        // Survivor: the captured frame.
+        assert_eq!(s48.string(12), Some(survivor_uuid.as_str()), "survivor p12");
+        assert_eq!(s48.string(13), Some(conceder_uuid.as_str()), "survivor p13");
+        assert_eq!(s48.int(14), Some(1));
+        assert_eq!(s48.int(15), Some(1));
+        assert_eq!(s48.string(16), Some(survivor_uuid.as_str()));
+        assert_eq!(s48.string(5), Some(survivor_uuid.as_str()), "round 1 slot");
+
+        // Conceder: same frame, WinnerPlayerId empty.
+        assert_eq!(c48.string(12), Some(""), "conceder p12 must be empty");
+        assert_eq!(c48.string(13), Some(conceder_uuid.as_str()), "conceder p13");
+        assert_eq!(c48.int(14), Some(1));
+        assert_eq!(c48.int(15), Some(1));
+        assert_eq!(c48.string(16), Some(survivor_uuid.as_str()));
+        assert_eq!(c48.string(5), Some(survivor_uuid.as_str()), "round 1 slot");
+    }
+
+    /// The same per-recipient frames when the concession is a departure (the leaver's
+    /// copy is still addressed to its slot; the registry drops it if gone).
+    #[test]
+    fn a_departure_concession_gives_the_survivor_the_captured_op48() {
+        let (mut m, live) = profiled_live_inst();
+        let survivor_uuid = m.combat.fighters[0].loadout.character_uuid.clone();
+        let out = m.concede_by_departure(1, live + Duration::from_secs(3));
+        let (kinds, s48) = concession_frames_per_recipient(&out, 0);
+        assert_eq!(kinds, vec!["RoundEnd", "PostRound", "op48"]);
+        assert_eq!(s48.string(12), Some(survivor_uuid.as_str()));
+        let (_, l48) = concession_frames_per_recipient(&out, 1);
+        assert_eq!(l48.string(12), Some(""));
     }
 
     /// The post-InRound terminal walk (the "error 3" fix): after a round-ending death
