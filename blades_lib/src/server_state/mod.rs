@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::features::challenges::ChallengeState;
 use crate::features::daily_reward::DailyRewardState;
 use crate::features::merchant::MerchantWindow;
+use crate::user_data::{EnemyIndex, EnemyStatus};
 
 /// One floor entry in an active abyss run. Mirrors the client wire shape exactly so
 /// the server can reconstruct the full `abyss.slices` list on `/current` and `/start`.
@@ -77,6 +78,14 @@ pub struct AbyssRun {
     /// safety margin (#8). False on a run started before this field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_epl_reported: bool,
+    /// The CURRENT floor's server-validated kills, in retail's `enemyStatus` shape
+    /// (`"<spawnGroupId>-<spawnerIndex>-<enemyIndex>": {spawnGroupId, xpReward, killed,
+    /// time, loot}`), served by `abysses/current` for a live run. Retail sent it in 10
+    /// of 22 captured live runs: exactly those whose current floor had a kill. Cleared
+    /// when the floor advances. A run stored before this field has none; `/current`
+    /// rebuilds what it can from `killed_enemies`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub enemy_status: HashMap<EnemyIndex, EnemyStatus>,
 }
 
 /// One drawn double-Ravage pity point (tracker #645): the pair is forced on enchant

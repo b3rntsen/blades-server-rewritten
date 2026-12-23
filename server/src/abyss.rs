@@ -2,10 +2,12 @@
 //!
 //! Wire shapes confirmed against `api_captures` (character 78f2b668 / 97cf5fa6):
 //!
-//! `POST /abysses/current`            → `{abyss: null | AbyssWire}`
+//! `POST /abysses/current`            → `{abyss: null}`, or for a live run
+//!                                      `{abyss: AbyssWire + currentState + enemyStatus?, abyssDungeonGeneratedData}`
 //! `POST /abysses/current/start`      → `{abyss: AbyssWire, abyssDungeonGeneratedData: {...}}`
-//! `POST /abysses/current/update`     → `{reward?, abyssFutureRewards, character, abyssProgress, inventory}`
-//! `POST /abysses/current/end`        → `{reward, character, wallet, inventory}`
+//! `POST /abysses/current/update`     → `{reward?, abyssFutureRewards, abyssDungeonGeneratedData?, character,
+//!                                       abyssProgress, inventory, wallet?}`
+//! `POST /abysses/current/end`        → `{reward, character, wallet?, inventory}`
 //!
 //! State is persisted in `characters.server_state` JSONB (`server_state.abyss`).
 //!
@@ -68,7 +70,8 @@ use blades_lib::{
     server_state::{AbyssRun, AbyssSliceEntry},
     user_data::{
         CompleteCharacterWithIdWithoutData, CompleteInventory, CompleteInventoryUpdate,
-        CompleteWallet, DungeonGeneratedData, InventoryChangeTracker,
+        CompleteWallet, DungeonGeneratedData, EnemyIndex, EnemyStatus, InventoryChangeTracker,
+        LootTableResult,
     },
 };
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
@@ -112,6 +115,14 @@ struct AbyssWire {
     algorithm_version: u32,
     version: u32,
     abyss_future_rewards: Vec<AbyssFutureRewardWire>,
+    /// `{"b64": ""}` on `/current` for a live run (22 of 22 retail); absent on `/start`
+    /// (0 of 23). The Abyss never uploads its level state, so it is always empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_state: Option<Value>,
+    /// The current floor's kills, on `/current` only, and only once the floor has
+    /// one (10 of 22 retail live runs). See [`AbyssRun::enemy_status`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enemy_status: Option<HashMap<EnemyIndex, EnemyStatus>>,
 }
 
 /// One future-reward threshold wire entry.
@@ -133,9 +144,19 @@ struct AbyssFutureRewardWire {
 // POST /abysses/current  — get current run (null if none)
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Retail's `/current` (457 captured, 22 of them a live run, section 2.1 of
+/// `docs/client6-abyss-spec.md` in newblades-project): `{"abyss": null}` with no run,
+/// else the run with `currentState: {b64: ""}`, `enemyStatus` when the current floor
+/// has a kill, and — top level, like `/start` — the CURRENT floor's
+/// `abyssDungeonGeneratedData` (22 of 22; its enemy level is
+/// `slices[completedCount].difficultyLevel`). We used to send `{abyss}` alone, which is
+/// the first suspect for a resume that breaks the client (trap 1, `0-10001-1`).
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct GetAbyssResponse {
     abyss: Option<AbyssWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abyss_dungeon_generated_data: Option<AbyssDungeonGeneratedData>,
 }
 
 #[post("/blades.bgs.services/api/game/v1/public/characters/{character_id}/abysses/current")]
@@ -150,9 +171,90 @@ pub async fn get_abyss(
     let mut conn = app_state.db_pool.get().await.unwrap();
 
     let entry = load_economy(&mut conn, &session.session, character_id).await?;
-    let run = entry.server_state.0.abyss.as_ref();
-    let wire = run.map(|r| run_to_wire(r, u64::from(entry.character.0.level)));
-    Ok(Json(GetAbyssResponse { abyss: wire }))
+    Ok(Json(current_response(
+        &app_state.game_data,
+        entry.server_state.0.abyss.as_ref(),
+        u64::from(entry.character.0.level),
+    )))
+}
+
+/// The `/current` body for a run (or none) — see [`GetAbyssResponse`].
+fn current_response(
+    game_data: &blades_lib::game_data::GameData,
+    run: Option<&AbyssRun>,
+    character_level: u64,
+) -> GetAbyssResponse {
+    let Some(run) = run else {
+        return GetAbyssResponse {
+            abyss: None,
+            abyss_dungeon_generated_data: None,
+        };
+    };
+    let generated = active_floor_generated_data(game_data, run);
+    let mut wire = run_to_wire(run, character_level);
+    wire.current_state = Some(serde_json::json!({"b64": ""}));
+    let status = current_floor_enemy_status(run, generated.as_ref().map(|g| &g.inner));
+    wire.enemy_status = (!status.is_empty()).then_some(status);
+    GetAbyssResponse {
+        abyss: Some(wire),
+        abyss_dungeon_generated_data: generated,
+    }
+}
+
+/// The current floor's `enemyStatus`: what [`collect_enemy_loot`] recorded, plus — for
+/// a run stored before that record existed — every kill `killed_enemies` holds for this
+/// floor, rebuilt from the floor's generated data (time unknown: 0).
+fn current_floor_enemy_status(
+    run: &AbyssRun,
+    generated: Option<&DungeonGeneratedData>,
+) -> HashMap<EnemyIndex, EnemyStatus> {
+    let mut status = run.enemy_status.clone();
+    let (Some(slice), Some(generated)) = (run.slices.get(run.current_floor_index), generated)
+    else {
+        return status;
+    };
+    let prefix = format!("{}:", slice.floor_index);
+    for key in run.killed_enemies.iter().filter(|k| k.starts_with(&prefix)) {
+        let mut parts = key[prefix.len()..].split(':');
+        let (Some(group), Some(spawner), Some(enemy)) = (
+            parts.next().and_then(|p| Uuid::parse_str(p).ok()),
+            parts.next().and_then(|p| p.parse().ok()),
+            parts.next().and_then(|p| p.parse().ok()),
+        ) else {
+            continue;
+        };
+        let index = EnemyIndex::new(group, spawner, enemy);
+        if status.contains_key(&index) {
+            continue;
+        }
+        let Some(data) = generated.get_enemy(&index) else {
+            continue;
+        };
+        let looted = run.collected_enemy_loot.contains(key);
+        status.insert(index, killed_status(group, data, 0, looted));
+    }
+    status
+}
+
+/// One `enemyStatus` entry: killed, with what is still on the corpse (nothing once
+/// looted — the Abyss takes a corpse whole).
+fn killed_status(
+    spawn_group_id: Uuid,
+    enemy: &blades_lib::user_data::DungeonEnemyResult,
+    time: u64,
+    looted: bool,
+) -> EnemyStatus {
+    EnemyStatus {
+        spawn_group_id,
+        xp_reward: enemy.given_xp,
+        killed: true,
+        time,
+        loot: if looted {
+            LootTableResult::default()
+        } else {
+            enemy.merged_loot_table()
+        },
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -261,6 +363,7 @@ pub async fn start_abyss(
                 collected_enemy_loot: Default::default(),
                 granted_future_rewards: Default::default(),
                 client_epl_reported,
+                enemy_status: Default::default(),
             };
 
             // The gauge's reward ladder is keyed to the CHARACTER level, as on `/update`.
@@ -505,11 +608,45 @@ struct UpdateAbyssResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     reward: Option<RewardGrant>,
     abyss_future_rewards: Vec<AbyssFutureRewardWire>,
+    /// The next floor's data — ONLY on a response to a body carrying
+    /// `abyss_slice_completed` (70 of 70 retail; 0 of 637 without). See
+    /// [`update_generated_data`].
     #[serde(skip_serializing_if = "Option::is_none")]
     abyss_dungeon_generated_data: Option<AbyssDungeonGeneratedData>,
     character: CompleteCharacterWithIdWithoutData,
     abyss_progress: AbyssProgressWire,
     inventory: CompleteInventoryUpdate,
+    /// The wallet after corpse gold — see [`loot_wallet`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallet: Option<CompleteWallet>,
+}
+
+/// `abyssDungeonGeneratedData` on an `/update` response: retail sent it iff the body
+/// carried `abyss_slice_completed` (70 of 70; control: 0 of 637 bodies without one),
+/// and it is the floor the run has just advanced to. We sent it on every update,
+/// which tells a client that takes the floor hand-over from it (client6 gate A6) to
+/// rebuild on every kill.
+fn update_generated_data(
+    game_data: &blades_lib::game_data::GameData,
+    run: &AbyssRun,
+    actions: &[AbyssUpdateAction],
+) -> Option<AbyssDungeonGeneratedData> {
+    actions
+        .iter()
+        .any(|a| matches!(a, AbyssUpdateAction::AbyssSliceCompleted(_)))
+        .then(|| active_floor_generated_data(game_data, run))
+        .flatten()
+}
+
+/// `wallet` on an `/update` response: retail sent it with `enemy_loot_collected` (135
+/// of 144; control 0 of 563 without). In the local retail snapshot the rule is exact:
+/// 28 of 28 loot bodies that picked up gold carry it, the one that picked up only a
+/// stackable does not. So: present iff this body's corpse loot paid a currency. We
+/// never sent it, so the HUD kept showing the gold from before the corpse.
+fn loot_wallet(loot: &[RewardGrant], wallet: &CompleteWallet) -> Option<CompleteWallet> {
+    loot.iter()
+        .any(|grant| !grant.currencies.is_empty())
+        .then(|| wallet.clone())
 }
 
 #[post("/blades.bgs.services/api/game/v1/public/characters/{character_id}/abysses/current/update")]
@@ -582,7 +719,7 @@ pub async fn update_abyss(
                 let future_rewards =
                     build_future_rewards(run.score, u64::from(entry.character.0.level), run.seed);
                 let abyss_dungeon_generated_data =
-                    active_floor_generated_data(&app_state.game_data, run);
+                    update_generated_data(&app_state.game_data, run, &body.actions);
                 apply_combat_durability(&body.actions, &mut entry.inventory.0, &mut tracker);
                 let consumed =
                     apply_item_consumption(&body.actions, &mut entry.inventory.0, &mut tracker);
@@ -611,6 +748,7 @@ pub async fn update_abyss(
                 save_economy(&mut conn, character_id, &entry).await?;
 
                 let inv = entry.inventory.0.generate_client_update(&tracker);
+                let wallet = loot_wallet(&enemy_loot, &entry.wallet.0);
 
                 Ok::<_, BladeApiError>(Json(UpdateAbyssResponse {
                     reward: rung_reward,
@@ -622,6 +760,7 @@ pub async fn update_abyss(
                     },
                     abyss_progress: AbyssProgressWire { revive_count },
                     inventory: inv,
+                    wallet,
                 }))
             } else {
                 // No active run — lenient: return empty progress rather than 404.
@@ -637,6 +776,7 @@ pub async fn update_abyss(
                     },
                     abyss_progress: AbyssProgressWire { revive_count: 0 },
                     inventory: inv,
+                    wallet: None,
                 }))
             }
         }
@@ -662,8 +802,33 @@ struct EndAbyssRequest {
 struct EndAbyssResponse {
     reward: RewardGrant,
     character: CompleteCharacterWithIdWithoutData,
-    wallet: CompleteWallet,
+    /// Present iff the reward paid a currency: retail sent it in 15 of 18 `/end`s, and
+    /// the three without paid no gold (`{}` once, `stackableItems` only twice).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallet: Option<CompleteWallet>,
     inventory: CompleteInventoryUpdate,
+}
+
+/// `wallet` on `/end`: only when the reward paid a currency (see [`EndAbyssResponse`]).
+fn end_wallet(reward: &RewardGrant, wallet: &CompleteWallet) -> Option<CompleteWallet> {
+    (!reward.currencies.is_empty()).then(|| wallet.clone())
+}
+
+/// The top floor: `AbyssScaling._perFloorData` has 150 rows, floors 0..=149, and the
+/// client's floor menu offers at most `FloorCount - 1` (`GetFloorIndices`). Retail's
+/// `maximumAbyssLevelReached` never exceeded it (highest of 18 captured: 149, from a
+/// run started at 90), while a run started at 149 is served floors up to 298.
+const TOP_FLOOR: u32 = RUN_FLOORS - 1;
+
+/// `maximumAbyssLevelReached` after `/end`: `max(previous, highest floor entered)`,
+/// capped at [`TOP_FLOOR`]. The highest floor entered is the last completed slice's
+/// floor, which is `start + count(abyss_slice_completed) - 1` (18 of 18 retail): the
+/// client posts the action on ENTERING a floor.
+fn record_after_end(previous: u16, run: Option<&AbyssRun>) -> u16 {
+    let entered = run
+        .and_then(|r| r.slices.iter().filter(|s| s.completed).last())
+        .map_or(0, |s| s.floor_index.min(TOP_FLOOR));
+    previous.max(entered as u16)
 }
 
 #[post("/blades.bgs.services/api/game/v1/public/characters/{character_id}/abysses/current/end")]
@@ -684,20 +849,10 @@ pub async fn end_abyss(
             let mut entry =
                 load_economy_for_update(&mut conn, &session.session, character_id).await?;
 
-            // Update maximumAbyssLevelReached (the floorIndex = slice_index+1 of the last
-            // completed slice; prod captures show it equals the highest floorIndex reached).
-            let max_floor = entry
-                .server_state
-                .0
-                .abyss
-                .as_ref()
-                .and_then(|r| r.slices.iter().filter(|s| s.completed).last())
-                .map(|s| s.floor_index)
-                .unwrap_or(0);
-
-            if max_floor as u16 > entry.character.0.maximum_abyss_level_reached {
-                entry.character.0.maximum_abyss_level_reached = max_floor as u16;
-            }
+            entry.character.0.maximum_abyss_level_reached = record_after_end(
+                entry.character.0.maximum_abyss_level_reached,
+                entry.server_state.0.abyss.as_ref(),
+            );
             entry.character.0.version += 1;
 
             // Sum the per-floor base rewards, each scaled by how far that floor's
@@ -728,7 +883,7 @@ pub async fn end_abyss(
             entry.server_state.0.abyss = None;
 
             let inv = entry.inventory.0.generate_client_update(&tracker);
-            let wallet = entry.wallet.0.clone();
+            let wallet = end_wallet(&reward, &entry.wallet.0);
             let character = entry.character.0.clone();
 
             save_economy(&mut conn, character_id, &entry).await?;
@@ -1465,6 +1620,8 @@ fn run_to_wire(run: &AbyssRun, character_level: u64) -> AbyssWire {
         algorithm_version: run.algorithm_version,
         version: run.version,
         abyss_future_rewards: build_future_rewards(run.score, character_level, run.seed),
+        current_state: None,
+        enemy_status: None,
     }
 }
 
@@ -1613,13 +1770,18 @@ fn collect_enemy_loot(
                     kill.spawner_index,
                     kill.enemy_index,
                 );
-                if generated.get_enemy(&enemy).is_some() {
+                if let Some(data) = generated.get_enemy(&enemy) {
                     run.killed_enemies.insert(abyss_enemy_key(
                         floor_index,
                         kill.spawn_group_id,
                         kill.spawner_index,
                         kill.enemy_index,
                     ));
+                    // First kill wins: a replayed `enemy_killed` must not refill a
+                    // corpse that was already looted.
+                    run.enemy_status.entry(enemy).or_insert_with(|| {
+                        killed_status(kill.spawn_group_id, data, kill.time, false)
+                    });
                 } else {
                     log::warn!(
                         "abyss: enemy_killed for unknown generated enemy {enemy} on floor {}",
@@ -1659,6 +1821,9 @@ fn collect_enemy_loot(
 
                 let loot = enemy.merged_loot_table();
                 run.collected_enemy_loot.insert(key);
+                if let Some(status) = run.enemy_status.get_mut(&enemy_index) {
+                    status.loot = LootTableResult::default();
+                }
                 grants.push(RewardGrant {
                     currencies: loot.currencies,
                     stackable_items: loot.stackable_items,
@@ -1674,6 +1839,8 @@ fn collect_enemy_loot(
             AbyssUpdateAction::AbyssSliceCompleted(_) => {
                 if active_slice + 1 < run.slices.len() {
                     active_slice += 1;
+                    // `enemyStatus` is the current floor's only.
+                    run.enemy_status.clear();
                 }
             }
             _ => {}
@@ -2514,6 +2681,7 @@ mod tests {
             collected_enemy_loot: Default::default(),
             granted_future_rewards: Default::default(),
             client_epl_reported: false,
+            enemy_status: Default::default(),
         }
     }
 
@@ -7491,5 +7659,463 @@ mod update_body_shape_tests {
             "no captured action may fall into Unknown: {:?}",
             body.actions
         );
+    }
+}
+
+/// The retail shapes of `docs/client6-abyss-spec.md` (newblades-project, section 2.6,
+/// fork divergences F1-F4 and F6), each at a low start and at a level-100 start from
+/// floor 149 (spec trap 2: #468 fixed a level-9 run and broke level-100 ones).
+#[cfg(test)]
+mod retail_shape_tests {
+    use super::*;
+    use blades_lib::static_data::AbyssStaticData;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn game_data() -> blades_lib::game_data::GameData {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/static/parsed.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn static_abyss() -> AbyssStaticData {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/static/abyss.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn level_100_ipl() -> u32 {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../deploy/static/job_pools.json");
+        let pools: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        initial_player_level(&pools, 100)
+    }
+
+    /// A freshly started run as `/start` builds it: 150 slices from `start`.
+    fn started(start: u32, ipl: u32, character_level: u32) -> AbyssRun {
+        AbyssRun {
+            slices: build_run_slices(&static_abyss(), 0x0835, start, ipl, &ALL_QUESTS),
+            revive_count: 0,
+            initial_player_level: ipl,
+            character_level,
+            seed: 0x0835,
+            score: 0.0,
+            algorithm_version: 1,
+            version: 1,
+            current_floor_index: 0,
+            killed_enemies: Default::default(),
+            collected_enemy_loot: Default::default(),
+            granted_future_rewards: Default::default(),
+            client_epl_reported: false,
+            enemy_status: Default::default(),
+        }
+    }
+
+    fn actions(v: Value) -> Vec<AbyssUpdateAction> {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// One `/update` body, applied the way the handler applies it. Returns the loot.
+    fn update(
+        gd: &blades_lib::game_data::GameData,
+        run: &mut AbyssRun,
+        body: Value,
+    ) -> Vec<RewardGrant> {
+        let body = actions(body);
+        let loot = collect_enemy_loot(gd, run, &body);
+        apply_actions(&static_abyss(), run, &body);
+        loot
+    }
+
+    fn completed() -> Value {
+        json!({"type": "abyss_slice_completed", "time": 1})
+    }
+
+    /// The current floor's enemies, `(group, spawner, enemy, pays gold)`.
+    fn enemies(
+        gd: &blades_lib::game_data::GameData,
+        run: &AbyssRun,
+    ) -> Vec<(Uuid, usize, usize, bool)> {
+        let generated = active_floor_generated_data(gd, run).expect("the floor's generated data");
+        let mut out = Vec::new();
+        for (group, spawners) in &generated.inner.enemy_generated_data {
+            for (s, list) in spawners.iter().enumerate() {
+                for (e, enemy) in list.iter().enumerate() {
+                    out.push((
+                        *group,
+                        s,
+                        e,
+                        !enemy.merged_loot_table().currencies.is_empty(),
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn kill_of(group: Uuid, s: usize, e: usize, time: u64) -> Value {
+        json!({"type": "enemy_killed", "spawnGroupId": group, "spawnerIndex": s,
+               "enemyIndex": e, "xpReward": 0.0, "time": time})
+    }
+
+    fn loot_of(group: Uuid, s: usize, e: usize) -> Value {
+        json!({"type": "enemy_loot_collected", "spawnGroupId": group, "spawnerIndex": s,
+               "enemyIndex": e, "loot": {}, "time": 2})
+    }
+
+    fn keys(v: &Value) -> BTreeSet<String> {
+        v.as_object().unwrap().keys().cloned().collect()
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn current_without_a_run_is_retail_null() {
+        // 435 of 457 retail answers: exactly `{"abyss": null}`.
+        let body = serde_json::to_value(current_response(&game_data(), None, 50)).unwrap();
+        assert_eq!(body, json!({"abyss": null}));
+    }
+
+    /// F1. Retail's live-run `/current` (22 of 22): 150 slices from position 0 with a
+    /// completed prefix, `currentState: {b64: ""}`, `enemyStatus` once the current floor
+    /// has a kill, and the CURRENT floor's `abyssDungeonGeneratedData` beside `abyss`.
+    fn check_live_current(start: u32, ipl: u32, character_level: u32) {
+        let gd = game_data();
+        let mut run = started(start, ipl, character_level);
+        update(&gd, &mut run, json!([completed()]));
+        update(&gd, &mut run, json!([completed()]));
+        assert_eq!(run.current_floor_index, 2);
+
+        // Control: the current floor has no kill yet, so no `enemyStatus` (12 of 22).
+        let before =
+            serde_json::to_value(current_response(&gd, Some(&run), character_level.into()))
+                .unwrap();
+        assert_eq!(keys(&before), set(&["abyss", "abyssDungeonGeneratedData"]));
+        assert!(
+            before["abyss"].get("enemyStatus").is_none(),
+            "no kill, no enemyStatus"
+        );
+
+        // Kill two enemies on the current floor and loot the first.
+        let list = enemies(&gd, &run);
+        assert!(list.len() >= 2, "floor {start}+2 has enemies: {list:?}");
+        let (g0, s0, e0, _) = list[0];
+        let (g1, s1, e1, _) = list[1];
+        update(
+            &gd,
+            &mut run,
+            json!([kill_of(g0, s0, e0, 1_717_000_000_001), loot_of(g0, s0, e0)]),
+        );
+        update(
+            &gd,
+            &mut run,
+            json!([kill_of(g1, s1, e1, 1_717_000_000_002)]),
+        );
+
+        let body = serde_json::to_value(current_response(&gd, Some(&run), character_level.into()))
+            .unwrap();
+        println!("F1 /current start {start} ipl {ipl}: {}", {
+            let mut short = body.clone();
+            short["abyss"]["slices"] = json!(format!(
+                "[{} slices]",
+                body["abyss"]["slices"].as_array().unwrap().len()
+            ));
+            short["abyssDungeonGeneratedData"]["enemyGeneratedData"] = json!("{…}");
+            short
+        });
+        assert_eq!(keys(&body), set(&["abyss", "abyssDungeonGeneratedData"]));
+        let abyss = &body["abyss"];
+        assert_eq!(
+            keys(abyss),
+            set(&[
+                "slices",
+                "reviveCount",
+                "initialPlayerLevel",
+                "seed",
+                "score",
+                "algorithmVersion",
+                "version",
+                "abyssFutureRewards",
+                "currentState",
+                "enemyStatus"
+            ]),
+        );
+        assert_eq!(abyss["currentState"], json!({"b64": ""}));
+
+        let slices = abyss["slices"].as_array().unwrap();
+        assert_eq!(slices.len(), 150, "all 150 slices, never front-trimmed");
+        for (i, slice) in slices.iter().enumerate() {
+            assert_eq!(slice["sliceIndex"], json!(i), "sliceIndex = position");
+            assert_eq!(slice["floorIndex"], json!(start as usize + i));
+            assert_eq!(
+                slice["completed"],
+                json!(i < 2),
+                "completed is a strict prefix"
+            );
+        }
+        assert_eq!(
+            slices[2]["enemyKilled"],
+            json!(true),
+            "the current floor has a kill"
+        );
+
+        // The generated data is the CURRENT floor's: retail's key set, and its enemy
+        // level is `slices[completedCount].difficultyLevel` (21 of 22).
+        let generated = &body["abyssDungeonGeneratedData"];
+        assert_eq!(
+            keys(generated),
+            set(&[
+                "questId",
+                "enemyGeneratedData",
+                "algorithmVersion",
+                "version"
+            ])
+        );
+        let level = slices[2]["difficultyLevel"].as_i64().unwrap();
+        for spawners in generated["enemyGeneratedData"]
+            .as_object()
+            .unwrap()
+            .values()
+        {
+            for enemy in spawners
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|l| l.as_array().unwrap())
+            {
+                assert_eq!(enemy["enemyLevel"].as_i64(), Some(level));
+            }
+        }
+        assert!(
+            generated["enemyGeneratedData"]
+                .get(g0.to_string())
+                .is_some(),
+            "the floor the kills were on"
+        );
+
+        // `enemyStatus`: "<spawnGroupId>-<spawnerIndex>-<enemyIndex>" → the retail entry.
+        let status = abyss["enemyStatus"].as_object().unwrap();
+        assert_eq!(status.len(), 2);
+        let first = &status[&format!("{g0}-{s0}-{e0}")];
+        assert_eq!(
+            keys(first),
+            set(&["spawnGroupId", "xpReward", "killed", "time", "loot"])
+        );
+        assert_eq!(first["spawnGroupId"], json!(g0));
+        assert_eq!(first["xpReward"], json!(0));
+        assert_eq!(first["killed"], json!(true));
+        assert_eq!(first["time"], json!(1_717_000_000_001u64));
+        assert_eq!(first["loot"], json!({}), "a looted corpse is empty");
+        let second = &status[&format!("{g1}-{s1}-{e1}")];
+        assert_eq!(second["time"], json!(1_717_000_000_002u64));
+
+        // The next floor starts without one.
+        update(&gd, &mut run, json!([completed()]));
+        let next = serde_json::to_value(current_response(&gd, Some(&run), character_level.into()))
+            .unwrap();
+        assert!(
+            next["abyss"].get("enemyStatus").is_none(),
+            "enemyStatus is the current floor's only"
+        );
+        assert_eq!(next["abyss"]["slices"].as_array().unwrap().len(), 150);
+    }
+
+    #[test]
+    fn current_serves_a_live_run_in_retail_shape() {
+        check_live_current(1, 10, 9);
+    }
+
+    #[test]
+    fn current_serves_a_level_100_run_from_floor_149_in_retail_shape() {
+        let ipl = level_100_ipl();
+        check_live_current(149, ipl, 100);
+    }
+
+    /// A run stored before `enemy_status` existed still gets its current floor's kills
+    /// back, rebuilt from `killed_enemies`.
+    #[test]
+    fn current_rebuilds_enemy_status_for_a_run_stored_before_it() {
+        let gd = game_data();
+        let mut run = started(1, 10, 9);
+        let (g, s, e, _) = enemies(&gd, &run)[0];
+        update(&gd, &mut run, json!([kill_of(g, s, e, 5)]));
+        run.enemy_status.clear(); // what an old row deserializes to
+        let body = serde_json::to_value(current_response(&gd, Some(&run), 9)).unwrap();
+        let entry = &body["abyss"]["enemyStatus"][format!("{g}-{s}-{e}")];
+        assert_eq!(entry["killed"], json!(true));
+        assert_eq!(entry["time"], json!(0));
+    }
+
+    /// F2. `abyssDungeonGeneratedData` on `/update` iff the body has
+    /// `abyss_slice_completed` (70 of 70; 0 of 637 without), and it is the floor the
+    /// run moved to.
+    fn check_generated_data_only_with_completion(start: u32, ipl: u32, character_level: u32) {
+        let gd = game_data();
+        let mut run = started(start, ipl, character_level);
+        let (g, s, e, _) = enemies(&gd, &run)[0];
+
+        let kill = actions(json!([kill_of(g, s, e, 1)]));
+        collect_enemy_loot(&gd, &mut run, &kill);
+        apply_actions(&static_abyss(), &mut run, &kill);
+        assert!(
+            update_generated_data(&gd, &run, &kill).is_none(),
+            "a kill sends none"
+        );
+        let empty = actions(json!([]));
+        assert!(
+            update_generated_data(&gd, &run, &empty).is_none(),
+            "the first, empty update sends none"
+        );
+
+        let body = actions(json!([completed()]));
+        collect_enemy_loot(&gd, &mut run, &body);
+        apply_actions(&static_abyss(), &mut run, &body);
+        let sent = update_generated_data(&gd, &run, &body).expect("slice completed sends it");
+        let wire = serde_json::to_value(&sent).unwrap();
+        let level = i64::from(run.slices[1].difficulty_level);
+        for spawners in wire["enemyGeneratedData"].as_object().unwrap().values() {
+            for enemy in spawners
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|l| l.as_array().unwrap())
+            {
+                assert_eq!(
+                    enemy["enemyLevel"].as_i64(),
+                    Some(level),
+                    "the next floor's"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn update_sends_generated_data_only_with_slice_completed() {
+        check_generated_data_only_with_completion(1, 10, 9);
+    }
+
+    #[test]
+    fn update_sends_generated_data_only_with_slice_completed_level_100_floor_149() {
+        check_generated_data_only_with_completion(149, level_100_ipl(), 100);
+    }
+
+    /// F3. `wallet` after corpse gold: the captured retail pair is a loot body
+    /// `{"loot":{"currencies":{gold:4}}}` answered with
+    /// `"wallet":[{"currencyId":gold,"balance":656403}]`; the one loot body that took
+    /// only a stackable had no wallet, nor did any body without loot.
+    fn check_wallet_after_loot(start: u32, ipl: u32, character_level: u32) {
+        let gd = game_data();
+        let mut run = started(start, ipl, character_level);
+        // Walk forward to a floor with a gold-paying enemy.
+        let (g, s, e) = loop {
+            if let Some(&(g, s, e, _)) = enemies(&gd, &run).iter().find(|x| x.3) {
+                break (g, s, e);
+            }
+            assert!(
+                run.current_floor_index < 20,
+                "no gold-paying enemy in 20 floors"
+            );
+            update(&gd, &mut run, json!([completed()]));
+        };
+        let gold = Uuid::parse_str(GOLD_CURRENCY_UUID).unwrap();
+        let mut wallet = CompleteWallet::default();
+        wallet
+            .0
+            .insert(gold, blades_lib::user_data::WalletEntry { balance: 656403 });
+
+        let kill = update(&gd, &mut run, json!([kill_of(g, s, e, 1)]));
+        assert!(
+            loot_wallet(&kill, &wallet).is_none(),
+            "a kill alone sends no wallet"
+        );
+
+        let loot = update(&gd, &mut run, json!([loot_of(g, s, e)]));
+        let sent = loot_wallet(&loot, &wallet).expect("gold loot sends the wallet");
+        assert_eq!(
+            serde_json::to_value(&sent).unwrap(),
+            json!([{"currencyId": gold, "balance": 656403}]),
+            "retail's wallet shape"
+        );
+
+        // Control: loot that paid no currency (retail: a stackable-only corpse).
+        let stackable_only = RewardGrant {
+            stackable_items: [(Uuid::nil(), 1)].into_iter().collect(),
+            ..RewardGrant::default()
+        };
+        assert!(loot_wallet(&[stackable_only], &wallet).is_none());
+        // A retried loot pays nothing, so it sends no wallet either.
+        let again = update(&gd, &mut run, json!([loot_of(g, s, e)]));
+        assert!(again.is_empty() && loot_wallet(&again, &wallet).is_none());
+    }
+
+    #[test]
+    fn update_sends_the_wallet_after_gold_loot() {
+        check_wallet_after_loot(1, 10, 9);
+    }
+
+    #[test]
+    fn update_sends_the_wallet_after_gold_loot_level_100_floor_149() {
+        check_wallet_after_loot(149, level_100_ipl(), 100);
+    }
+
+    /// F4. `/end`'s wallet only when the reward paid a currency (15 of 18; the three
+    /// without paid none — e.g. the captured start-15 run that ended with `reward: {}`).
+    #[test]
+    fn end_sends_the_wallet_only_with_gold() {
+        let gold = Uuid::parse_str(GOLD_CURRENCY_UUID).unwrap();
+        let wallet = CompleteWallet::default();
+        assert!(end_wallet(&RewardGrant::default(), &wallet).is_none());
+        let stackables = RewardGrant {
+            stackable_items: [(Uuid::nil(), 4)].into_iter().collect(),
+            ..RewardGrant::default()
+        };
+        assert!(end_wallet(&stackables, &wallet).is_none());
+        let paid = RewardGrant {
+            currencies: [(gold, 2923)].into_iter().collect(),
+            ..RewardGrant::default()
+        };
+        assert!(end_wallet(&paid, &wallet).is_some());
+    }
+
+    fn entered(start: u32, ipl: u32, character_level: u32, floors: usize) -> AbyssRun {
+        let gd = game_data();
+        let mut run = started(start, ipl, character_level);
+        for _ in 0..floors {
+            update(&gd, &mut run, json!([completed()]));
+        }
+        run
+    }
+
+    /// F6. The record is `start + count(abyss_slice_completed) - 1` (18 of 18), never
+    /// above 149 (highest retail record: 149, from a start at 90).
+    #[test]
+    fn the_record_is_the_highest_floor_entered() {
+        // Captured: start 1, 15 floors entered → 15.
+        assert_eq!(record_after_end(0, Some(&entered(1, 10, 9, 15))), 15);
+        // A lower run never lowers it; no run, no change.
+        assert_eq!(record_after_end(40, Some(&entered(1, 10, 9, 15))), 40);
+        assert_eq!(record_after_end(40, None), 40);
+        // Ending on the entrance (nothing entered) keeps it.
+        assert_eq!(record_after_end(7, Some(&entered(1, 10, 9, 0))), 7);
+    }
+
+    #[test]
+    fn the_record_caps_at_149_for_a_level_100_run_from_floor_149() {
+        let ipl = level_100_ipl();
+        let run = entered(149, ipl, 100, 12);
+        let last = run.slices.iter().filter(|s| s.completed).last().unwrap();
+        assert_eq!(
+            last.floor_index, 160,
+            "control: the run did go past the top"
+        );
+        assert_eq!(record_after_end(0, Some(&run)), 149);
+        assert_eq!(record_after_end(149, Some(&run)), 149);
+        // Captured: a start at 90 recorded 149.
+        assert_eq!(record_after_end(0, Some(&entered(90, ipl, 100, 70))), 149);
+        assert_eq!(record_after_end(0, Some(&entered(90, ipl, 100, 60))), 149);
+        assert_eq!(record_after_end(0, Some(&entered(90, ipl, 100, 59))), 148);
     }
 }
