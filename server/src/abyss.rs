@@ -58,9 +58,13 @@
 //! every kill same-level (10) while the client, at an EPL near 84, scored it 30 — its
 //! gauge filled, the server never paid, and the gauge stuck (#294).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use actix_web::{
+    http::StatusCode,
     post,
     web::{self, Json},
 };
@@ -676,6 +680,9 @@ pub async fn update_abyss(
                 if run.character_level == 0 {
                     run.character_level = character_level;
                 }
+                // Before anything is applied: a replayed kill or loot refuses the
+                // whole body, as retail did (spec F5).
+                refuse_replayed_actions(run, &body.actions)?;
                 reconcile_client_epl(run, session.session.gear_rating(character_id));
                 let enemy_loot = collect_enemy_loot(&app_state.game_data, run, &body.actions);
                 let looted_inventory = enemy_loot
@@ -1729,6 +1736,97 @@ fn abyss_enemy_key(
     enemy_index: usize,
 ) -> String {
     format!("{floor_index}:{spawn_group_id}:{spawner_index}:{enemy_index}")
+}
+
+/// Retail's DUNGEON service, which also answers the Abyss's `/update`.
+const DUNGEON_SERVICE_ID: u64 = 110;
+/// `110_200 ENEMY_SPAWN_GROUP_DOES_NOT_EXIST` — what retail answered to an
+/// `enemy_killed` for an enemy its `/current` already listed as killed.
+const ENEMY_SPAWN_GROUP_DOES_NOT_EXIST: u64 = 200;
+/// `110_300 LOOT_INVALID_CURRENCY_AMOUNT` — what retail answered to an
+/// `enemy_loot_collected` for a corpse it had already paid.
+const LOOT_INVALID_CURRENCY_AMOUNT: u64 = 300;
+
+/// Refuse an `/update` that replays a kill or a corpse loot the run already holds
+/// (spec F5), before anything in the body is applied.
+///
+/// Retail refused both with HTTP 400: `110/200` on a replayed `enemy_killed` and
+/// `110/300` on a replayed `enemy_loot_collected`, each right after a reboot, for
+/// enemies its `/current` already listed as killed (n = 2, `docs/client6-abyss-spec.md`
+/// section 2.3). We accepted them: the loot was already paid once only, but every
+/// replayed kill added its score again, so a resumed run climbed the gauge — and was
+/// paid its rungs — on kills it had already been credited.
+///
+/// Both codes are rows of the client's own `HttpErrorsHandling` table
+/// (`sharedassets0.assets` in the shipped APK): `ShowMessage` "Communication error" with
+/// the single option `SoftResync`, the same handling as every other DUNGEON row. The
+/// retail client survives it: the captured quest-dungeon `110/300` (snapshot
+/// 2026-06-07, `api_captures` 49142) is followed by `/sync` and a normal reload of the
+/// character, wallet, inventory, `abysses/current` and town, with the refused update
+/// never resent. The table's dedicated `110_201 ENEMY_ALREADY_KILLED` is never what
+/// retail sent for a replayed Abyss kill, so it is not used; it has the same handling.
+///
+/// The whole body is refused, as retail refuses a request: nothing in it scores,
+/// pays, consumes or advances. A duplicate inside one body counts too. Loot of a
+/// corpse that was never killed is not a replay and is still ignored silently.
+fn refuse_replayed_actions(
+    run: &AbyssRun,
+    actions: &[AbyssUpdateAction],
+) -> Result<(), BladeApiError> {
+    let mut active_slice = run.current_floor_index;
+    let mut killed = HashSet::new();
+    let mut looted = HashSet::new();
+    for action in actions {
+        let floor_index = run.slices.get(active_slice).map(|s| s.floor_index);
+        match action {
+            AbyssUpdateAction::EnemyKilled(kill) => {
+                let Some(floor_index) = floor_index else {
+                    continue;
+                };
+                let key = abyss_enemy_key(
+                    floor_index,
+                    kill.spawn_group_id,
+                    kill.spawner_index,
+                    kill.enemy_index,
+                );
+                if run.killed_enemies.contains(&key) || !killed.insert(key.clone()) {
+                    log::info!("abyss: refused replayed enemy_killed {key} (110/200)");
+                    return Err(BladeApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        DUNGEON_SERVICE_ID,
+                        ENEMY_SPAWN_GROUP_DOES_NOT_EXIST,
+                    ));
+                }
+            }
+            AbyssUpdateAction::EnemyLootCollected(collected) => {
+                let Some(floor_index) = floor_index else {
+                    continue;
+                };
+                let key = abyss_enemy_key(
+                    floor_index,
+                    collected.spawn_group_id,
+                    collected.spawner_index,
+                    collected.enemy_index,
+                );
+                if run.collected_enemy_loot.contains(&key) || !looted.insert(key.clone()) {
+                    log::info!("abyss: refused replayed enemy_loot_collected {key} (110/300)");
+                    return Err(BladeApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        DUNGEON_SERVICE_ID,
+                        LOOT_INVALID_CURRENCY_AMOUNT,
+                    ));
+                }
+            }
+            AbyssUpdateAction::AbyssSliceCompleted(_) => {
+                // Mirrors `collect_enemy_loot`'s floor pointer.
+                if active_slice + 1 < run.slices.len() {
+                    active_slice += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Resolve corpse-loot actions against the generated data for the floor on which
@@ -8059,6 +8157,170 @@ mod retail_shape_tests {
     #[test]
     fn update_sends_the_wallet_after_gold_loot_level_100_floor_149() {
         check_wallet_after_loot(149, level_100_ipl(), 100);
+    }
+
+    /// One `/update` as the handler runs it: the replay check first, then the body.
+    fn handled(
+        gd: &blades_lib::game_data::GameData,
+        run: &mut AbyssRun,
+        body: Value,
+    ) -> Result<Vec<RewardGrant>, BladeApiError> {
+        refuse_replayed_actions(run, &actions(body.clone()))?;
+        Ok(update(gd, run, body))
+    }
+
+    fn assert_refused(result: Result<Vec<RewardGrant>, BladeApiError>, code: u64, what: &str) {
+        use actix_web::ResponseError;
+        let error = result.expect_err(what);
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(
+            (error.service_id(), error.error_code()),
+            (110, code),
+            "{what}"
+        );
+    }
+
+    /// F5. A replayed `enemy_killed` scores nothing: retail answered `110/200` and
+    /// applied nothing. Control: the first kill of the same enemy scores, and a
+    /// different enemy after the refusal still scores.
+    fn check_replayed_kill(start: u32, ipl: u32, character_level: u32) {
+        let gd = game_data();
+        let mut run = started(start, ipl, character_level);
+        let list = enemies(&gd, &run);
+        assert!(list.len() >= 2, "floor {start} has enemies: {list:?}");
+        let (g, s, e, _) = list[0];
+
+        handled(&gd, &mut run, json!([kill_of(g, s, e, 1)])).expect("the first kill");
+        let after_first = run.score;
+        assert!(after_first > 0.0, "control: the first kill scores");
+
+        let snapshot = serde_json::to_value(&run).unwrap();
+        assert_refused(
+            handled(&gd, &mut run, json!([kill_of(g, s, e, 2)])),
+            ENEMY_SPAWN_GROUP_DOES_NOT_EXIST,
+            "a replayed kill",
+        );
+        assert_eq!(run.score, after_first, "the replayed kill scores nothing");
+        assert_eq!(
+            serde_json::to_value(&run).unwrap(),
+            snapshot,
+            "a refused body changes nothing"
+        );
+
+        // A replay riding with legitimate actions refuses the whole body: the
+        // floor does not advance on it either.
+        assert_refused(
+            handled(&gd, &mut run, json!([kill_of(g, s, e, 3), completed()])),
+            ENEMY_SPAWN_GROUP_DOES_NOT_EXIST,
+            "a replay with a completion",
+        );
+        assert_eq!(run.current_floor_index, 0);
+
+        // Control: another enemy on the same floor still scores after a refusal.
+        let (g1, s1, e1, _) = list[1];
+        handled(&gd, &mut run, json!([kill_of(g1, s1, e1, 4)])).expect("another enemy");
+        assert!(run.score > after_first, "control: a new kill scores");
+
+        // The same enemy twice inside ONE body is a replay too.
+        let mut fresh = started(start, ipl, character_level);
+        assert_refused(
+            handled(
+                &gd,
+                &mut fresh,
+                json!([kill_of(g, s, e, 1), kill_of(g, s, e, 2)]),
+            ),
+            ENEMY_SPAWN_GROUP_DOES_NOT_EXIST,
+            "a duplicate inside one body",
+        );
+        assert_eq!(fresh.score, 0.0);
+    }
+
+    #[test]
+    fn a_replayed_kill_is_refused_and_scores_nothing() {
+        check_replayed_kill(1, 10, 9);
+    }
+
+    #[test]
+    fn a_replayed_kill_is_refused_and_scores_nothing_level_100_floor_149() {
+        check_replayed_kill(149, level_100_ipl(), 100);
+    }
+
+    /// F5. A replayed `enemy_loot_collected` pays nothing: retail answered `110/300`.
+    /// Control: the first loot of the corpse pays, in a body that also carries its kill.
+    fn check_replayed_loot(start: u32, ipl: u32, character_level: u32) {
+        let gd = game_data();
+        let mut run = started(start, ipl, character_level);
+        let (g, s, e) = loop {
+            if let Some(&(g, s, e, _)) = enemies(&gd, &run).iter().find(|x| x.3) {
+                break (g, s, e);
+            }
+            assert!(run.current_floor_index < 20, "no paying enemy in 20 floors");
+            handled(&gd, &mut run, json!([completed()])).expect("a completion");
+        };
+
+        let paid = handled(
+            &gd,
+            &mut run,
+            json!([kill_of(g, s, e, 1), loot_of(g, s, e)]),
+        )
+        .expect("kill and loot in one body is not a replay");
+        assert_eq!(paid.len(), 1, "control: the first loot pays");
+        assert!(!paid[0].currencies.is_empty());
+        let score = run.score;
+
+        let snapshot = serde_json::to_value(&run).unwrap();
+        assert_refused(
+            handled(&gd, &mut run, json!([loot_of(g, s, e)])),
+            LOOT_INVALID_CURRENCY_AMOUNT,
+            "a replayed loot",
+        );
+        assert_eq!(serde_json::to_value(&run).unwrap(), snapshot);
+        assert_eq!(run.score, score);
+
+        // Retail's reboot case: kill and loot replayed together; the kill is met first.
+        assert_refused(
+            handled(
+                &gd,
+                &mut run,
+                json!([kill_of(g, s, e, 2), loot_of(g, s, e)]),
+            ),
+            ENEMY_SPAWN_GROUP_DOES_NOT_EXIST,
+            "a replayed kill and loot",
+        );
+        assert_eq!(serde_json::to_value(&run).unwrap(), snapshot);
+
+        // Loot of a corpse never killed is not a replay: accepted, pays nothing.
+        let mut unearned = started(start, ipl, character_level);
+        unearned.current_floor_index = run.current_floor_index;
+        assert!(
+            handled(&gd, &mut unearned, json!([loot_of(g, s, e)]))
+                .expect("not a replay")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_replayed_loot_is_refused_and_pays_nothing() {
+        check_replayed_loot(1, 10, 9);
+    }
+
+    #[test]
+    fn a_replayed_loot_is_refused_and_pays_nothing_level_100_floor_149() {
+        check_replayed_loot(149, level_100_ipl(), 100);
+    }
+
+    /// The kill key carries the floor: the same spawner identity on the next floor is
+    /// a new enemy, not a replay.
+    #[test]
+    fn the_same_identity_on_another_floor_is_not_a_replay() {
+        let gd = game_data();
+        let mut run = started(1, 10, 9);
+        let (g, s, e, _) = enemies(&gd, &run)[0];
+        handled(&gd, &mut run, json!([kill_of(g, s, e, 1)])).unwrap();
+        let mut moved = run.clone();
+        handled(&gd, &mut moved, json!([completed()])).unwrap();
+        assert!(refuse_replayed_actions(&moved, &actions(json!([kill_of(g, s, e, 2)]))).is_ok());
+        assert!(refuse_replayed_actions(&run, &actions(json!([kill_of(g, s, e, 2)]))).is_err());
     }
 
     /// F4. `/end`'s wallet only when the reward paid a currency (15 of 18; the three
