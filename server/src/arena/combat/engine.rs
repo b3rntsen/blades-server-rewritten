@@ -576,6 +576,9 @@ pub struct MatchInstance {
     /// with no 3 s PostRound hold and no op79 StateTimeout beside it (s127 964550,
     /// s517 3616825, s464 3216176, s605 4304061).
     matchend_without_post_round: bool,
+    /// A player left before the backend match existed ([`Self::abort_setup`]): retail
+    /// ends such a match with no card at all, and this engine sends nothing more.
+    setup_aborted: bool,
     /// Per fighter slot: that player opted out of seeing Guffaw (tracker #678,
     /// [`crate::arena::hide_guffaw`]). Set by the registry right after allocation;
     /// a bot slot stays `false` and has no client to send to anyway.
@@ -679,6 +682,7 @@ impl MatchInstance {
             conceded_slot: None,
             departed_slot: None,
             matchend_without_post_round: false,
+            setup_aborted: false,
             hides_guffaw: vec![false; capacity],
             guffaw_kill_switch: crate::global_shop::DISABLE_GUFFAW_EMOTE_638,
             fairplay: super::input_delay::InputDelay::new(capacity),
@@ -1011,6 +1015,9 @@ impl MatchInstance {
         }
         // Ping fairplay: the faster human's frame waits `Δ` and is applied by a later
         // `on_tick` at its own arrival + Δ (`input_delay`). The clock-sync is exempt.
+        if self.setup_aborted {
+            return Vec::new();
+        }
         if self.fairplay.should_hold(sender, user_data) {
             self.fairplay.hold(sender, now, user_data.to_vec());
             return Vec::new();
@@ -1352,6 +1359,75 @@ impl MatchInstance {
         self.finish_by_concession(departed_slot, now, Ending::Departure)
     }
 
+    /// Has the backend match been created? Until then (`Connecting`, and the
+    /// `Spawning` hold that shows the Match at WaitingForPlayers(3) /
+    /// InitialPlayerSetup(4)) there is no match to win or lose: a player who leaves
+    /// aborts the setup ([`Self::abort_setup`]) instead of conceding.
+    pub fn backend_match_created(&self) -> bool {
+        !matches!(self.combat.phase, FlowState::Connecting | FlowState::Spawning)
+    }
+
+    /// True once [`Self::abort_setup`] ended this match. The registry then reclaims it
+    /// and disconnects the survivor with `DisconnectReason.NotEnoughPlayers`.
+    pub fn is_setup_aborted(&self) -> bool {
+        self.setup_aborted
+    }
+
+    /// A player left before the backend match was created. Retail sends no card,
+    /// no op79 and no BackendMatchEnd/Victory/PostMatch: the Match goes straight to
+    /// DisconnectingPlayersAfterMatch(19) with a player count of one, keeping what was
+    /// left of the current state's timeout, and the ENet disconnect that follows
+    /// carries `NotEnoughPlayers` (6). s385 2686091 → 2686140 → 2686177: InitialPlayerSetup
+    /// (4, 30 s, count 2) → 19 five seconds later with timeout 24.63 and count 1 →
+    /// DISCONNECT data 6. Nobody wins or is paid. A leave after BackendMatchCreation is
+    /// a departure ([`Self::concede_by_departure`]): s593 4241309 left at
+    /// OpponentFoundFeedback (6) and got the 17 → 15 → op49(24) walk.
+    ///
+    /// Returns `None` when the backend match already exists (the caller concedes
+    /// instead). In `Connecting` no Match object has been spawned yet, so there is
+    /// nothing to send; the abort still marks the match for the registry.
+    pub fn abort_setup(&mut self, now: Instant) -> Option<Vec<(usize, Vec<u8>)>> {
+        if self.backend_match_created() {
+            return None;
+        }
+        let mut out = Vec::new();
+        if self.setup_aborted {
+            return Some(out);
+        }
+        self.setup_aborted = true;
+        if self.combat.phase == FlowState::Spawning {
+            // When the current Match state was entered: the Spawning hold opens on
+            // WaitingForPlayers(3) and moves to InitialPlayerSetup(4) one stagger later.
+            let state_entered = match self.combat.match_state {
+                MatchState::InitialPlayerSetup => self.combat.phase_entered + MATCH_SETUP_STAGGER,
+                _ => self.combat.phase_entered,
+            };
+            let left = (self.combat.match_state_timeout_secs
+                - now.saturating_duration_since(state_entered).as_secs_f32())
+            .max(0.0);
+            let survivors = (self.combat.fighters.len() as u8).saturating_sub(1).max(1);
+            let disconnecting = messages::update_match(
+                self.combat.match_net_object_id,
+                survivors,
+                MatchState::DisconnectingPlayersAfterMatch,
+                left,
+                self.combat.round,
+                &self.combat.game_session_id,
+            );
+            for viewer in 0..self.combat.fighters.len() {
+                out.push((viewer, disconnecting.clone()));
+            }
+            self.combat.match_state = MatchState::DisconnectingPlayersAfterMatch;
+            self.combat.match_state_timeout_secs = left;
+        }
+        info!(
+            "combat: a player left before the backend match existed ({:?}) → setup aborted, \
+             no card (retail: Match → DisconnectingPlayersAfterMatch, then NotEnoughPlayers)",
+            self.combat.phase,
+        );
+        Some(out)
+    }
+
     /// Fairplay telemetry: one row per newly decided round, queued for the
     /// database ([`crate::arena::fairplay_stats::record`] — non-blocking; a failed
     /// write only logs). `conceded` marks rounds awarded by a concession.
@@ -1556,6 +1632,9 @@ impl MatchInstance {
     /// a lapsed block, so for a player who stops sending input mid-swing this is the
     /// path that finishes the animation.
     pub fn on_tick(&mut self, connected: usize, now: Instant) -> Vec<(usize, Vec<u8>)> {
+        if self.setup_aborted {
+            return Vec::new();
+        }
         // Fairplay telemetry for any round decided since the last tick (a round can
         // end inside `on_c2s` too); queued, never awaited.
         self.emit_fairplay_rows(false);
