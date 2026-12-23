@@ -706,6 +706,15 @@ impl MatchInstance {
         self.fairplay.set_ai_enabled(enabled);
     }
 
+    /// This match's fairplay parameters (the setting, read at allocation).
+    pub fn set_fairplay_tuning(&mut self, tuning: super::input_delay::FairplayTuning) {
+        self.fairplay.set_tuning(tuning);
+    }
+
+    pub fn fairplay_tuning(&self) -> super::input_delay::FairplayTuning {
+        self.fairplay.tuning()
+    }
+
     pub fn fairplay_ai_enabled(&self) -> bool {
         self.fairplay.ai_enabled()
     }

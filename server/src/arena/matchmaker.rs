@@ -5739,7 +5739,7 @@ async fn resolve(
     let slot_accounts: Vec<Option<Uuid>> = tickets.iter().map(|t| Some(t.user_id)).collect();
     registry.set_slot_accounts(game_session_id, &slot_accounts);
     registry.set_slot_hides_guffaw(game_session_id, &hides_guffaw);
-    registry.set_fairplay_enabled(game_session_id, fairplay.enabled, fairplay.ai_enabled);
+    registry.set_fairplay(game_session_id, fairplay);
     info!(
         "matchmaker: resolved {} ({} player(s), gsid {game_session_id}) — clients dial {}:{}",
         if paired { "PAIR" } else { "solo/bot" },

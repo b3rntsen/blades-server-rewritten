@@ -54,6 +54,59 @@ pub const FAIRPLAY_CAP_DEFAULT: Duration = Duration::from_millis(150);
 /// Upper bound for the `ARENA_FAIRPLAY_CAP_MS` override.
 pub const FAIRPLAY_CAP_MAX: Duration = Duration::from_millis(400);
 
+/// Upper bound for the minimum gap below which nothing is held.
+pub const FAIRPLAY_MIN_GAP_MAX: Duration = Duration::from_millis(200);
+
+/// The tunable parameters (owner, 2026-12-20: adjustable by supporters on the
+/// website, stored in `arena_server_settings`, read once per match).
+///
+/// - `cap`: the most one player's inputs are ever held.
+/// - `strength_pct`: the share of the RTT gap that is equalised, 0-100. At 50 a
+///   120 ms gap holds the faster player 60 ms.
+/// - `min_gap`: a gap smaller than this holds nothing (normal jitter between two
+///   similar connections is not worth a hold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FairplayTuning {
+    pub cap: Duration,
+    pub strength_pct: u8,
+    pub min_gap: Duration,
+}
+
+impl FairplayTuning {
+    /// The behaviour before the parameters existed: full equalisation up to
+    /// `cap`, no dead zone.
+    pub fn with_cap(cap: Duration) -> Self {
+        Self {
+            cap: cap.min(FAIRPLAY_CAP_MAX),
+            strength_pct: 100,
+            min_gap: Duration::ZERO,
+        }
+    }
+
+    /// Clamp stored or requested values into their legal ranges.
+    pub fn clamped(cap_ms: u64, strength_pct: u64, min_gap_ms: u64) -> Self {
+        Self {
+            cap: Duration::from_millis(cap_ms).min(FAIRPLAY_CAP_MAX),
+            strength_pct: strength_pct.min(100) as u8,
+            min_gap: Duration::from_millis(min_gap_ms).min(FAIRPLAY_MIN_GAP_MAX),
+        }
+    }
+
+    /// The hold for one gap: `min(gap x strength, cap)`, or zero inside the dead zone.
+    pub fn hold_for_gap(&self, gap: Duration) -> Duration {
+        if gap.is_zero() || gap < self.min_gap {
+            return Duration::ZERO;
+        }
+        (gap * u32::from(self.strength_pct) / 100).min(self.cap)
+    }
+}
+
+impl Default for FairplayTuning {
+    fn default() -> Self {
+        Self::with_cap(cap())
+    }
+}
+
 /// Carrier MessageType of the op58 clock-sync (same as `engine::CARRIER_CLOCK`).
 const CARRIER_CLOCK: u8 = 0x3a;
 
@@ -75,12 +128,17 @@ pub fn cap() -> Duration {
 /// slot `min(rtt_slowest − rtt_slot, cap)`. All zero when any RTT is unknown
 /// (zero) or there are fewer than two slots.
 pub fn equalizing_delays(rtts: &[Duration], cap: Duration) -> Vec<Duration> {
+    equalizing_delays_tuned(rtts, &FairplayTuning::with_cap(cap))
+}
+
+/// [`equalizing_delays`] with the full set of parameters.
+pub fn equalizing_delays_tuned(rtts: &[Duration], tuning: &FairplayTuning) -> Vec<Duration> {
     if rtts.len() < 2 || rtts.iter().any(|r| r.is_zero()) {
         return vec![Duration::ZERO; rtts.len()];
     }
     let slowest = rtts.iter().copied().max().unwrap_or_default();
     rtts.iter()
-        .map(|r| slowest.saturating_sub(*r).min(cap))
+        .map(|r| tuning.hold_for_gap(slowest.saturating_sub(*r)))
         .collect()
 }
 
@@ -95,7 +153,7 @@ pub fn is_exempt(user_data: &[u8]) -> bool {
 pub struct InputDelay {
     enabled: bool,
     ai_enabled: bool,
-    cap: Duration,
+    tuning: FairplayTuning,
     delays: Vec<Duration>,
     queues: Vec<VecDeque<(Instant, Vec<u8>)>>,
 }
@@ -129,7 +187,7 @@ impl InputDelay {
         Self {
             enabled: true,
             ai_enabled: true,
-            cap,
+            tuning: FairplayTuning::with_cap(cap),
             delays: vec![Duration::ZERO; capacity],
             queues: (0..capacity).map(|_| VecDeque::new()).collect(),
         }
@@ -158,14 +216,23 @@ impl InputDelay {
             *v = Duration::ZERO;
         }
         if self.enabled && self.ai_enabled {
-            RoundDecision::AiFollows(human_rtt.min(self.cap))
+            RoundDecision::AiFollows(self.tuning.hold_for_gap(human_rtt))
         } else {
             RoundDecision::AiLegacy
         }
     }
 
     pub fn cap(&self) -> Duration {
-        self.cap
+        self.tuning.cap
+    }
+
+    /// Set this match's parameters (the setting on the website, read at allocation).
+    pub fn set_tuning(&mut self, tuning: FairplayTuning) {
+        self.tuning = tuning;
+    }
+
+    pub fn tuning(&self) -> FairplayTuning {
+        self.tuning
     }
 
     /// Recompute the delays for a new round. `human_vs_human` is false for any
@@ -178,7 +245,7 @@ impl InputDelay {
         } else if rtts.len() < 2 || rtts.iter().any(|r| r.is_zero()) {
             RoundDecision::UnknownRtt
         } else {
-            RoundDecision::Delays(equalizing_delays(rtts, self.cap))
+            RoundDecision::Delays(equalizing_delays_tuned(rtts, &self.tuning))
         };
         let delays = match &decision {
             RoundDecision::Delays(d) => d.clone(),
@@ -476,5 +543,65 @@ mod tests {
                 .contains("off")
         );
         assert!(round_log_line("g1", 1, &[], &RoundDecision::NotPvp).is_none());
+    }
+
+    #[test]
+    fn strength_and_dead_zone_shape_the_hold() {
+        let t = FairplayTuning::clamped(150, 50, 0);
+        assert_eq!(
+            equalizing_delays_tuned(&[ms(30), ms(150)], &t),
+            vec![ms(60), ms(0)]
+        );
+        // Half of a 400 ms gap is 200 ms: still capped.
+        assert_eq!(
+            equalizing_delays_tuned(&[ms(30), ms(430)], &t),
+            vec![ms(150), ms(0)]
+        );
+        let t = FairplayTuning::clamped(150, 100, 25);
+        assert_eq!(
+            equalizing_delays_tuned(&[ms(80), ms(100)], &t),
+            vec![ms(0), ms(0)],
+            "a 20 ms gap is inside the dead zone"
+        );
+        assert_eq!(
+            equalizing_delays_tuned(&[ms(70), ms(100)], &t),
+            vec![ms(30), ms(0)]
+        );
+        let off = FairplayTuning::clamped(150, 0, 0);
+        assert_eq!(
+            equalizing_delays_tuned(&[ms(20), ms(200)], &off),
+            vec![ms(0), ms(0)]
+        );
+    }
+
+    #[test]
+    fn the_old_behaviour_is_the_default_tuning() {
+        let t = FairplayTuning::with_cap(ms(150));
+        for rtts in [[ms(20), ms(150)], [ms(30), ms(400)], [ms(90), ms(92)]] {
+            assert_eq!(
+                equalizing_delays_tuned(&rtts, &t),
+                equalizing_delays(&rtts, ms(150))
+            );
+        }
+    }
+
+    #[test]
+    fn stored_values_are_clamped() {
+        let t = FairplayTuning::clamped(9_999, 250, 9_999);
+        assert_eq!(
+            (t.cap, t.strength_pct, t.min_gap),
+            (FAIRPLAY_CAP_MAX, 100, FAIRPLAY_MIN_GAP_MAX)
+        );
+    }
+
+    #[test]
+    fn the_ai_hold_follows_the_tuning() {
+        let mut d = InputDelay::with_cap(2, ms(150));
+        d.set_tuning(FairplayTuning::clamped(100, 50, 0));
+        assert_eq!(d.start_bot_round(ms(120)), RoundDecision::AiFollows(ms(60)));
+        assert_eq!(
+            d.start_bot_round(ms(400)),
+            RoundDecision::AiFollows(ms(100))
+        );
     }
 }

@@ -16,7 +16,12 @@
 //! engine stays synchronous. A change applies from the next match. A failed read
 //! (no database, the migration not applied yet) is the default: ON.
 //!
-//! The website's admin page writes it through the token-gated dev route below.
+//! PARAMETERS (owner, 2026-12-20): cap, strength and dead zone
+//! ([`input_delay::FairplayTuning`]), keys `fairplay_cap_ms`,
+//! `fairplay_strength_pct`, `fairplay_min_gap_ms` in the `value` column. No row =
+//! the default; a failed read (the column not migrated yet) = the default.
+//!
+//! The website's supporter page writes it through the token-gated dev route below.
 
 use actix_web::{
     HttpRequest, get,
@@ -27,7 +32,7 @@ use actix_web::{
 use chrono::{DateTime, Utc};
 use diesel::{
     QueryableByName,
-    sql_types::{Bool, Nullable, Text, Timestamptz},
+    sql_types::{Bool, Integer, Nullable, Text, Timestamptz},
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
@@ -45,6 +50,72 @@ pub const FAIRPLAY_DEFAULT: bool = true;
 
 const KEY: &str = "fairplay";
 const AI_KEY: &str = "fairplay_ai";
+const CAP_KEY: &str = "fairplay_cap_ms";
+const STRENGTH_KEY: &str = "fairplay_strength_pct";
+const MIN_GAP_KEY: &str = "fairplay_min_gap_ms";
+
+const PARAMS_SQL: &str = "SELECT key, value, updated_at, updated_by FROM arena_server_settings \
+     WHERE key IN ('fairplay_cap_ms', 'fairplay_strength_pct', 'fairplay_min_gap_ms') \
+       AND value IS NOT NULL";
+
+const UPSERT_VALUE_SQL: &str = "\
+    INSERT INTO arena_server_settings (key, enabled, value, updated_at, updated_by) \
+    VALUES ($1, true, $2, now(), $3) \
+    ON CONFLICT (key) \
+    DO UPDATE SET value = EXCLUDED.value, updated_at = now(), \
+                  updated_by = EXCLUDED.updated_by";
+
+/// One stored parameter row.
+#[derive(QueryableByName, Debug, Clone, PartialEq)]
+pub struct ParamRow {
+    #[diesel(sql_type = Text)]
+    pub key: String,
+    #[diesel(sql_type = Integer)]
+    pub value: i32,
+    #[diesel(sql_type = Timestamptz)]
+    pub updated_at: DateTime<Utc>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub updated_by: Option<String>,
+}
+
+/// The stored parameter rows (empty = all defaults).
+pub async fn get_params(
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<ParamRow>, diesel::result::Error> {
+    diesel::sql_query(PARAMS_SQL).load(conn).await
+}
+
+/// The tuning the rows describe, each missing parameter at its default.
+pub fn tuning_from(
+    rows: &[ParamRow],
+    default: input_delay::FairplayTuning,
+) -> input_delay::FairplayTuning {
+    let get = |k: &str| {
+        rows.iter()
+            .find(|r| r.key == k)
+            .map(|r| r.value.max(0) as u64)
+    };
+    input_delay::FairplayTuning::clamped(
+        get(CAP_KEY).unwrap_or(default.cap.as_millis() as u64),
+        get(STRENGTH_KEY).unwrap_or(u64::from(default.strength_pct)),
+        get(MIN_GAP_KEY).unwrap_or(default.min_gap.as_millis() as u64),
+    )
+}
+
+async fn set_value(
+    conn: &mut AsyncPgConnection,
+    key: &str,
+    value: i32,
+    updated_by: Option<&str>,
+) -> Result<(), diesel::result::Error> {
+    diesel::sql_query(UPSERT_VALUE_SQL)
+        .bind::<Text, _>(key)
+        .bind::<Integer, _>(value)
+        .bind::<Nullable<Text>, _>(updated_by)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
 
 const GET_SQL: &str =
     "SELECT enabled, updated_at, updated_by FROM arena_server_settings WHERE key = $1";
@@ -54,6 +125,7 @@ const GET_SQL: &str =
 pub struct FairplaySwitches {
     pub enabled: bool,
     pub ai_enabled: bool,
+    pub tuning: input_delay::FairplayTuning,
 }
 
 impl Default for FairplaySwitches {
@@ -61,6 +133,7 @@ impl Default for FairplaySwitches {
         Self {
             enabled: FAIRPLAY_DEFAULT,
             ai_enabled: FAIRPLAY_DEFAULT,
+            tuning: input_delay::FairplayTuning::default(),
         }
     }
 }
@@ -156,9 +229,17 @@ pub async fn fairplay_switches(pool: &Option<crate::DbPool>) -> FairplaySwitches
     };
     let enabled = read(get_setting(&mut conn).await, "setting");
     let ai_enabled = read(get_ai_setting(&mut conn).await, "AI setting");
+    let tuning = match get_params(&mut conn).await {
+        Ok(rows) => tuning_from(&rows, input_delay::FairplayTuning::default()),
+        Err(e) => {
+            log::warn!("fairplay: parameters read failed ({e}) — defaults");
+            input_delay::FairplayTuning::default()
+        }
+    };
     FairplaySwitches {
         enabled,
         ai_enabled,
+        tuning,
     }
 }
 
@@ -170,6 +251,13 @@ pub struct FairplayResponse {
     pub ai_enabled: bool,
     /// The most one player's inputs are ever held, in ms.
     pub cap_ms: u64,
+    /// Share of the RTT gap equalised, 0-100.
+    pub strength_pct: u8,
+    /// Gaps below this hold nothing, in ms.
+    pub min_gap_ms: u64,
+    /// The legal ranges, so the website's form need not hard-code them.
+    pub cap_max_ms: u64,
+    pub min_gap_max_ms: u64,
     /// The most recent change to either switch, and who made it.
     pub updated_at: Option<DateTime<Utc>>,
     pub updated_by: Option<String>,
@@ -178,18 +266,26 @@ pub struct FairplayResponse {
 pub fn response(
     row: Option<FairplaySetting>,
     ai_row: Option<FairplaySetting>,
-    cap: std::time::Duration,
+    params: &[ParamRow],
+    default: input_delay::FairplayTuning,
 ) -> FairplayResponse {
-    let latest = match (&row, &ai_row) {
-        (Some(a), Some(b)) => Some(if b.updated_at > a.updated_at { b } else { a }),
-        (a, b) => a.as_ref().or(b.as_ref()),
-    };
+    let tuning = tuning_from(params, default);
+    let latest = row
+        .iter()
+        .chain(ai_row.iter())
+        .map(|r| (r.updated_at, r.updated_by.clone()))
+        .chain(params.iter().map(|p| (p.updated_at, p.updated_by.clone())))
+        .max_by_key(|(at, _)| *at);
     FairplayResponse {
         enabled: row.as_ref().map_or(FAIRPLAY_DEFAULT, |r| r.enabled),
         ai_enabled: ai_row.as_ref().map_or(FAIRPLAY_DEFAULT, |r| r.enabled),
-        cap_ms: cap.as_millis() as u64,
-        updated_at: latest.map(|r| r.updated_at),
-        updated_by: latest.and_then(|r| r.updated_by.clone()),
+        cap_ms: tuning.cap.as_millis() as u64,
+        strength_pct: tuning.strength_pct,
+        min_gap_ms: tuning.min_gap.as_millis() as u64,
+        cap_max_ms: input_delay::FAIRPLAY_CAP_MAX.as_millis() as u64,
+        min_gap_max_ms: input_delay::FAIRPLAY_MIN_GAP_MAX.as_millis() as u64,
+        updated_at: latest.as_ref().map(|(at, _)| *at),
+        updated_by: latest.and_then(|(_, by)| by),
     }
 }
 
@@ -198,7 +294,14 @@ async fn read_response(
 ) -> Result<FairplayResponse, diesel::result::Error> {
     let row = get_setting(conn).await?;
     let ai_row = get_ai_setting(conn).await?;
-    Ok(response(row, ai_row, input_delay::cap()))
+    // A database without the `value` column yet answers the defaults.
+    let params = get_params(conn).await.unwrap_or_default();
+    Ok(response(
+        row,
+        ai_row,
+        &params,
+        input_delay::FairplayTuning::default(),
+    ))
 }
 
 /// `GET /…/dev/v1/arena/fairplay` — the switch.
@@ -227,6 +330,13 @@ pub struct SetFairplayRequest {
     /// The AI switch; omit to leave it as it is. At least one of the two.
     #[serde(default)]
     pub ai_enabled: Option<bool>,
+    /// Parameters; each optional. Out of range = 400.
+    #[serde(default)]
+    pub cap_ms: Option<u64>,
+    #[serde(default)]
+    pub strength_pct: Option<u64>,
+    #[serde(default)]
+    pub min_gap_ms: Option<u64>,
     /// Who flipped it (the website's admin name), kept for the record.
     #[serde(default)]
     pub updated_by: Option<String>,
@@ -245,7 +355,7 @@ pub async fn set_fairplay_route(
 ) -> Result<Json<FairplayResponse>, BladeApiError> {
     check_import_token(&app_state, &req)?;
     let body = body.into_inner();
-    if body.enabled.is_none() && body.ai_enabled.is_none() {
+    if !body.names_a_change() || !body.in_range() {
         return Err(BladeApiError::new(
             StatusCode::BAD_REQUEST,
             IMPORT_SERVICE_ID,
@@ -285,7 +395,40 @@ pub async fn set_fairplay_route(
             if enabled { "ON" } else { "OFF" },
         );
     }
+    for (key, value) in [
+        (CAP_KEY, body.cap_ms),
+        (STRENGTH_KEY, body.strength_pct),
+        (MIN_GAP_KEY, body.min_gap_ms),
+    ] {
+        if let Some(v) = value {
+            set_value(&mut conn, key, v as i32, updated_by.as_deref())
+                .await
+                .map_err(fail)?;
+            log::info!("fairplay: {key} set to {v} by {who} — applies from the next match");
+        }
+    }
     read_response(&mut conn).await.map(Json).map_err(fail)
+}
+
+impl SetFairplayRequest {
+    /// At least one switch or parameter.
+    pub fn names_a_change(&self) -> bool {
+        self.enabled.is_some()
+            || self.ai_enabled.is_some()
+            || self.cap_ms.is_some()
+            || self.strength_pct.is_some()
+            || self.min_gap_ms.is_some()
+    }
+
+    /// Every parameter given is inside its legal range.
+    pub fn in_range(&self) -> bool {
+        self.cap_ms
+            .is_none_or(|v| v <= input_delay::FAIRPLAY_CAP_MAX.as_millis() as u64)
+            && self.strength_pct.is_none_or(|v| v <= 100)
+            && self
+                .min_gap_ms
+                .is_none_or(|v| v <= input_delay::FAIRPLAY_MIN_GAP_MAX.as_millis() as u64)
+    }
 }
 
 #[cfg(test)]
@@ -313,6 +456,11 @@ mod tests {
         ))
         .await
         .unwrap();
+        conn.batch_execute(include_str!(
+            "../../../migrations/2026-12-20-000000-0000_arena_fairplay_parameters/up.sql"
+        ))
+        .await
+        .unwrap();
         Some(conn)
     }
 
@@ -322,7 +470,8 @@ mod tests {
             fairplay_switches(&None).await,
             FairplaySwitches {
                 enabled: true,
-                ai_enabled: true
+                ai_enabled: true,
+                tuning: input_delay::FairplayTuning::default(),
             }
         );
     }
@@ -350,8 +499,14 @@ mod tests {
     #[test]
     fn no_row_answers_on_with_no_author() {
         assert_eq!(
-            serde_json::to_value(response(None, None, Duration::from_millis(150))).unwrap(),
-            serde_json::json!({ "enabled": true, "aiEnabled": true, "capMs": 150, "updatedAt": null, "updatedBy": null })
+            serde_json::to_value(response(
+                None,
+                None,
+                &[],
+                input_delay::FairplayTuning::with_cap(Duration::from_millis(150))
+            ))
+            .unwrap(),
+            serde_json::json!({ "enabled": true, "aiEnabled": true, "capMs": 150, "strengthPct": 100, "minGapMs": 0, "capMaxMs": 400, "minGapMaxMs": 200, "updatedAt": null, "updatedBy": null })
         );
     }
 
@@ -389,7 +544,12 @@ mod tests {
             updated_at: t1,
             updated_by: Some("b".into()),
         };
-        let r = response(Some(main), Some(ai), Duration::from_millis(150));
+        let r = response(
+            Some(main),
+            Some(ai),
+            &[],
+            input_delay::FairplayTuning::with_cap(Duration::from_millis(150)),
+        );
         assert!(r.enabled && !r.ai_enabled);
         assert_eq!(
             (r.updated_at, r.updated_by.as_deref()),
@@ -418,5 +578,75 @@ mod tests {
         assert!(get_setting(&mut c).await.unwrap().unwrap().enabled);
         let r = read_response(&mut c).await.unwrap();
         assert!(r.enabled && !r.ai_enabled);
+    }
+
+    fn row(key: &str, value: i32) -> ParamRow {
+        ParamRow {
+            key: key.into(),
+            value,
+            updated_at: "2026-12-20T10:00:00Z".parse().unwrap(),
+            updated_by: Some("supporter".into()),
+        }
+    }
+
+    #[test]
+    fn stored_parameters_override_only_what_they_name() {
+        let d = input_delay::FairplayTuning::with_cap(Duration::from_millis(150));
+        assert_eq!(tuning_from(&[], d), d);
+        let t = tuning_from(&[row(STRENGTH_KEY, 60), row(MIN_GAP_KEY, 20)], d);
+        assert_eq!(t.cap, Duration::from_millis(150));
+        assert_eq!((t.strength_pct, t.min_gap), (60, Duration::from_millis(20)));
+        // A hand-edited out-of-range value is clamped, never trusted.
+        let t = tuning_from(&[row(CAP_KEY, 5_000), row(STRENGTH_KEY, -3)], d);
+        assert_eq!((t.cap, t.strength_pct), (input_delay::FAIRPLAY_CAP_MAX, 0));
+    }
+
+    #[test]
+    fn a_parameter_change_is_the_latest_change() {
+        let d = input_delay::FairplayTuning::with_cap(Duration::from_millis(150));
+        let main = FairplaySetting {
+            enabled: true,
+            updated_at: "2026-12-19T10:00:00Z".parse().unwrap(),
+            updated_by: Some("owner".into()),
+        };
+        let r = response(Some(main), None, &[row(CAP_KEY, 100)], d);
+        assert_eq!(
+            (r.cap_ms, r.updated_by.as_deref()),
+            (100, Some("supporter"))
+        );
+    }
+
+    #[test]
+    fn a_parameter_alone_is_a_change_and_out_of_range_is_refused() {
+        let r: SetFairplayRequest =
+            serde_json::from_value(serde_json::json!({ "capMs": 120 })).unwrap();
+        assert!(r.names_a_change() && r.in_range());
+        for bad in [
+            serde_json::json!({ "capMs": 401 }),
+            serde_json::json!({ "strengthPct": 101 }),
+            serde_json::json!({ "minGapMs": 201 }),
+        ] {
+            let r: SetFairplayRequest = serde_json::from_value(bad).unwrap();
+            assert!(!r.in_range());
+        }
+        assert!(
+            serde_json::from_value::<SetFairplayRequest>(serde_json::json!({ "capMs": -1 }))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn parameters_round_trip_through_the_database() {
+        let Some(mut c) = fixture().await else { return };
+        set_value(&mut c, STRENGTH_KEY, 70, Some("s"))
+            .await
+            .unwrap();
+        set_value(&mut c, STRENGTH_KEY, 80, Some("s"))
+            .await
+            .unwrap();
+        let r = read_response(&mut c).await.unwrap();
+        assert_eq!(r.strength_pct, 80);
+        // The switches still read as before.
+        assert!(r.enabled && r.ai_enabled);
     }
 }
