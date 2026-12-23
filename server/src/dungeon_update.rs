@@ -320,7 +320,8 @@ struct ItemConsumedUpdate {
 ///
 /// `gemsPayment` distinguishes the two tenders the client offers (`TrackReviveUsed`
 /// in the APK takes both `amountOfScrolls` and `amountOfGems`). It is `false` in
-/// 80 of 80 captures, so the scroll path is the measured one; see the gems arm.
+/// 80 of 80 captures, so the scroll path is the measured one; `true` is the client's
+/// "short of scrolls, the rest in gems" (see `revive::pay_revive`).
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct ReviveUpdate {
@@ -665,7 +666,7 @@ async fn handle_quest_dungeon_update(
                         &mut wallet,
                         &mut inventory_modification_tracker,
                         &chest_loot_level,
-                    );
+                    )?;
 
                     character_data.wallet.0 = wallet;
 
@@ -925,7 +926,7 @@ async fn handle_event_dungeon_update(
                 &mut wallet,
                 &mut inventory_modification_tracker,
                 &chest_loot_level,
-            );
+            )?;
 
             // PUT THE WALLET BACK. `std::mem::take` above emptied
             // `character_data.wallet.0` so it could be handed over as
@@ -994,6 +995,22 @@ async fn handle_event_dungeon_update(
 /// the batch: the same POST carries the run's kills and pickups, and 400-ing it would
 /// lose all of them to recover one potion. The shared helper leaves the stack untouched
 /// when it is short, so nothing goes negative.
+/// The envelope for a revive the server would not charge — the closest rows of the
+/// client's `HttpErrorsHandling` table (inferred; see [`revive`]'s module doc). The
+/// Abyss's `/update` answers the same, being served by the same DUNGEON service.
+pub(crate) fn revive_refusal(refusal: revive::ReviveRefusal) -> BladeApiError {
+    use revive::ReviveRefusal as R;
+    log::info!("revive refused: {refusal:?}");
+    match refusal {
+        // 110_1001 REACHED_MAX_REVIVES
+        R::ReachedMaxRevives => BladeApiError::new(StatusCode::BAD_REQUEST, 110, 1001),
+        // 112_102 GAME_INVENTORY INVALID_RESULTING_COUNT
+        R::NotEnoughScrolls { .. } => BladeApiError::new(StatusCode::BAD_REQUEST, 112, 102),
+        // 6_101 WALLET INVALID_RESULTING_WALLET_BALANCE
+        R::NotEnoughGems { .. } => BladeApiError::new(StatusCode::BAD_REQUEST, 6, 101),
+    }
+}
+
 fn charge_stackable(
     inventory: &mut CompleteInventory,
     template: Uuid,
@@ -1068,7 +1085,7 @@ fn process_dungeon_actions(
     wallet: &mut CompleteWallet,
     inventory_modification_tracker: &mut InventoryChangeTracker,
     chest_loot_level: &dyn Fn(u64) -> u64,
-) -> bool {
+) -> Result<bool, BladeApiError> {
     // Was this dungeon generated before the server started rolling enemy loot?
     //
     // Asked of the whole dungeon, once, rather than of the corpse being looted:
@@ -1277,28 +1294,22 @@ fn process_dungeon_actions(
 
             // Standing back up after dying. Dropped until now, so revives were free and
             // `reviveCount` never moved off 0.
+            //
+            // Short of scrolls, `gemsPayment: true` buys the missing ones at the client's
+            // gem price; a revive that cannot be charged refuses the whole body, nothing
+            // charged and `reviveCount` unmoved (see `revive::pay_revive`). It used to be
+            // answered 200, counted, and charged nothing.
             DungeonUpdateAction::Revive(revive) => {
-                let cost = revive::scroll_cost(dungeon_state.dungeon_status.revive_count);
-                dungeon_state.dungeon_status.revive_count += 1;
-                if revive.gems_payment {
-                    // Not one of the 94 captured revives paid this way, and
-                    // `_reviveItemCostList` prices a revive purely in scrolls, so there
-                    // is no gem price to charge. Say so if it ever happens rather than
-                    // inventing a number and taking it out of a player's wallet.
-                    log::info!(
-                        "dungeon_update: revive #{} with gemsPayment=true -- charging {} \
-                         scroll(s); no gem price is known for this path",
-                        dungeon_state.dungeon_status.revive_count,
-                        cost,
-                    );
-                }
-                charge_stackable(
+                let paid = revive::pay_revive(
+                    dungeon_state.dungeon_status.revive_count,
+                    revive.gems_payment,
+                    wallet,
                     &mut character_data.inventory.0,
-                    revive::REVIVE_SCROLL_TEMPLATE,
-                    cost,
                     inventory_modification_tracker,
-                    "revive",
-                );
+                )
+                .map_err(revive_refusal)?;
+                dungeon_state.dungeon_status.revive_count += 1;
+                currency_moved |= paid.gems > 0;
             }
 
             DungeonUpdateAction::Unknown => {
@@ -1346,7 +1357,7 @@ fn process_dungeon_actions(
         character_data.inventory.0.treasury_version += 1;
     }
 
-    currency_moved
+    Ok(currency_moved)
 }
 
 /// Apply post-combat durability only in the damaging direction and only to an
@@ -2127,7 +2138,8 @@ mod tests {
                 &mut wallet,
                 &mut tracker,
                 &|l| l,
-            );
+            )
+            .expect("no revive in this body is refused");
             chests_after.push((*capture, character.inventory.0.treasury.chests().len()));
         }
 
@@ -2506,7 +2518,8 @@ mod event_kill_rewards_tests {
             &mut wallet,
             &mut tracker,
             &|l| l,
-        );
+        )
+        .expect("no revive in this body is refused");
         let gold = wallet.0.get(&GOLD).map_or(0, |w| w.balance);
         (character.character.0.experience - xp_before, gold)
     }
@@ -2629,7 +2642,8 @@ mod event_kill_rewards_tests {
                 &mut wallet,
                 &mut tracker,
                 &|l| l,
-            );
+            )
+            .expect("no revive in this body is refused");
             let mut killed: Vec<usize> = state
                 .dungeon_status
                 .enemy_status
@@ -2830,7 +2844,8 @@ mod report328_corpse_loot_tests {
                 &mut wallet,
                 &mut tracker,
                 &|l| l,
-            );
+            )
+            .expect("no revive in this body is refused");
             let mut reported: Vec<Uuid> = tracker
                 .modified_backpack
                 .stackable_items
@@ -3009,7 +3024,8 @@ mod report432_container_loot_tests {
                 &mut wallet,
                 &mut tracker,
                 &|l| l,
-            );
+            )
+            .expect("no revive in this body is refused");
             // The next request reads the state back from the database.
             state = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
             let mut reported: Vec<Uuid> = tracker
@@ -3083,7 +3099,8 @@ mod report432_container_loot_tests {
             &mut wallet,
             &mut InventoryChangeTracker::default(),
             &|l| l,
-        );
+        )
+        .expect("no revive in this body is refused");
         let backpack = &character.inventory.0.backpack.stackable_items;
         assert_eq!(backpack.count(uuid(LUMBER)), 6, "lumber paid once");
         assert_eq!(
@@ -3091,5 +3108,144 @@ mod report432_container_loot_tests {
             3,
             "control: the other entry still pays"
         );
+    }
+}
+
+/// client6 PR #842: a revive the server cannot charge used to be answered 200,
+/// counted, and charged nothing. The quest/event dungeon path shares the rule with
+/// the Abyss (`revive::pay_revive`): refuse the whole body, nothing charged,
+/// `reviveCount` unmoved.
+#[cfg(test)]
+mod revive_cost_tests {
+    use super::*;
+    use blades_lib::economy::GEMS;
+
+    const SCROLL: Uuid = revive::REVIVE_SCROLL_TEMPLATE;
+
+    fn fixture(
+        scrolls: u64,
+        gems: u64,
+        revives: u64,
+    ) -> (
+        DungeonGeneratedData,
+        DungeonState,
+        CharacterDbEntryCharacterWalletInventory,
+        CompleteWallet,
+    ) {
+        let generated: DungeonGeneratedData = serde_json::from_value(serde_json::json!({
+            "enemyGeneratedData": {}, "algorithmVersion": 1, "version": 0
+        }))
+        .unwrap();
+        let state: DungeonState = serde_json::from_value(serde_json::json!({
+            "dungeonStatus": {
+                "dungeonSettingsIds": [], "reviveCount": revives, "level": 100, "seed": 0,
+                "currentState": {"b64": ""}, "algorithmVersion": 1, "version": 1
+            }
+        }))
+        .unwrap();
+        let mut inventory = CompleteInventory {
+            backpack: Default::default(),
+            loadout: Default::default(),
+            treasury: Default::default(),
+            overflow_treasury: Default::default(),
+            backpack_version: 1,
+            treasury_version: 0,
+        };
+        if scrolls > 0 {
+            inventory.backpack.stackable_items.add(SCROLL, scrolls);
+        }
+        let character = CharacterDbEntryCharacterWalletInventory {
+            id: Uuid::nil(),
+            user_id: Uuid::nil(),
+            character: JsonDbWrapper(Default::default()),
+            data: JsonDbWrapper(Default::default()),
+            wallet: JsonDbWrapper(Default::default()),
+            inventory: JsonDbWrapper(inventory),
+            server_state: JsonDbWrapper(Default::default()),
+        };
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(GEMS, gems);
+        (generated, state, character, wallet)
+    }
+
+    fn revive_body(gems_payment: bool) -> Vec<DungeonUpdateAction> {
+        serde_json::from_value::<DungeonUpdateRequest>(serde_json::json!({
+            "currentState": {"b64": ""},
+            "actions": [{"type": "revive", "gemsPayment": gems_payment, "time": 1}]
+        }))
+        .unwrap()
+        .actions
+    }
+
+    fn run(
+        scrolls: u64,
+        gems: u64,
+        revives: u64,
+        gems_payment: bool,
+    ) -> (Result<bool, BladeApiError>, u64, u64, u64) {
+        let (generated, mut state, mut character, mut wallet) = fixture(scrolls, gems, revives);
+        let result = process_dungeon_actions(
+            &revive_body(gems_payment),
+            &generated,
+            &mut state,
+            &mut character,
+            &mut wallet,
+            &mut InventoryChangeTracker::default(),
+            &|l| l,
+        );
+        (
+            result,
+            state.dungeon_status.revive_count,
+            character.inventory.0.backpack.stackable_items.count(SCROLL),
+            wallet.balance(GEMS),
+        )
+    }
+
+    fn envelope(result: Result<bool, BladeApiError>) -> (u64, u64) {
+        let error = result.expect_err("refused");
+        (error.service_id(), error.error_code())
+    }
+
+    #[test]
+    fn enough_scrolls_pays_the_rung() {
+        // Third revive: 4 scrolls.
+        let (result, revives, scrolls, gems) = run(5, 0, 2, false);
+        assert!(
+            !result.expect("affordable"),
+            "a scroll revive moves no currency"
+        );
+        assert_eq!((revives, scrolls, gems), (3, 1, 0));
+    }
+
+    #[test]
+    fn short_of_scrolls_is_refused_and_unchanged() {
+        let (result, revives, scrolls, _) = run(3, 0, 2, false);
+        assert_eq!(envelope(result), (112, 102));
+        assert_eq!((revives, scrolls), (2, 3), "nothing charged, not counted");
+    }
+
+    #[test]
+    fn gems_pay_the_missing_scrolls_and_send_the_wallet() {
+        // 3 held of 4: one missing scroll = 25 gems.
+        let (result, revives, scrolls, gems) = run(3, 30, 2, true);
+        assert!(
+            result.expect("affordable in gems"),
+            "gems moved: send the wallet"
+        );
+        assert_eq!((revives, scrolls, gems), (3, 0, 5));
+    }
+
+    #[test]
+    fn short_of_gems_is_refused_and_unchanged() {
+        let (result, revives, scrolls, gems) = run(3, 24, 2, true);
+        assert_eq!(envelope(result), (6, 101));
+        assert_eq!((revives, scrolls, gems), (2, 3, 24));
+    }
+
+    #[test]
+    fn the_eleventh_revive_is_refused() {
+        let (result, revives, scrolls, _) = run(50, 0, 10, false);
+        assert_eq!(envelope(result), (110, 1001));
+        assert_eq!((revives, scrolls), (10, 50));
     }
 }

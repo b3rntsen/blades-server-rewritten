@@ -445,14 +445,13 @@ struct SliceCompletedAction {
 ///
 /// Paid in Scrolls of Revival, charged by the server: see
 /// [`blades_lib::features::revive`]. `gemsPayment` is `false` in all 14 captured
-/// abyss revives (and all 80 dungeon ones), and the APK's `_reviveItemCostList`
-/// prices a revive purely in scrolls, so there is no gem tender to read here.
+/// abyss revives (and all 80 dungeon ones); the client sends `true` when it is short
+/// of scrolls and buys the missing ones with gems (`GetRevivalCost`).
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct ReviveAction {
     /// A BOOL on the wire in all 14 captured revives — see
-    /// [`count_from_bool_or_number`]. Never read; parsed so the body survives.
-    #[allow(dead_code)]
+    /// [`count_from_bool_or_number`]. Non-zero = short of scrolls, pay the rest in gems.
     #[serde(default, deserialize_with = "count_from_bool_or_number")]
     gems_payment: u64,
     #[allow(dead_code)]
@@ -514,8 +513,8 @@ struct DurabilityUpdate {
 ///
 /// `gemsPayment` is a **bool** in all 14 captured revives — `true`/`false`, not a
 /// count — so `u64` rejected every one of them, killing the whole update the way
-/// the durability field did. Nothing reads the value; it is parsed only so the
-/// body survives, and a bool maps to 1/0 rather than being invented.
+/// the durability field did. A bool maps to 1/0 rather than being invented; only
+/// zero versus non-zero is read.
 fn count_from_bool_or_number<'de, D>(d: D) -> Result<u64, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -574,8 +573,7 @@ enum AbyssUpdateAction {
     /// The body is intentionally not trusted; the arm itself advances the floor.
     #[allow(dead_code)]
     AbyssSliceCompleted(SliceCompletedAction),
-    /// The body is intentionally not trusted; the arm itself counts the revive.
-    #[allow(dead_code)]
+    /// The arm counts the revive; `gemsPayment` picks the tender (see [`pay_body_revives`]).
     Revive(ReviveAction),
     /// Gear durability after a fight.
     CombatCompleted(CombatCompletedAction),
@@ -698,8 +696,18 @@ pub async fn update_abyss(
                     );
                 }
 
-                let revive_scrolls =
-                    apply_actions(&app_state.static_data.abyss, run, &body.actions);
+                // A revive the player cannot pay for refuses the whole body: nothing
+                // charged, `reviveCount` unmoved. Charged after the corpse loot, so a
+                // scroll looted in the same body can pay; before `apply_actions`
+                // counts the revive.
+                let revive_paid = pay_body_revives(
+                    run,
+                    &body.actions,
+                    &mut entry.wallet.0,
+                    &mut entry.inventory.0,
+                    &mut tracker,
+                )?;
+                apply_actions(&app_state.static_data.abyss, run, &body.actions);
 
                 // Pay every gauge rung the score now reaches, BEFORE the next rung
                 // is advertised below — retail moves `abyssFutureRewards` on in the
@@ -733,18 +741,8 @@ pub async fn update_abyss(
                 // A revive is paid for by the server, not by a client-sent
                 // `item_consumed`: all 14 captured abyss revives come back with the
                 // Scroll of Revival at its new count (1802 -> 1800 -> 1796, the same
-                // 1/2/4 ladder the quest dungeons charge).
-                let charged_revive = revive_scrolls > 0
-                    && consume_stackable(
-                        &mut entry.inventory.0,
-                        revive::REVIVE_SCROLL_TEMPLATE,
-                        revive_scrolls,
-                        &mut tracker,
-                    )
-                    .inspect_err(|error| {
-                        log::warn!("abyss: revive charged nothing -- {error}");
-                    })
-                    .is_ok();
+                // 1/2/4 ladder the quest dungeons charge). Charged above.
+                let charged_revive = revive_paid.scrolls > 0;
 
                 if looted_inventory || rung_backpack || consumed > 0 || charged_revive {
                     // Retail increments once per inventory-mutating request, not once
@@ -755,7 +753,10 @@ pub async fn update_abyss(
                 save_economy(&mut conn, character_id, &entry).await?;
 
                 let inv = entry.inventory.0.generate_client_update(&tracker);
-                let wallet = loot_wallet(&enemy_loot, &entry.wallet.0);
+                // A gem-paid revive moved the wallet too (inferred: retail's 14 abyss
+                // revives were all scroll-paid and carried no wallet).
+                let wallet = loot_wallet(&enemy_loot, &entry.wallet.0)
+                    .or_else(|| (revive_paid.gems > 0).then(|| entry.wallet.0.clone()));
 
                 Ok::<_, BladeApiError>(Json(UpdateAbyssResponse {
                     reward: rung_reward,
@@ -2029,15 +2030,12 @@ fn grant_reached_rungs(
 /// Order matters: a body can carry the last kill of a floor AND that floor's
 /// `abyss_slice_completed`, and the kill has to be credited to the floor the player was
 /// still standing on when it happened.
-/// Returns the Scrolls of Revival this batch's `revive` actions owe, priced off the
-/// run's revive count as each one lands — a batch carrying two revives pays two
-/// different rungs of the ladder. The caller charges it; `run` has no inventory.
+/// A `revive` only counts here; [`pay_body_revives`] charged it first.
 fn apply_actions(
     static_abyss: &blades_lib::static_data::AbyssStaticData,
     run: &mut AbyssRun,
     actions: &[AbyssUpdateAction],
-) -> u64 {
-    let mut revive_scrolls = 0;
+) {
     for action in actions {
         match action {
             AbyssUpdateAction::EnemyKilled(kill) => {
@@ -2070,8 +2068,6 @@ fn apply_actions(
                 }
             }
             AbyssUpdateAction::Revive(_) => {
-                // Priced BEFORE the increment: the first revive of a run is rung 0.
-                revive_scrolls += revive::scroll_cost(u64::from(run.revive_count));
                 run.revive_count += 1;
             }
             // Inventory changes are applied separately from run scoring below.
@@ -2080,7 +2076,38 @@ fn apply_actions(
             AbyssUpdateAction::EnemyLootCollected(_) | AbyssUpdateAction::Unknown => {}
         }
     }
-    revive_scrolls
+}
+
+/// Charge this body's `revive` actions, priced off the run's revive count as each
+/// one lands — a body carrying two revives pays two different rungs of the ladder —
+/// ALL OR NOTHING ([`revive::pay_revives`]).
+///
+/// A revive that cannot be paid used to be answered 200, counted, and logged
+/// "charged nothing". Now it refuses the whole body with the DUNGEON service's
+/// envelope ([`crate::dungeon_update::revive_refusal`]) and the caller saves
+/// nothing, so `reviveCount` stays where it was. The run is not touched here.
+fn pay_body_revives(
+    run: &AbyssRun,
+    actions: &[AbyssUpdateAction],
+    wallet: &mut CompleteWallet,
+    inventory: &mut CompleteInventory,
+    tracker: &mut InventoryChangeTracker,
+) -> Result<revive::RevivePaid, BladeApiError> {
+    let gems_payments: Vec<bool> = actions
+        .iter()
+        .filter_map(|action| match action {
+            AbyssUpdateAction::Revive(r) => Some(r.gems_payment > 0),
+            _ => None,
+        })
+        .collect();
+    revive::pay_revives(
+        u64::from(run.revive_count),
+        &gems_payments,
+        wallet,
+        inventory,
+        tracker,
+    )
+    .map_err(crate::dungeon_update::revive_refusal)
 }
 
 /// Apply the durability reported after abyss combat to gear this character has equipped.
@@ -8379,5 +8406,224 @@ mod retail_shape_tests {
         assert_eq!(record_after_end(0, Some(&entered(90, ipl, 100, 70))), 149);
         assert_eq!(record_after_end(0, Some(&entered(90, ipl, 100, 60))), 149);
         assert_eq!(record_after_end(0, Some(&entered(90, ipl, 100, 59))), 148);
+    }
+
+    // ── Revives the player cannot pay for (client6 PR #842) ──────────────────
+
+    const SCROLL: Uuid = revive::REVIVE_SCROLL_TEMPLATE;
+
+    fn holding(scrolls: u64, gems: u64) -> (CompleteWallet, CompleteInventory) {
+        let mut inventory = CompleteInventory {
+            backpack: Default::default(),
+            loadout: Default::default(),
+            treasury: Default::default(),
+            overflow_treasury: Default::default(),
+            backpack_version: 0,
+            treasury_version: 0,
+        };
+        if scrolls > 0 {
+            inventory.backpack.stackable_items.add(SCROLL, scrolls);
+        }
+        let mut wallet = CompleteWallet::default();
+        wallet.credit(blades_lib::economy::GEMS, gems);
+        (wallet, inventory)
+    }
+
+    fn revive_of(gems_payment: bool) -> Value {
+        json!({"type": "revive", "gemsPayment": gems_payment, "time": 9})
+    }
+
+    /// One `/update` the way the handler runs it from the replay check through the
+    /// revive charge to the run actions. On `Err` the handler saves nothing, so the
+    /// caller's run, wallet and backpack are what persists — they must be untouched.
+    fn paid_update(
+        gd: &blades_lib::game_data::GameData,
+        run: &mut AbyssRun,
+        wallet: &mut CompleteWallet,
+        inventory: &mut CompleteInventory,
+        body: Value,
+    ) -> Result<revive::RevivePaid, BladeApiError> {
+        let body = actions(body);
+        refuse_replayed_actions(run, &body)?;
+        let mut scratch = run.clone();
+        collect_enemy_loot(gd, &mut scratch, &body);
+        let mut tracker = InventoryChangeTracker::default();
+        let paid = pay_body_revives(&scratch, &body, wallet, inventory, &mut tracker)?;
+        apply_actions(&static_abyss(), &mut scratch, &body);
+        *run = scratch;
+        Ok(paid)
+    }
+
+    fn assert_revive_refused(
+        result: Result<revive::RevivePaid, BladeApiError>,
+        envelope: (u64, u64),
+        what: &str,
+    ) {
+        use actix_web::ResponseError;
+        let error = result.expect_err(what);
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!((error.service_id(), error.error_code()), envelope, "{what}");
+    }
+
+    /// Retail's ladder is 1, 2, 4, 4… scrolls. Control: seven scrolls pay three
+    /// revives exactly. Then short: the fourth (4 scrolls, none left) without gems
+    /// is refused — nothing charged, `reviveCount` stays 3, and a kill riding in the
+    /// same body does not score. With `gemsPayment: true` the four missing scrolls
+    /// cost 100 gems; with 99 gems that is refused too.
+    fn check_revive_cost(start: u32, ipl: u32, character_level: u32) {
+        let gd = game_data();
+        let mut run = started(start, ipl, character_level);
+        let (mut wallet, mut inventory) = holding(7, 99);
+
+        for (n, cost) in [1u64, 2, 4].into_iter().enumerate() {
+            let before = inventory.backpack.stackable_items.count(SCROLL);
+            let paid = paid_update(
+                &gd,
+                &mut run,
+                &mut wallet,
+                &mut inventory,
+                json!([revive_of(false)]),
+            )
+            .expect("an affordable revive");
+            assert_eq!(paid.scrolls, cost, "revive {} costs {cost}", n + 1);
+            assert_eq!(
+                inventory.backpack.stackable_items.count(SCROLL),
+                before - cost
+            );
+            assert_eq!(run.revive_count, n as u32 + 1);
+        }
+        assert_eq!(inventory.backpack.stackable_items.count(SCROLL), 0);
+        assert_eq!(wallet.balance(blades_lib::economy::GEMS), 99);
+
+        let (g, s, e, _) = enemies(&gd, &run)[0];
+        let run_before = serde_json::to_value(&run).unwrap();
+        let inventory_before = serde_json::to_value(&inventory).unwrap();
+        assert_revive_refused(
+            paid_update(
+                &gd,
+                &mut run,
+                &mut wallet,
+                &mut inventory,
+                json!([kill_of(g, s, e, 1), revive_of(false)]),
+            ),
+            (112, 102),
+            "a revive with no scrolls and no gems offered",
+        );
+        assert_eq!(
+            serde_json::to_value(&run).unwrap(),
+            run_before,
+            "refused: reviveCount and score unchanged"
+        );
+        assert_eq!(serde_json::to_value(&inventory).unwrap(), inventory_before);
+
+        assert_revive_refused(
+            paid_update(
+                &gd,
+                &mut run,
+                &mut wallet,
+                &mut inventory,
+                json!([revive_of(true)]),
+            ),
+            (6, 101),
+            "four missing scrolls cost 100 gems; 99 held",
+        );
+        assert_eq!(run.revive_count, 3);
+        assert_eq!(wallet.balance(blades_lib::economy::GEMS), 99);
+
+        // Control: one more gem and the same revive goes through, in gems.
+        wallet.credit(blades_lib::economy::GEMS, 1);
+        let paid = paid_update(
+            &gd,
+            &mut run,
+            &mut wallet,
+            &mut inventory,
+            json!([revive_of(true)]),
+        )
+        .expect("100 gems buy the four missing scrolls");
+        assert_eq!(
+            paid,
+            revive::RevivePaid {
+                scrolls: 0,
+                gems: 100
+            }
+        );
+        assert_eq!(wallet.balance(blades_lib::economy::GEMS), 0);
+        assert_eq!(run.revive_count, 4);
+    }
+
+    #[test]
+    fn a_revive_short_of_scrolls_is_refused_and_counts_nothing() {
+        check_revive_cost(1, 10, 9);
+    }
+
+    #[test]
+    fn a_revive_short_of_scrolls_is_refused_and_counts_nothing_level_100_floor_149() {
+        check_revive_cost(149, level_100_ipl(), 100);
+    }
+
+    /// Two revives in one body price two rungs and are paid together or not at all.
+    #[test]
+    fn two_revives_in_one_body_are_all_or_nothing() {
+        let gd = game_data();
+        let mut run = started(149, level_100_ipl(), 100);
+        let (mut wallet, mut inventory) = holding(2, 0);
+        assert_revive_refused(
+            paid_update(
+                &gd,
+                &mut run,
+                &mut wallet,
+                &mut inventory,
+                json!([revive_of(false), revive_of(false)]),
+            ),
+            (112, 102),
+            "1 + 2 scrolls, 2 held",
+        );
+        assert_eq!(inventory.backpack.stackable_items.count(SCROLL), 2);
+        assert_eq!(run.revive_count, 0);
+
+        inventory.backpack.stackable_items.add(SCROLL, 1);
+        let paid = paid_update(
+            &gd,
+            &mut run,
+            &mut wallet,
+            &mut inventory,
+            json!([revive_of(false), revive_of(false)]),
+        )
+        .expect("three scrolls pay rungs 1 and 2");
+        assert_eq!(paid.scrolls, 3);
+        assert_eq!(run.revive_count, 2);
+        assert_eq!(inventory.backpack.stackable_items.count(SCROLL), 0);
+    }
+
+    /// The eleventh revive is refused with `110_1001 REACHED_MAX_REVIVES` even when
+    /// it could be paid; the tenth (control) is not.
+    #[test]
+    fn the_eleventh_revive_is_refused() {
+        let gd = game_data();
+        let mut run = started(1, 10, 9);
+        run.revive_count = 9;
+        let (mut wallet, mut inventory) = holding(100, 1000);
+        paid_update(
+            &gd,
+            &mut run,
+            &mut wallet,
+            &mut inventory,
+            json!([revive_of(false)]),
+        )
+        .expect("the tenth revive");
+        assert_eq!(run.revive_count, 10);
+        assert_revive_refused(
+            paid_update(
+                &gd,
+                &mut run,
+                &mut wallet,
+                &mut inventory,
+                json!([revive_of(false)]),
+            ),
+            (110, 1001),
+            "the eleventh revive",
+        );
+        assert_eq!(run.revive_count, 10);
+        assert_eq!(inventory.backpack.stackable_items.count(SCROLL), 96);
     }
 }
