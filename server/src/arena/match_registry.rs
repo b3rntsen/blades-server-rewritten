@@ -706,6 +706,12 @@ pub struct MatchRegistry {
     /// it (#694). Lets two phones on one public IP be told apart in their next
     /// matches of the same arena session (see [`LEARNED_CONNECT_DATA_TTL`]).
     connect_data_memory: ConnectDataMemory,
+    /// #924: a NEW-IP address whose first ciphertext frame proved a slot (same
+    /// CONNECT `data`, valid plaintext under the slot's key) → (match, the slot's
+    /// address at the time, that frame). A second consecutive proven frame for the
+    /// same slot completes the rebind; any refused frame clears the entry. Dropped
+    /// with `connect_data`. Lock order: a leaf.
+    cross_ip_pending: Mutex<HashMap<SocketAddr, (Uuid, SocketAddr, Vec<u8>)>>,
 }
 
 /// **DEBUG/experimental.** One queued packet injection: raw decrypted s2c
@@ -764,6 +770,10 @@ pub struct DebugPeerView {
 pub struct EncryptedPeerRebind {
     pub old_addr: SocketAddr,
     pub replay: Vec<(u8, Vec<u8>)>,
+    /// Earlier ciphertext frames from the new address that were held back until
+    /// the rebind was proven (#924: the first of the two frames a cross-IP rebind
+    /// needs). The caller processes them, in order, before the triggering frame.
+    pub held: Vec<Vec<u8>>,
 }
 
 /// **DEBUG.** What one injected frame produced: the peer it was sent to and the
@@ -824,6 +834,7 @@ impl MatchRegistry {
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
+            cross_ip_pending: Mutex::new(HashMap::new()),
             connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
@@ -850,6 +861,7 @@ impl MatchRegistry {
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
+            cross_ip_pending: Mutex::new(HashMap::new()),
             connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
@@ -884,6 +896,7 @@ impl MatchRegistry {
             ended: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
+            cross_ip_pending: Mutex::new(HashMap::new()),
             connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
             capacity: crate::arena::capacity::CapacityWatch::default(),
         })
@@ -1497,21 +1510,62 @@ impl MatchRegistry {
     /// decrypts the payload to a valid Blades marker + GameMessageId under its
     /// per-connection key. This cryptographic proof avoids guessing by IP (several
     /// players may legitimately share a carrier NAT).
+    ///
+    /// #924 widens this, behind [`ReconnectPolicy::new_ip`]: the IP may differ (a
+    /// phone moving between Wi-Fi and mobile data mid-match) when the new peer's
+    /// ENet CONNECT `data` is non-zero and equals the slot's, the match is
+    /// unfinished, and TWO consecutive frames from the new address pass the key
+    /// proof. The first is held and handed back in [`EncryptedPeerRebind::held`].
+    /// The #681 stale-socket refusal and the ambiguity refusal apply unchanged.
     pub fn rebind_encrypted_peer(
         &self,
         peer: SocketAddr,
         user_data: &[u8],
     ) -> Option<EncryptedPeerRebind> {
+        let mut held_now = false;
+        let rebind = self.rebind_encrypted_peer_inner(peer, user_data, &mut held_now);
+        if rebind.is_none() && !held_now {
+            // Whatever refused this frame, a held cross-IP frame no longer has a
+            // CONSECUTIVE successor.
+            self.cross_ip_pending.lock().unwrap().remove(&peer);
+        }
+        rebind
+    }
+
+    fn rebind_encrypted_peer_inner(
+        &self,
+        peer: SocketAddr,
+        user_data: &[u8],
+        held_now: &mut bool,
+    ) -> Option<EncryptedPeerRebind> {
+        // Read before the registry locks (note_connect takes it on its own too).
+        let peer_data = self
+            .connect_data
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .copied()
+            .filter(|d| *d != 0);
         let mut addr_index = self.addr_index.lock().unwrap();
         if addr_index.contains_key(&peer) {
             return None;
         }
 
         let mut matches = self.matches.lock().unwrap();
-        let mut candidate: Option<(Uuid, usize, SocketAddr)> = None;
+        let mut candidate: Option<(Uuid, usize, SocketAddr, bool)> = None;
         for (gsid, m) in matches.iter() {
             for (player_idx, player) in m.players.iter().enumerate() {
-                if player.addr.ip() != peer.ip() || player.addr == peer {
+                if player.addr == peer {
+                    continue;
+                }
+                let same_ip = player.addr.ip() == peer.ip();
+                let cross_ip_ok = || {
+                    self.reconnect.new_ip
+                        && peer_data.is_some()
+                        && player.connect_data == peer_data
+                        && !m.instance.is_finished()
+                };
+                if !same_ip && !cross_ip_ok() {
                     continue;
                 }
                 let mut plain = user_data.to_vec();
@@ -1527,11 +1581,11 @@ impl MatchRegistry {
                     warn!("match registry: refusing ambiguous encrypted peer rebind for {peer}");
                     return None;
                 }
-                candidate = Some((*gsid, player_idx, player.addr));
+                candidate = Some((*gsid, player_idx, player.addr, same_ip));
             }
         }
 
-        let (gsid, player_idx, old_peer) = candidate?;
+        let (gsid, player_idx, old_peer, same_ip) = candidate?;
         let now = Instant::now();
         // The marker check is two bytes of plaintext, so a dead socket of another
         // match that keeps sending can eventually pass it by chance (#681).
@@ -1542,11 +1596,46 @@ impl MatchRegistry {
             );
             return None;
         }
+        let mut held = Vec::new();
+        if !same_ip {
+            // Two consecutive proven frames: one chance pass of the short marker
+            // check is not enough to move a slot to another IP (#924).
+            let mut pending = self.cross_ip_pending.lock().unwrap();
+            match pending.get(&peer) {
+                Some((g, o, first)) if *g == gsid && *o == old_peer => {
+                    if first.as_slice() == user_data {
+                        // A retransmit of the held frame proves nothing new.
+                        *held_now = true;
+                        return None;
+                    }
+                    held.push(pending.remove(&peer).expect("just matched").2);
+                }
+                _ => {
+                    *held_now = true;
+                    pending.insert(peer, (gsid, old_peer, user_data.to_vec()));
+                    drop(pending);
+                    info!(
+                        "match registry: #924 cross-IP frame from {peer} proves slot {old_peer} \
+                         in match {gsid}; holding it until a second one"
+                    );
+                    return None;
+                }
+            }
+        }
         let m = matches
             .get_mut(&gsid)
             .expect("rebind candidate match exists");
-        info!("match registry: encrypted peer rebind {old_peer} → {peer} in match {gsid}");
-        let rebind = migrate_player(m, &mut addr_index, player_idx, peer);
+        if same_ip {
+            info!("match registry: encrypted peer rebind {old_peer} → {peer} in match {gsid}");
+        } else {
+            let slot = m.peer_to_slot.get(&old_peer).copied().unwrap_or(player_idx);
+            info!(
+                "reconnect rebind #924: cross-IP via connect-data + key proof match={gsid} \
+                 slot={slot} old={old_peer} new={peer}"
+            );
+        }
+        let mut rebind = migrate_player(m, &mut addr_index, player_idx, peer);
+        rebind.held = held;
         self.note_addr_owner(old_peer, gsid, now);
         self.note_addr_owner(peer, gsid, now);
         self.clear_connect_bar(peer);
@@ -1958,6 +2047,7 @@ impl MatchRegistry {
     pub fn forget_connect(&self, peer: &SocketAddr) {
         self.connect_data.lock().unwrap().remove(peer);
         self.connect_bar.lock().unwrap().remove(peer);
+        self.cross_ip_pending.lock().unwrap().remove(peer);
     }
 
     /// Drop a peer from its match (disconnect). When the last player leaves, the
@@ -2799,6 +2889,7 @@ fn migrate_player(
     EncryptedPeerRebind {
         old_addr: old_peer,
         replay,
+        held: Vec::new(),
     }
 }
 
@@ -4035,6 +4126,232 @@ mod tests {
         reg.set_slot_accounts(gsid, &[Some(account)]);
         assert!(reg.note_connect(addr, data).is_none(), "first connect");
         reg.admit_connection(addr, &[3u8; 32]).expect("admitted");
+    }
+
+    // ---- #924: cross-IP rebind proven by CONNECT data + two key-proven frames --
+
+    /// Dagmar's Hexe match: CONNECT data word on both connections.
+    const T924_DATA: u32 = 0xf215_98db;
+    fn t924_wifi() -> SocketAddr {
+        "93.184.216.34:51000".parse().unwrap()
+    }
+    fn t924_mobile() -> SocketAddr {
+        "198.51.100.23:40123".parse().unwrap()
+    }
+
+    /// A solo-vs-bot match with the human admitted from `addr` under `data`, using
+    /// a real key exchange. Returns (match, key, nonce).
+    fn t924_match(reg: &MatchRegistry, addr: SocketAddr, data: u32) -> (Uuid, [u8; 32], [u8; 8]) {
+        let gsid = Uuid::new_v4();
+        assert!(reg.allocate_with_bots(
+            &[format!("psess-{gsid}")],
+            vec![Loadout::default(), Loadout::default()],
+            gsid,
+            1,
+        ));
+        assert!(reg.note_connect(addr, data).is_none(), "first connect");
+        let (client_sk, client_pk) = gen_keypair();
+        let (server_pk, nonce) = reg.admit_connection(addr, &client_pk).expect("admitted");
+        (gsid, x25519_shared(&client_sk, &server_pk), nonce)
+    }
+
+    fn t924_frame(key: &[u8; 32], nonce: &[u8; 8], seq: u8) -> Vec<u8> {
+        let mut frame = vec![0x84, 54, seq, 0, 0, 0];
+        chacha20_legacy_xor(&mut frame, key, nonce);
+        frame
+    }
+
+    #[test]
+    fn cross_ip_rebind_needs_matching_connect_data_and_two_proven_frames() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (gsid, key, nonce) = t924_match(&reg, t924_wifi(), T924_DATA);
+        // The new IP's CONNECT: no HTTP sighting, so the #506 connect path refuses.
+        assert!(reg.note_connect(t924_mobile(), T924_DATA).is_none());
+
+        let first = t924_frame(&key, &nonce, 1);
+        assert!(
+            reg.rebind_encrypted_peer(t924_mobile(), &first).is_none(),
+            "one proven frame is held, not trusted"
+        );
+        assert!(reg.is_active(&t924_wifi()));
+        assert!(
+            reg.rebind_encrypted_peer(t924_mobile(), &first).is_none(),
+            "a retransmit of the held frame is not a second proof"
+        );
+        assert!(!reg.is_active(&t924_mobile()));
+
+        let second = t924_frame(&key, &nonce, 2);
+        let rebind = reg
+            .rebind_encrypted_peer(t924_mobile(), &second)
+            .expect("the second proven frame completes the rebind");
+        assert_eq!(rebind.old_addr, t924_wifi());
+        assert_eq!(rebind.held, vec![first], "the held frame is handed back");
+        assert!(reg.is_active(&t924_mobile()));
+        assert!(!reg.is_active(&t924_wifi()));
+        assert_eq!(reg.debug_list()[0].game_session_id, gsid);
+        assert_eq!(reg.debug_list()[0].peers[0].rebind_count, 1);
+        reg.handle_live_user_data(&t924_mobile(), &second)
+            .expect("the new address is live");
+    }
+
+    #[test]
+    fn cross_ip_rebind_also_resumes_a_parked_slot() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (_, key, nonce) = t924_match(&reg, t924_wifi(), T924_DATA);
+        assert!(reg.park_departed(&t924_wifi(), Instant::now()));
+        reg.forget_connect(&t924_wifi());
+        reg.note_connect(t924_mobile(), T924_DATA);
+        assert!(
+            reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, 1))
+                .is_none()
+        );
+        let rebind = reg
+            .rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, 2))
+            .expect("parked slot resumed");
+        assert_eq!(rebind.old_addr, t924_wifi());
+        assert!(
+            reg.expire_parked(Instant::now() + Duration::from_secs(60))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cross_ip_rebind_refuses_another_or_zero_connect_data_word() {
+        for (word, connect) in [(0x1234_5678, true), (0, true), (0, false)] {
+            let reg = MatchRegistry::new_with_reconnect(4, D45);
+            let (_, key, nonce) = t924_match(&reg, t924_wifi(), T924_DATA);
+            if connect {
+                reg.note_connect(t924_mobile(), word);
+            }
+            for seq in 1..=4 {
+                assert!(
+                    reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, seq))
+                        .is_none()
+                );
+            }
+            assert!(reg.is_active(&t924_wifi()));
+            assert!(!reg.is_active(&t924_mobile()));
+        }
+        // A zero word on the slot is no identity either.
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (_, key, nonce) = t924_match(&reg, t924_wifi(), 0);
+        reg.note_connect(t924_mobile(), 0);
+        for seq in 1..=4 {
+            assert!(
+                reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, seq))
+                    .is_none()
+            );
+        }
+        assert!(reg.is_active(&t924_wifi()));
+    }
+
+    #[test]
+    fn cross_ip_rebind_refuses_invalid_ciphertext_and_needs_consecutive_proofs() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (_, key, nonce) = t924_match(&reg, t924_wifi(), T924_DATA);
+        reg.note_connect(t924_mobile(), T924_DATA);
+        let garbage = [0x6b, 0xde, 0, 0, 0, 0];
+        assert!(reg.rebind_encrypted_peer(t924_mobile(), &garbage).is_none());
+        assert!(reg.rebind_encrypted_peer(t924_mobile(), &garbage).is_none());
+        // A wrong key is invalid ciphertext too.
+        let other_key = [9u8; 32];
+        assert!(
+            reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&other_key, &nonce, 1))
+                .is_none()
+        );
+        assert!(
+            reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&other_key, &nonce, 2))
+                .is_none()
+        );
+        assert!(reg.is_active(&t924_wifi()));
+
+        // valid, invalid, valid: the invalid frame breaks the run.
+        assert!(
+            reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, 1))
+                .is_none()
+        );
+        assert!(reg.rebind_encrypted_peer(t924_mobile(), &garbage).is_none());
+        assert!(
+            reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, 2))
+                .is_none()
+        );
+        assert!(reg.is_active(&t924_wifi()), "no two CONSECUTIVE proofs yet");
+        assert!(
+            reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, 3))
+                .is_some()
+        );
+        assert!(reg.is_active(&t924_mobile()));
+    }
+
+    #[test]
+    fn cross_ip_rebind_is_behind_the_new_ip_switch() {
+        let reg = MatchRegistry::new_with_reconnect(4, ReconnectPolicy::OFF);
+        let (_, key, nonce) = t924_match(&reg, t924_wifi(), T924_DATA);
+        reg.note_connect(t924_mobile(), T924_DATA);
+        for seq in 1..=4 {
+            assert!(
+                reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, seq))
+                    .is_none()
+            );
+        }
+        assert!(reg.is_active(&t924_wifi()));
+    }
+
+    #[test]
+    fn cross_ip_rebind_refuses_a_finished_match() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (gsid, key, nonce) = t924_match(&reg, t924_wifi(), T924_DATA);
+        reg.finish_for_test(gsid);
+        reg.note_connect(t924_mobile(), T924_DATA);
+        for seq in 1..=4 {
+            assert!(
+                reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, seq))
+                    .is_none()
+            );
+        }
+        assert!(!reg.is_active(&t924_mobile()));
+    }
+
+    /// #681 still applies: the socket of the player's PREVIOUS match (another IP,
+    /// same per-process word) cannot take the next match's slot, even if its
+    /// frames happened to pass the key proof.
+    #[test]
+    fn cross_ip_rebind_refuses_a_stale_socket_of_a_previous_match() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (first, _, _) = t924_match(&reg, t924_mobile(), T924_DATA);
+        reg.finish_for_test(first);
+        assert_eq!(reg.take_finished_peers(), vec![t924_mobile()]);
+        reg.forget_connect(&t924_mobile());
+        let (next, key, nonce) = t924_match(&reg, t924_wifi(), T924_DATA);
+
+        // The old socket dials in again with the same word.
+        assert!(reg.note_connect(t924_mobile(), T924_DATA).is_none());
+        for seq in 1..=4 {
+            assert!(
+                reg.rebind_encrypted_peer(t924_mobile(), &t924_frame(&key, &nonce, seq))
+                    .is_none()
+            );
+        }
+        assert!(
+            reg.is_active(&t924_wifi()),
+            "the slot keeps its live socket"
+        );
+        assert_eq!(reg.debug_list()[0].game_session_id, next);
+        assert_eq!(reg.debug_list()[0].peers[0].rebind_count, 0);
+    }
+
+    /// Same-IP recovery is untouched: one proven frame, nothing held.
+    #[test]
+    fn same_ip_encrypted_rebind_is_unchanged_with_the_switch_on() {
+        let reg = MatchRegistry::new_with_reconnect(4, D45);
+        let (_, key, nonce) = t924_match(&reg, t924_wifi(), T924_DATA);
+        let fresh: SocketAddr = "93.184.216.34:52000".parse().unwrap();
+        let rebind = reg
+            .rebind_encrypted_peer(fresh, &t924_frame(&key, &nonce, 1))
+            .expect("same IP: one proof is enough");
+        assert_eq!(rebind.old_addr, t924_wifi());
+        assert!(rebind.held.is_empty());
+        assert!(reg.is_active(&fresh));
     }
 
     /// The #506 failure, replayed: with the pre-#506 behaviour the drop removed the
