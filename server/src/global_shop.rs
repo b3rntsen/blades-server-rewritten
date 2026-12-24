@@ -31,7 +31,9 @@ use uuid::Uuid;
 
 use crate::{
     BladeApiError, ServerGlobal,
-    models::{CharacterDbEntryServerState, CharacterDbEntryTownEconomy},
+    models::{
+        CharacterDbEntryCharacterAlone, CharacterDbEntryServerState, CharacterDbEntryTownEconomy,
+    },
     session::SessionLookedUpMaybe,
     util::get_only_single_character_and_check_permission,
 };
@@ -1642,12 +1644,27 @@ pub async fn get_global_shop_for_character(
 /// town-level-up special offer has run out its normal window and entered its
 /// "last chance" window (`PlayerSpecialOfferController.CheckPlayerOffersForLastChance`).
 ///
-/// The client keeps the offer's timers in its own save; `UpdateLastChanceResponse`
-/// carries no fields, so the server only has to acknowledge it. Without this route
-/// every boot of a character holding such an offer ended in a burst of 404s and a
-/// communication error before town (#477: a recovered retail save with a June
-/// offer — 65 refusals, the only caller on the box). Retail's corpus holds no
-/// sample of this call, so the body shape is the response class: empty.
+/// Without this route every boot of a character holding such an offer ended in a
+/// burst of 404s and a communication error before town (#477: a recovered retail
+/// save with a June offer — 65 refusals, the only caller on the box).
+///
+/// The server stamps the offer's `expiryTime` (unix seconds) = now +
+/// `_lastChanceDurationSecs` on the character's `globalShopOffers` entry
+/// ([`stamp_last_chance`]). The client only shows a last chance while the entry
+/// carries that stamp (`IsOfferInLastChance`: `expiryTime >= 1 && now < expiryTime
+/// && startTime + durationSecs < expiryTime`); it reads the character again right
+/// after a 200 (`OnUpdateLastChanceServerValidation` ->
+/// `GlobalShopOfferList.RetrievePersistent`). MEASURED: the capture corpus
+/// (blades-snapshot-20260607) holds one offer stamped this way — 6324182a, a
+/// 7-day town offer whose `expiryTime - 86400` lies after `startTime + 604800`,
+/// i.e. the POST's time + the 1-day last chance. Answering `{}` and storing
+/// nothing (the route until C6-NIGHT-REVIEW-FIXES) meant no offer ever reached its
+/// last chance and the client re-POSTed at every town entry.
+///
+/// The answer stays `{}`: `UpdateLastChanceResponse` has no fields; the stamp
+/// reaches the client in the character it re-reads. A body without a product, an
+/// unknown product or one without a last chance is still acknowledged (never a
+/// 4xx: #477), and changes nothing.
 #[post(
     "/blades.bgs.services/api/game/v1/public/characters/{character_id}/globalshops/current/lastchance"
 )]
@@ -1655,21 +1672,97 @@ pub async fn update_last_chance(
     session: SessionLookedUpMaybe,
     app_state: web::Data<Arc<ServerGlobal>>,
     path: web::Path<Uuid>,
+    body: Option<Json<UpdateLastChanceRequest>>,
 ) -> Result<Json<Value>, BladeApiError> {
     let session = session.get_session_or_error()?;
     let character_id = path.into_inner();
+    let product = body.map(|b| b.into_inner().global_shop_product_id);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let mut conn = app_state.db_pool.get().await.unwrap();
-    let rows = {
-        use crate::schema::characters::dsl::*;
-        characters
-            .filter(id.eq(character_id))
-            .select(CharacterDbEntryServerState::as_select())
-            .load(&mut conn)
-            .await
-            .unwrap()
-    };
-    get_only_single_character_and_check_permission(rows, &session.session)?;
-    Ok(Json(last_chance_ack()))
+    let session = session.session.clone();
+    conn.transaction(move |mut conn| {
+        async move {
+            let rows = {
+                use crate::schema::characters;
+                characters::table
+                    .filter(characters::id.eq(character_id))
+                    .select(CharacterDbEntryCharacterAlone::as_select())
+                    .for_no_key_update()
+                    .load(&mut conn)
+                    .await?
+            };
+            let mut entry = get_only_single_character_and_check_permission(rows, &session)?;
+            if let Some(product) = product
+                && let Some(expiry) =
+                    stamp_last_chance(&mut entry.character.0.global_shop_offers, product, now)
+            {
+                use crate::schema::characters;
+                diesel::update(characters::table)
+                    .filter(characters::id.eq(entry.id))
+                    .set(entry)
+                    .execute(&mut conn)
+                    .await?;
+                log::info!(
+                    "lastchance: character {character_id} product {product} expiryTime {expiry}"
+                );
+            }
+            Ok::<_, BladeApiError>(Json(last_chance_ack()))
+        }
+        .scope_boxed()
+    })
+    .await
+}
+
+/// `UpdateLastChanceRequest`: the product whose last chance starts.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLastChanceRequest {
+    global_shop_product_id: Uuid,
+}
+
+/// The offer window of a [`TOWN_LEVEL_UP_OFFERS`] product: the APK catalogue's
+/// `_durationSecs` (7 days) for all eight.
+const TOWN_LEVEL_UP_OFFER_DURATION_SECS: u64 = 604_800;
+
+/// A product's last-chance window: the APK catalogue's `_lastChanceDurationSecs`.
+/// MEASURED over the catalogue's 112 personal products: exactly the eight
+/// [`TOWN_LEVEL_UP_OFFERS`] carry one (86 400 s, after a 7-day window); the 104
+/// player level-up offers (1-day window) carry 0, so they never get a last chance.
+pub(crate) fn last_chance_secs(product: Uuid) -> Option<u64> {
+    is_town_level_up_offer(product).then_some(86_400)
+}
+
+/// How early (seconds) a client's clock may call the offer window over: the POST
+/// is sent when the CLIENT's clock says `startTime + durationSecs` has passed.
+const LAST_CHANCE_CLOCK_SLACK_SECS: u64 = 300;
+
+/// Stamp `expiryTime` = `now` + the product's last chance on its entry in a
+/// character's `globalShopOffers`, as the client's `CanSetOfferInLastChance`
+/// allows it: the product has a last chance, the entry has no `expiryTime` yet, and
+/// its offer window (`startTime + durationSecs`) is over. An entry already stamped
+/// keeps its stamp (a repeated POST does not extend the window). `Some(expiry)`
+/// when this call stamped; `None` when nothing changed.
+pub(crate) fn stamp_last_chance(offers: &mut Value, product: Uuid, now: u64) -> Option<u64> {
+    let last_chance = last_chance_secs(product)?;
+    let entry = offers.as_array_mut()?.iter_mut().find(|o| {
+        o.get("globalShopProductId")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+            == Some(product)
+    })?;
+    if entry.get("expiryTime").and_then(Value::as_u64).unwrap_or(0) >= 1 {
+        return None;
+    }
+    let start = entry.get("startTime").and_then(Value::as_u64)?;
+    if now + LAST_CHANCE_CLOCK_SLACK_SECS < start + TOWN_LEVEL_UP_OFFER_DURATION_SECS {
+        return None;
+    }
+    let expiry = now + last_chance;
+    entry["expiryTime"] = Value::from(expiry);
+    Some(expiry)
 }
 
 /// What [`update_last_chance`] answers: `UpdateLastChanceResponse` has no fields.
@@ -7325,6 +7418,101 @@ mod last_chance_tests {
             src.contains("/globalshops/current/lastchance\"\n)]\npub async fn update_last_chance(")
         );
         assert_eq!(super::last_chance_ack(), serde_json::json!({}));
+    }
+
+    use super::{TOWN_LEVEL_UP_OFFERS, last_chance_secs, stamp_last_chance};
+    use serde_json::json;
+
+    const L5: &str = "6324182a-c722-4059-89d0-040ba500b4f8";
+    const START: u64 = 1_775_167_069; // the corpus entry's startTime
+
+    fn l5() -> uuid::Uuid {
+        uuid::Uuid::parse_str(L5).unwrap()
+    }
+
+    /// C6-NIGHT-REVIEW-FIXES (E49): the POST stamps expiryTime = now + 86 400 on
+    /// the town offer, as the corpus's 6324182a shows (expiry 1777199212 = its POST
+    /// time + the 1-day last chance), and the rest of the list is left alone.
+    #[test]
+    fn last_chance_stamps_expiry_on_the_ended_town_offer() {
+        let player = json!({ "globalShopProductId": "16d100ba-e553-496f-b938-9e75e2a39a7c", "startTime": START });
+        let mut offers = json!([player.clone(), { "globalShopProductId": L5, "startTime": START }]);
+        let posted = 1_777_112_812; // corpus: expiry - 86 400
+        assert_eq!(
+            stamp_last_chance(&mut offers, l5(), posted),
+            Some(1_777_199_212)
+        );
+        assert_eq!(
+            offers,
+            json!([player, { "globalShopProductId": L5, "startTime": START, "expiryTime": 1_777_199_212u64 }])
+        );
+        // the client's IsOfferInLastChance holds on what it re-reads
+        let exp = offers[1]["expiryTime"].as_u64().unwrap();
+        assert!(exp >= 1 && posted < exp && START + 604_800 < exp);
+    }
+
+    /// Controls: nothing is stamped (and the list is unchanged) for a repeated
+    /// POST, an offer still inside its window, a product without a last chance, or
+    /// a product the character does not hold.
+    #[test]
+    fn last_chance_controls_leave_the_offers_alone() {
+        let ended = START + 604_800 + 10;
+        let stamped = json!([{ "globalShopProductId": L5, "startTime": START, "expiryTime": ended + 86_400 }]);
+        let mut o = stamped.clone();
+        assert_eq!(
+            stamp_last_chance(&mut o, l5(), ended + 3_600),
+            None,
+            "a repeat must not extend"
+        );
+        assert_eq!(o, stamped);
+
+        let running = json!([{ "globalShopProductId": L5, "startTime": START }]);
+        let mut o = running.clone();
+        assert_eq!(
+            stamp_last_chance(&mut o, l5(), START + 3_600),
+            None,
+            "inside the 7-day window"
+        );
+        assert_eq!(o, running);
+        // ... while a client clock a little ahead of ours is accepted
+        assert!(stamp_last_chance(&mut o.clone(), l5(), START + 604_800 - 60).is_some());
+
+        let player_offer = uuid::Uuid::parse_str("16d100ba-e553-496f-b938-9e75e2a39a7c").unwrap();
+        let mut o =
+            json!([{ "globalShopProductId": player_offer.to_string(), "startTime": START }]);
+        assert_eq!(
+            stamp_last_chance(&mut o, player_offer, ended),
+            None,
+            "no last chance"
+        );
+        assert!(o[0].get("expiryTime").is_none());
+
+        let mut o = json!([]);
+        assert_eq!(stamp_last_chance(&mut o, l5(), ended), None, "not held");
+        assert_eq!(o, json!([]));
+        let mut o = serde_json::Value::Null;
+        assert_eq!(
+            stamp_last_chance(&mut o, l5(), ended),
+            None,
+            "no list at all"
+        );
+    }
+
+    /// The catalogue's last chance: every town level-up offer has 86 400 s; a
+    /// player level-up offer has none.
+    #[test]
+    fn last_chance_is_the_town_offers_day() {
+        assert!(
+            TOWN_LEVEL_UP_OFFERS
+                .iter()
+                .all(|(_, p)| last_chance_secs(*p) == Some(86_400))
+        );
+        assert_eq!(
+            last_chance_secs(
+                uuid::Uuid::parse_str("16d100ba-e553-496f-b938-9e75e2a39a7c").unwrap()
+            ),
+            None
+        );
     }
 }
 
