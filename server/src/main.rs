@@ -46,6 +46,7 @@ mod character_data;
 mod character_name_lookup;
 mod character_names;
 mod character_ops;
+mod character_report;
 mod chest_autosell;
 mod chests;
 mod community_hunt;
@@ -785,6 +786,8 @@ async fn main() -> Result<()> {
                     .service(town::remove_town_props)
                     .service(town::place_town_props)
                     .service(town::set_town_name)
+                    // S7: report a player (guild chat).
+                    .service(character_report::report_character)
                     // Crafting: finish (specific path) BEFORE create (bare /crafts).
                     .service(craft::finish_craft)
                     .service(craft::create_craft)
