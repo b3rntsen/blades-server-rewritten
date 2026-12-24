@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use diesel_async::RunQueryDsl;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ServerGlobal;
 use crate::arena::matchmaker::MatchmakerCommand;
@@ -157,6 +157,48 @@ pub async fn arena_resume(
     }
 }
 
+/// The systems retail's status feed lists, in its order.
+const STATUS_SYSTEMS: [&str; 9] = [
+    "authentication",
+    "game",
+    "pvp",
+    "guilds",
+    "events",
+    "social",
+    "quests",
+    "challenges",
+    "shops",
+];
+
+/// The maintenance switch: `maintenance.json` in the `--static-data` directory,
+/// read on every status request so it can be dropped in (and removed) without a
+/// restart. No file means every system is online — the feed is then exactly what
+/// it always was.
+///
+/// ```json
+/// {"systems": ["game"], "startTime": 1766570000000, "estimatedEndTime": 1766573600000}
+/// ```
+///
+/// `systems` missing or empty = every system. Times are Unix milliseconds;
+/// `estimatedEndTime` missing = retail's no-end-time dialog. `enabled: false`
+/// keeps the file but switches it off.
+const MAINTENANCE_FILE: &str = "maintenance.json";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Maintenance {
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    #[serde(default)]
+    systems: Vec<String>,
+    start_time: Option<i64>,
+    estimated_end_time: Option<i64>,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusResponse {
@@ -169,49 +211,171 @@ struct StatusResponse {
 struct StatusEntryResponse {
     name: &'static str,
     status: &'static str,
+    /// Retail's client (`MaintenanceServiceStatus.TryParseJsonData`) reads the
+    /// outage window ONLY from this object on a system entry, and casts both
+    /// times to Int64 — so they are integers, never strings or floats. Absent
+    /// while the system is online.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outage: Option<OutageResponse>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutageResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_end_time: Option<i64>,
+}
+
+/// The feed for a maintenance state. The client treats exactly `"online"`
+/// (ordinal, case-sensitive) as up and anything else as down, so a system under
+/// maintenance says `"offline"` and carries the `outage` object.
+fn build_status(maintenance: Option<&Maintenance>) -> StatusResponse {
+    let active = maintenance.filter(|m| m.enabled);
+    let systems = STATUS_SYSTEMS
+        .iter()
+        .map(|&name| {
+            let down =
+                active.filter(|m| m.systems.is_empty() || m.systems.iter().any(|s| s == name));
+            match down {
+                None => StatusEntryResponse {
+                    name,
+                    status: "online",
+                    outage: None,
+                },
+                Some(m) => StatusEntryResponse {
+                    name,
+                    status: "offline",
+                    outage: Some(OutageResponse {
+                        start_time: m.start_time,
+                        estimated_end_time: m.estimated_end_time,
+                    }),
+                },
+            }
+        })
+        .collect();
+    StatusResponse { ttl: 300, systems }
+}
+
+/// Read the maintenance switch. A missing file is the normal state; an unreadable
+/// one is logged and ignored, so a typo cannot lock every player out.
+async fn read_maintenance(static_data_path: &std::path::Path) -> Option<Maintenance> {
+    let path = static_data_path.join(MAINTENANCE_FILE);
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            log::warn!(
+                "status: cannot read {}: {e}; reporting online",
+                path.display()
+            );
+            return None;
+        }
+    };
+    match serde_json::from_slice::<Maintenance>(&bytes) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            log::warn!(
+                "status: {} is not valid ({e}); reporting online",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 #[get("announcements.blades.bgs.services/status/status.json")]
-async fn check_status() -> web::Json<StatusResponse> {
-    web::Json(StatusResponse {
-        ttl: 300,
-        systems: vec![
-            StatusEntryResponse {
-                name: "authentication",
-                status: "online",
-            },
-            StatusEntryResponse {
-                name: "game",
-                status: "online",
-            },
-            StatusEntryResponse {
-                name: "pvp",
-                status: "online",
-            },
-            StatusEntryResponse {
-                name: "guilds",
-                status: "online",
-            },
-            StatusEntryResponse {
-                name: "events",
-                status: "online",
-            },
-            StatusEntryResponse {
-                name: "social",
-                status: "online",
-            },
-            StatusEntryResponse {
-                name: "quests",
-                status: "online",
-            },
-            StatusEntryResponse {
-                name: "challenges",
-                status: "online",
-            },
-            StatusEntryResponse {
-                name: "shops",
-                status: "online",
-            },
-        ],
-    })
+async fn check_status(state: web::Data<Arc<ServerGlobal>>) -> web::Json<StatusResponse> {
+    let maintenance = read_maintenance(&state.static_data_path).await;
+    web::Json(build_status(maintenance.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(m: Option<&Maintenance>) -> serde_json::Value {
+        serde_json::to_value(build_status(m)).unwrap()
+    }
+
+    /// No switch: the same nine systems, all exactly "online", no outage key.
+    #[test]
+    fn without_maintenance_every_system_is_online_and_has_no_outage() {
+        let body = feed(None);
+        assert_eq!(body["ttl"], 300);
+        let systems = body["systems"].as_array().unwrap();
+        assert_eq!(systems.len(), 9);
+        for (entry, name) in systems.iter().zip(STATUS_SYSTEMS) {
+            assert_eq!(entry["name"], name);
+            assert_eq!(entry["status"], "online");
+            assert!(entry.get("outage").is_none(), "{entry}");
+            assert_eq!(entry.as_object().unwrap().len(), 2, "{entry}");
+        }
+    }
+
+    /// B3: a system under maintenance is not "online" and carries `outage` with
+    /// integer times inside it — never on the entry itself.
+    #[test]
+    fn a_system_under_maintenance_carries_the_outage_object_with_integer_times() {
+        let m = Maintenance {
+            enabled: true,
+            systems: vec!["game".into(), "authentication".into()],
+            start_time: Some(1_766_570_000_000),
+            estimated_end_time: Some(1_766_573_600_000),
+        };
+        let body = feed(Some(&m));
+        for entry in body["systems"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            if name == "game" || name == "authentication" {
+                assert_ne!(entry["status"], "online", "{entry}");
+                let outage = &entry["outage"];
+                assert!(outage["estimatedEndTime"].is_i64(), "{entry}");
+                assert_eq!(outage["estimatedEndTime"], 1_766_573_600_000i64);
+                assert!(outage["startTime"].is_i64(), "{entry}");
+                assert!(entry.get("estimatedEndTime").is_none(), "{entry}");
+                assert!(entry.get("startTime").is_none(), "{entry}");
+            } else {
+                assert_eq!(entry["status"], "online", "{entry}");
+                assert!(entry.get("outage").is_none(), "{entry}");
+            }
+        }
+    }
+
+    /// An empty system list means all of them; no end time means the key is left
+    /// out (retail's no-time form), not sent as null.
+    #[test]
+    fn empty_system_list_means_all_and_a_missing_end_time_is_omitted() {
+        let m: Maintenance = serde_json::from_str("{}").unwrap();
+        let body = feed(Some(&m));
+        for entry in body["systems"].as_array().unwrap() {
+            assert_eq!(entry["status"], "offline");
+            assert!(entry["outage"].is_object(), "{entry}");
+            assert!(entry["outage"].get("estimatedEndTime").is_none(), "{entry}");
+        }
+    }
+
+    /// Control: `enabled: false` is the online feed.
+    #[test]
+    fn a_disabled_switch_is_the_online_feed() {
+        let m: Maintenance =
+            serde_json::from_str(r#"{"enabled":false,"estimatedEndTime":5}"#).unwrap();
+        assert_eq!(feed(Some(&m)), feed(None));
+    }
+
+    /// The handler's file reader: absent → None, valid → parsed, garbage → None.
+    #[tokio::test]
+    async fn maintenance_file_is_read_from_the_static_dir() {
+        let dir = std::env::temp_dir().join(format!("status-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_maintenance(&dir).await.is_none());
+        std::fs::write(dir.join(MAINTENANCE_FILE), r#"{"estimatedEndTime":42}"#).unwrap();
+        assert_eq!(
+            read_maintenance(&dir).await.unwrap().estimated_end_time,
+            Some(42)
+        );
+        std::fs::write(dir.join(MAINTENANCE_FILE), "not json").unwrap();
+        assert!(read_maintenance(&dir).await.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

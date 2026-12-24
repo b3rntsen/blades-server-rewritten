@@ -934,6 +934,94 @@ pub(crate) async fn load_visited_owner(
     Err(BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))
 }
 
+/// Retail's SHOP service id. Its `HttpErrorsHandling.txt` has three
+/// `SocialResync` rows on it — `116_4` SHOP_NOT_FOUND, `116_6` NOT_ENOUGH_SUPPLY
+/// and `116_9` MISSING_CATALOG_ID — and a social shop or buy answer carrying one
+/// of them makes the client show `SocialTownResyncRequired` and re-sync the visit
+/// (`SocialResponse.IsSocialTownResyncRequired`, client6 parity row S5). They mean
+/// "the town you are looking at changed under you", so they are sent only on the
+/// visiting routes; a player's own merchant keeps its forgiving clamp.
+pub(crate) const SHOP_SERVICE: u64 = 116;
+/// `116_4`: the visited town has no building with this shop id any more.
+pub(crate) const SHOP_NOT_FOUND: u64 = 4;
+/// `116_6`: a bundle the visitor asked for has less stock left than requested.
+pub(crate) const SHOP_NOT_ENOUGH_SUPPLY: u64 = 6;
+/// `116_9`: a bundle the visitor asked for is not in the merchant's current
+/// catalog — the catalog the visitor opened has rolled over.
+pub(crate) const SHOP_MISSING_CATALOG_ID: u64 = 9;
+
+/// Whether `town` has a node whose `id` is `shop_id`. Any node counts, not only
+/// ones `find_building_type_level` can resolve, so an unusual building shape is
+/// never mistaken for a missing one.
+fn town_has_node_id(town: &Value, shop_id: Uuid) -> bool {
+    let target = shop_id.to_string();
+    fn walk(node: &Value, target: &str) -> bool {
+        match node {
+            Value::Object(map) => {
+                map.get("id").and_then(Value::as_str) == Some(target)
+                    || map.values().any(|v| walk(v, target))
+            }
+            Value::Array(arr) => arr.iter().any(|v| walk(v, target)),
+            _ => false,
+        }
+    }
+    walk(town, &target)
+}
+
+/// `116_4` when the visited owner's town no longer holds merchant `shop_id`
+/// (sold, moved or replaced since the visitor synced it). An owner with no town
+/// stored at all is not judged: there is nothing to say the shop is gone.
+pub(crate) fn check_visited_shop_exists(
+    owner: &VisitedOwner,
+    shop_id: Uuid,
+) -> Result<(), BladeApiError> {
+    let town = match owner {
+        VisitedOwner::Live(row) => row.town.as_ref().map(|t| &t.0),
+        VisitedOwner::Parked { town, .. } => town.as_ref(),
+    };
+    match town {
+        Some(t) if !town_has_node_id(t, shop_id) => Err(BladeApiError::new(
+            StatusCode::NOT_FOUND,
+            SHOP_SERVICE,
+            SHOP_NOT_FOUND,
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Validate a visitor's purchase against the window it will be booked on, before
+/// anything moves: every bundle must be in the current catalog (`116_9`) and have
+/// at least the requested quantity left (`116_6`; repeated ids are summed, and a
+/// quantity of 0 means 1, as in [`book_sale`]).
+pub(crate) fn check_social_purchase(
+    window: &MerchantWindow,
+    bundles: &[BuyBundle],
+) -> Result<(), BladeApiError> {
+    let mut wanted: HashMap<Uuid, u64> = HashMap::new();
+    for b in bundles {
+        if !window.bundles.iter().any(|(id, _)| *id == b.id) {
+            return Err(BladeApiError::new(
+                StatusCode::CONFLICT,
+                SHOP_SERVICE,
+                SHOP_MISSING_CATALOG_ID,
+            ));
+        }
+        let w = wanted.entry(b.id).or_insert(0);
+        *w = w.saturating_add(b.quantity.max(1));
+    }
+    if wanted
+        .iter()
+        .any(|(id, want)| window.remaining_stock(*id) < *want)
+    {
+        return Err(BladeApiError::new(
+            StatusCode::CONFLICT,
+            SHOP_SERVICE,
+            SHOP_NOT_ENOUGH_SUPPLY,
+        ));
+    }
+    Ok(())
+}
+
 /// Where a visitor's window on `owner_character_id`'s merchant `shop_id` is kept in
 /// the visitor's `server_state.visited_shops`. The owner is part of the key because
 /// a building instance id is only guaranteed unique within one town.
@@ -1136,6 +1224,7 @@ pub async fn open_social_shop(
             }
             let mut owner =
                 load_visited_owner(&mut conn, owner_character_id, owner_user_id).await?;
+            check_visited_shop_exists(&owner, shop_id)?;
             let mut visitor = load_owned(&mut conn, visitor_character_id, user_id).await?;
             let (shared, rolled) = visited_catalog(&globals, &mut owner, shop_id, now);
             let window =
@@ -1184,11 +1273,15 @@ pub async fn buy_from_social_shop(
             }
             let mut owner =
                 load_visited_owner(&mut conn, owner_character_id, owner_user_id).await?;
+            check_visited_shop_exists(&owner, shop_id)?;
             let mut visitor = load_owned(&mut conn, visitor_character_id, user_id).await?;
 
             let (shared, rolled) = visited_catalog(&globals, &mut owner, shop_id, now);
             let mut window =
                 visited_window_mut(owner_character_id, &shared, &mut visitor, shop_id, now).clone();
+            // Refused before anything is written: the transaction rolls back a
+            // catalog this request rolled, and the client re-syncs the visit.
+            check_social_purchase(&window, &bundles)?;
             if let (true, VisitedOwner::Live(row)) = (rolled, owner) {
                 write_server_state(&mut conn, row.id, row.server_state).await?;
             }
@@ -2881,5 +2974,137 @@ mod report661_parked_owner_db {
             let err = load_visited_owner(&mut c, character, user).await.err();
             assert!(err.is_some(), "({character}, {user}) must not resolve");
         }
+    }
+}
+
+/// S5: the visiting routes answer retail's `SocialResync` codes (SHOP 116 4/6/9)
+/// when the visited town changed, so the client shows SocialTownResyncRequired.
+#[cfg(test)]
+mod s5_social_resync {
+    use super::*;
+    use actix_web::ResponseError;
+
+    fn town_with(shop: Uuid) -> Value {
+        serde_json::json!({"districts": [{"segments": {"a": {"buildings": {
+            "b": {"id": shop.to_string(), "typeId": Uuid::nil().to_string(), "level": 2}
+        }}}}]})
+    }
+
+    fn parked(town: Option<Value>) -> VisitedOwner {
+        VisitedOwner::Parked {
+            member_id: Uuid::new_v4(),
+            town,
+            shops: HashMap::new(),
+        }
+    }
+
+    fn code(r: Result<(), BladeApiError>) -> Option<(u16, u64, u64)> {
+        r.err()
+            .map(|e| (e.status_code().as_u16(), e.service_id(), e.error_code()))
+    }
+
+    #[test]
+    fn a_shop_still_in_the_town_opens() {
+        let shop = Uuid::new_v4();
+        assert_eq!(
+            code(check_visited_shop_exists(
+                &parked(Some(town_with(shop))),
+                shop
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn a_shop_gone_from_the_visited_town_is_116_4() {
+        let shop = Uuid::new_v4();
+        let owner = parked(Some(town_with(Uuid::new_v4())));
+        assert_eq!(
+            code(check_visited_shop_exists(&owner, shop)),
+            Some((404, 116, 4))
+        );
+    }
+
+    /// Control: no town stored is not evidence the shop is gone.
+    #[test]
+    fn an_owner_without_a_stored_town_is_not_judged() {
+        assert_eq!(
+            code(check_visited_shop_exists(&parked(None), Uuid::new_v4())),
+            None
+        );
+    }
+
+    fn window(bundle: Uuid, stock: u64, sold: u64) -> MerchantWindow {
+        let mut w = MerchantWindow {
+            bundles: vec![(bundle, stock)],
+            ..Default::default()
+        };
+        if sold > 0 {
+            w.sales.insert(bundle, sold);
+        }
+        w
+    }
+
+    fn buy(id: Uuid, quantity: u64) -> BuyBundle {
+        BuyBundle { id, quantity }
+    }
+
+    #[test]
+    fn a_purchase_within_stock_of_the_current_catalog_passes() {
+        let b = Uuid::new_v4();
+        let w = window(b, 3, 1);
+        assert_eq!(code(check_social_purchase(&w, &[buy(b, 2)])), None);
+        // quantity 0 means one unit, as book_sale reads it
+        assert_eq!(code(check_social_purchase(&w, &[buy(b, 0)])), None);
+    }
+
+    #[test]
+    fn a_bundle_not_in_the_current_catalog_is_116_9() {
+        let w = window(Uuid::new_v4(), 3, 0);
+        assert_eq!(
+            code(check_social_purchase(&w, &[buy(Uuid::new_v4(), 1)])),
+            Some((409, 116, 9))
+        );
+    }
+
+    #[test]
+    fn more_than_the_remaining_stock_is_116_6() {
+        let b = Uuid::new_v4();
+        assert_eq!(
+            code(check_social_purchase(&window(b, 3, 2), &[buy(b, 2)])),
+            Some((409, 116, 6))
+        );
+        // sold out
+        assert_eq!(
+            code(check_social_purchase(&window(b, 1, 1), &[buy(b, 1)])),
+            Some((409, 116, 6))
+        );
+        // repeated lines of one bundle are summed
+        assert_eq!(
+            code(check_social_purchase(
+                &window(b, 3, 0),
+                &[buy(b, 2), buy(b, 2)]
+            )),
+            Some((409, 116, 6))
+        );
+    }
+
+    /// Wiring: both visiting routes check the shop, the buy checks the purchase
+    /// before `buy_bundles` moves anything, and the player's own merchant does not.
+    #[test]
+    fn only_the_visiting_routes_send_the_resync_codes() {
+        let src = include_str!("shop.rs");
+        let body = |name: &str| {
+            let start = src.find(&format!("pub async fn {name}(")).unwrap();
+            &src[start..start + src[start..].find("\n}\n").unwrap()]
+        };
+        assert!(body("open_social_shop").contains("check_visited_shop_exists(&owner, shop_id)?"));
+        let social_buy = body("buy_from_social_shop");
+        assert!(social_buy.contains("check_visited_shop_exists(&owner, shop_id)?"));
+        let check = social_buy
+            .find("check_social_purchase(&window, &bundles)?")
+            .unwrap();
+        assert!(check < social_buy.find("buy_bundles(").unwrap());
+        assert!(!body("buy_from_shop").contains("check_social_purchase"));
     }
 }
