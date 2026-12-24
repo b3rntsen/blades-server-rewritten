@@ -2018,7 +2018,7 @@ impl MatchRegistry {
             .lock()
             .unwrap()
             .get(&game_session_id)
-            .is_some_and(|m| !m.instance.is_decided())
+            .is_some_and(|m| !m.instance.is_decided() && !m.instance.is_setup_aborted())
     }
 
     /// The match is still filling and the fighter slot of `player_session_id` has no connection
@@ -2259,6 +2259,7 @@ impl MatchRegistry {
                     (m.players.len() < m.capacity
                         && !m.reached_capacity
                         && (age > CONNECT_DEADLINE || (m.abandoned && age > ABANDONED_MIN_AGE)))
+                        || m.instance.is_setup_aborted()
                         || age > MATCH_MAX_AGE
                 })
                 .map(|m| m.game_session_id)
@@ -2266,7 +2267,9 @@ impl MatchRegistry {
             for gsid in dead {
                 if let Some(m) = matches.remove(&gsid) {
                     self.note_retired(&m, now);
-                    let reason = if m.players.len() < m.capacity {
+                    let reason = if m.instance.is_setup_aborted() {
+                        "opponent left before the backend match existed"
+                    } else if m.players.len() < m.capacity {
                         if m.abandoned {
                             "opponent never connected; ticket cancelled"
                         } else {
@@ -2696,7 +2699,33 @@ fn depart_player(m: &mut Match, peer: &SocketAddr, now: Instant) -> Vec<(SocketA
     let gsid = m.game_session_id;
     let departed_slot = m.peer_to_slot.get(peer).copied();
     let opponent_present = m.players.iter().any(|p| &p.addr != peer);
-    if opponent_present {
+    // Before the backend match exists there is no match to concede, bound slot or
+    // not (a peer that never sent its PlayerInfo is unbound, and used to leave the
+    // survivor in a dead match until MATCH_MAX_AGE). Retail aborts the setup: Match
+    // → DisconnectingPlayersAfterMatch(19), no card, then a NotEnoughPlayers
+    // disconnect, which `sweep_expired` sends. See `MatchInstance::abort_setup`.
+    let aborted = if opponent_present {
+        m.instance.abort_setup(now)
+    } else {
+        None
+    };
+    if let Some(frames) = aborted {
+        for (target, mut user_data) in frames {
+            let Some(target_addr) = m.peer_for_slot(target) else {
+                continue;
+            };
+            if &target_addr == peer {
+                continue;
+            }
+            let Some(tp) = m.players.iter().find(|p| p.addr == target_addr) else {
+                continue;
+            };
+            let channel = crate::arena::combat::messages::retail_channel(&user_data);
+            let (key, nonce, addr) = (tp.crypto.key, tp.crypto.nonce, tp.addr);
+            chacha20_legacy_xor(&mut user_data, &key, &nonce);
+            out.push((addr, channel, user_data));
+        }
+    } else if opponent_present {
         if let Some(slot) = departed_slot {
             for (target, mut user_data) in m.instance.concede_by_departure(slot, now) {
                 let Some(target_addr) = m.peer_for_slot(target) else {
@@ -2718,7 +2747,14 @@ fn depart_player(m: &mut Match, peer: &SocketAddr, now: Instant) -> Vec<(SocketA
     // Drop the departed peer. The match survives on its remaining player(s).
     m.players.retain(|p| &p.addr != peer);
     m.peer_to_slot.remove(peer);
-    if !m.players.is_empty() {
+    if !m.players.is_empty() && m.instance.is_setup_aborted() {
+        info!(
+            "match registry: {peer} left match {gsid} [{}/{}] before the backend match \
+             existed — setup aborted, the next sweep disconnects the survivor",
+            m.players.len(),
+            m.capacity
+        );
+    } else if !m.players.is_empty() {
         info!(
             "match registry: {peer} left match {gsid} [{}/{}] — opponent awarded the match",
             m.players.len(),
@@ -4545,5 +4581,209 @@ mod tests {
         reg.forget_connect(&previous);
         assert!(reg.note_connect(previous, S681_DATA).is_none());
         assert!(reg.is_active(&live));
+    }
+
+    // ---- A player who leaves before the backend match exists (no-card endings) ----
+    //
+    // Retail, from the combat captures: a player who leaves while the Match is at
+    // WaitingForPlayers(3) or InitialPlayerSetup(4) ends the match with NO card. The
+    // Match goes straight to DisconnectingPlayersAfterMatch(19) with a player count of
+    // one, and ~5 s later the survivor is ENet-disconnected with data 6
+    // (`DisconnectReason.NotEnoughPlayers`). s385 2686091 → 2686140 → 2686177 (and
+    // a38f6042, 04fd5518, 100e3c6d in the same session). The fork used to leave the
+    // survivor in a match nobody ticks forward (unbound leaver) or play a departure
+    // victory card it never earned (bound leaver).
+
+    const NC_PSID_A: &str = "aaaaaaaa-5555-5555-5555-555555555555";
+    const NC_PSID_B: &str = "bbbbbbbb-6666-6666-6666-666666666666";
+
+    fn full_pair(reg: &MatchRegistry, bind: bool) -> (Uuid, SocketAddr, SocketAddr) {
+        let gsid = Uuid::new_v4();
+        assert!(reg.allocate(
+            &[NC_PSID_A.to_string(), NC_PSID_B.to_string()],
+            vec![Loadout::default(), Loadout::default()],
+            gsid,
+        ));
+        let a: SocketAddr = "10.99.1.10:5000".parse().unwrap();
+        let b: SocketAddr = "10.99.1.11:5000".parse().unwrap();
+        if bind {
+            assert!(reg.admit(a, NC_PSID_A, &[7u8; 32]).is_some());
+            assert!(reg.admit(b, NC_PSID_B, &[8u8; 32]).is_some());
+        } else {
+            reg.admit_connection(a, &[7u8; 32]).expect("A admitted");
+            reg.admit_connection(b, &[8u8; 32]).expect("B admitted");
+        }
+        (gsid, a, b)
+    }
+
+    fn crypto_of(reg: &MatchRegistry, gsid: Uuid, addr: SocketAddr) -> ([u8; 32], [u8; 8]) {
+        let matches = reg.matches.lock().unwrap();
+        let p = matches[&gsid].players.iter().find(|p| p.addr == addr).unwrap();
+        (p.crypto.key, p.crypto.nonce)
+    }
+
+    /// Decrypt `frames` addressed to `addr` and describe the Match updates and cards:
+    /// `M<state>/<count>/<timeout rounded>` and `op49`.
+    fn nc_describe(
+        frames: &[(SocketAddr, u8, Vec<u8>)],
+        addr: SocketAddr,
+        crypto: ([u8; 32], [u8; 8]),
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for (to, _, ct) in frames {
+            if *to != addr {
+                continue;
+            }
+            let mut plain = ct.clone();
+            chacha20_legacy_xor(&mut plain, &crypto.0, &crypto.1);
+            if plain.len() < 3 || plain[0] != 0xBE {
+                continue;
+            }
+            let nd = arena_proto::parse_netdata(&plain[2..]);
+            if nd.int(1) == Some(54) && nd.int(3) == Some(49) {
+                out.push("op49".to_string());
+            } else if nd.int(1) == Some(54) && nd.string(9).is_some() && nd.int(5).is_some() {
+                let t = match nd.get(6) {
+                    Some(arena_proto::NetDataValue::Float(f)) => f.round() as i64,
+                    _ => -1,
+                };
+                out.push(format!("M{}/{}/{}", nd.int(5).unwrap(), nd.int(4).unwrap_or(-1), t));
+            }
+        }
+        out
+    }
+
+    /// The reported gap: a peer that leaves before its fighter slot is bound (no
+    /// PlayerInfo yet). It used to be dropped silently; the survivor stayed in a full
+    /// match whose FSM waits for a second peer forever, until MATCH_MAX_AGE (10 min).
+    /// Retail ends it at once with NotEnoughPlayers.
+    #[test]
+    fn a_peer_leaving_before_slot_binding_releases_the_survivor_with_not_enough_players() {
+        let reg = MatchRegistry::new(4);
+        let (gsid, a, b) = full_pair(&reg, false);
+        let t0 = Instant::now();
+        // Inside SLOT_BIND_GRACE: the engine is still Connecting, nothing is bound.
+        let early = reg.tick_matches(t0 + Duration::from_millis(500));
+        assert!(early.is_empty(), "the identity burst is held while slots are unbound");
+        assert!(!reg.matches.lock().unwrap()[&gsid].peer_to_slot.contains_key(&b));
+
+        let frames = reg.peer_departed(&b, t0 + Duration::from_secs(1));
+        assert!(frames.is_empty(), "no Match object exists yet, so nothing to update");
+        // Nothing more is ever sent to the survivor: no card, no walk.
+        for i in 1..=40u64 {
+            assert!(
+                reg.tick_matches(t0 + Duration::from_millis(1000 + 250 * i)).is_empty(),
+                "tick {i} sent the survivor something after an aborted setup"
+            );
+        }
+        let released = reg.sweep_expired(t0 + Duration::from_secs(2));
+        assert_eq!(
+            released,
+            vec![ReclaimedPeer { addr: a, reason: disconnect_reason::NOT_ENOUGH_PLAYERS }],
+            "the next sweep releases the survivor with NotEnoughPlayers (retail data 6)"
+        );
+        assert_eq!(reg.active_count(), 0, "the permit is freed");
+    }
+
+    /// A bound leaver during the Spawning hold, with the Match at InitialPlayerSetup(4):
+    /// retail s385 2686091 → 2686140 — Match → 19, count 1, the rest of the 30 s
+    /// timeout, no card — then NotEnoughPlayers. The fork used to run the departure
+    /// walk (17 → 15 + an op49 OtherPlayerTimedOut card and a win) for a match whose
+    /// backend never existed.
+    #[test]
+    fn a_leave_at_initial_player_setup_ends_with_disconnecting_and_no_card() {
+        let reg = MatchRegistry::new(4);
+        let (gsid, a, b) = full_pair(&reg, true);
+        let crypto = crypto_of(&reg, gsid, a);
+        let t0 = Instant::now();
+        let mut before = Vec::new();
+        before.extend(reg.tick_matches(t0));
+        before.extend(reg.tick_matches(t0 + Duration::from_millis(1100)));
+        let seen = nc_describe(&before, a, crypto);
+        assert_eq!(
+            seen.last().map(String::as_str),
+            Some("M4/2/30"),
+            "setup reached InitialPlayerSetup: {seen:?}"
+        );
+
+        let frames = reg.peer_departed(&b, t0 + Duration::from_secs(2));
+        assert_eq!(
+            nc_describe(&frames, a, crypto),
+            vec!["M19/1/29"],
+            "retail: straight to DisconnectingPlayersAfterMatch, one player, the state's \
+             remaining timeout, and nothing else"
+        );
+        let mut after = Vec::new();
+        for i in 1..=120u64 {
+            after.extend(reg.tick_matches(t0 + Duration::from_secs(2) + Duration::from_millis(250 * i)));
+        }
+        assert_eq!(
+            nc_describe(&after, a, crypto),
+            Vec::<String>::new(),
+            "no BackendMatchCreation, no BackendMatchEnd/Victory, no op49 card"
+        );
+        assert_eq!(
+            reg.sweep_expired(t0 + Duration::from_secs(5)),
+            vec![ReclaimedPeer { addr: a, reason: disconnect_reason::NOT_ENOUGH_PLAYERS }],
+        );
+        assert!(!reg.is_active(&a));
+    }
+
+    /// The control: once BackendMatchCreated is out (s593 4241309 left at
+    /// OpponentFoundFeedback), a leave is a departure and the survivor gets the
+    /// OtherPlayerTimedOut card — not an abort.
+    #[test]
+    fn a_leave_after_backend_match_creation_is_still_a_departure_with_a_card() {
+        let reg = MatchRegistry::new(4);
+        let (gsid, a, b) = full_pair(&reg, true);
+        let crypto = crypto_of(&reg, gsid, a);
+        let t0 = Instant::now();
+        let mut before = Vec::new();
+        for ms in [0u64, 1100, 4100] {
+            before.extend(reg.tick_matches(t0 + Duration::from_millis(ms)));
+        }
+        assert!(
+            nc_describe(&before, a, crypto).iter().any(|s| s.starts_with("M5/")),
+            "BackendMatchCreation reached"
+        );
+        let leave = t0 + Duration::from_millis(4500);
+        let mut frames = reg.peer_departed(&b, leave);
+        for i in 1..=120u64 {
+            frames.extend(reg.tick_matches(leave + Duration::from_millis(250 * i)));
+        }
+        let seen = nc_describe(&frames, a, crypto);
+        assert!(!seen.iter().any(|s| s.starts_with("M19/1/29")), "{seen:?}");
+        assert!(seen.iter().any(|s| s.starts_with("M17/1/")), "{seen:?}");
+        assert!(seen.contains(&"op49".to_string()), "the survivor gets its card: {seen:?}");
+        assert!(reg.sweep_expired(leave + Duration::from_secs(1)).is_empty());
+    }
+
+    /// Retail: the player still waiting when nobody else ever arrives gets NO card
+    /// either (s447 3035545 → 3035643 → 3035672, s385 2685868 → 2686018 → 2686067:
+    /// WaitingForPlayers(3) with count 1 → 19 at the 20 s timeout → DISCONNECT data 6).
+    /// The sweep's reclaim already disconnects with NotEnoughPlayers; pin that it never
+    /// grows a card.
+    #[test]
+    fn a_match_whose_opponent_never_arrives_ends_without_a_card() {
+        let reg = MatchRegistry::new(4);
+        let gsid = Uuid::new_v4();
+        assert!(reg.allocate(
+            &[NC_PSID_A.to_string(), NC_PSID_B.to_string()],
+            vec![Loadout::default(), Loadout::default()],
+            gsid,
+        ));
+        let a: SocketAddr = "10.99.1.20:5000".parse().unwrap();
+        assert!(reg.admit(a, NC_PSID_A, &[7u8; 32]).is_some());
+        let crypto = crypto_of(&reg, gsid, a);
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+        for i in 0..=140u64 {
+            sent.extend(reg.tick_matches(t0 + Duration::from_millis(250 * i)));
+        }
+        assert!(!nc_describe(&sent, a, crypto).contains(&"op49".to_string()));
+        assert_eq!(
+            reg.sweep_expired(t0 + CONNECT_DEADLINE + Duration::from_secs(1)),
+            vec![ReclaimedPeer { addr: a, reason: disconnect_reason::NOT_ENOUGH_PLAYERS }],
+        );
     }
 }
