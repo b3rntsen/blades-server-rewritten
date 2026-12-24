@@ -360,9 +360,39 @@ struct Match {
     /// The registry's CONNECT-word memory (#694): every authoritative binding
     /// teaches it the peer's word → the slot's account.
     connect_data_memory: ConnectDataMemory,
+    /// First moment this match was seen decided (a winner set), i.e. past its final
+    /// round. The anchor for the #871 post-match inbound log.
+    decided_at: Option<Instant>,
 }
 
 impl Match {
+    /// A fresh #871 post-match record for the peer at `addr`, named by its
+    /// authoritative fighter slot (and that slot's account / character).
+    fn post_match_peer(&self, addr: &SocketAddr) -> PostMatchPeer {
+        let slot = self.peer_to_slot.get(addr).copied();
+        PostMatchPeer {
+            game_session_id: self.game_session_id,
+            slot,
+            account: slot.and_then(|s| self.slot_accounts.get(s).copied().flatten()),
+            character_uuid: slot
+                .map(|s| self.instance.fighter_character_uuid(s).to_string())
+                .unwrap_or_default(),
+            decided_at: self.decided_at,
+            finished_at: None,
+            crypto: None,
+            logged: 0,
+            cap_noted: false,
+            loadout_noted: false,
+        }
+    }
+
+    /// Latch the moment the match is first seen decided (#871).
+    fn note_decided(&mut self, now: Instant) {
+        if self.decided_at.is_none() && self.instance.is_decided() {
+            self.decided_at = Some(now);
+        }
+    }
+
     /// An authoritative binding of `peer` to `slot` was just made: remember that
     /// the peer's ENet CONNECT word belongs to the slot's account (#694). Never
     /// called for the FIFO fallback, which is a guess.
@@ -690,6 +720,13 @@ pub struct MatchRegistry {
     /// this is how it learns when another player's fight ended (humans first: their
     /// end starts the cooldown). Pruned to the last hour.
     ended: Mutex<HashMap<Uuid, Instant>>,
+    /// #871 diagnostics: per-address state for peers whose match is past its final
+    /// round (decided, then retired as `Finished`), so their inbound frames can be
+    /// logged — opcode and length only — until the ENet disconnect completes. The
+    /// retired entries keep the peer's key so a frame that arrives after the match
+    /// left the registry can still be named. Pruned after [`POST_MATCH_MEMORY`].
+    /// Lock order: taken after `matches`, never the other way round.
+    post_match: Mutex<HashMap<SocketAddr, PostMatchPeer>>,
     /// Which match each address last belonged to, and when it was bound to or
     /// released from it (#681). A reconnect rebind into another match is refused
     /// while that match still exists or for [`STALE_SOCKET_TTL`] after the address
@@ -778,6 +815,170 @@ pub struct DebugInjectResult {
 /// How long [`MatchRegistry::match_ended_at`] remembers a retired match.
 const ENDED_MEMORY: Duration = Duration::from_secs(3600);
 
+/// #871: at most this many post-match inbound lines per peer per match, so a chatty
+/// client cannot flood journald.
+pub(crate) const POST_MATCH_LOG_CAP: u32 = 50;
+
+/// #871: how long a post-match peer is remembered after its match was decided or
+/// retired. Comfortably past the ~13 s ENet timeout that follows `disconnect_later`.
+const POST_MATCH_MEMORY: Duration = Duration::from_secs(60);
+
+/// #871: one peer of a match that is past its final round. See
+/// `MatchRegistry::post_match`.
+struct PostMatchPeer {
+    game_session_id: Uuid,
+    slot: Option<usize>,
+    account: Option<Uuid>,
+    character_uuid: String,
+    decided_at: Option<Instant>,
+    /// Set when the match reached `Finished` and left the registry.
+    finished_at: Option<Instant>,
+    /// The peer's key, kept once the match is retired so later frames can be named.
+    crypto: Option<CryptoCtx>,
+    logged: u32,
+    cap_noted: bool,
+    loadout_noted: bool,
+}
+
+impl PostMatchPeer {
+    fn anchor(&self) -> Option<Instant> {
+        self.finished_at.or(self.decided_at)
+    }
+}
+
+/// What the #871 post-match inbound path did with one frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostMatchNote {
+    /// The INFO line was written (false once the per-peer cap is reached).
+    pub logged: bool,
+    /// The frame was a loadout op (op36/op56/op61) and its one-off line was written.
+    pub loadout_logged: bool,
+    pub gmid: Option<u8>,
+}
+
+/// Loadout-flow GameMessageIds whose arrival after match end #871 wants called out.
+fn is_loadout_gmid(gmid: Option<u8>) -> bool {
+    use arena_proto::GameMessageId as G;
+    matches!(
+        gmid.and_then(G::from_u8),
+        Some(
+            G::PlayerLoadoutReady
+                | G::LoadoutClientBackendSynchronized
+                | G::EquipAbilitiesAndConsumables
+        )
+    )
+}
+
+fn gmid_label(gmid: Option<u8>) -> String {
+    match gmid {
+        Some(g) => match arena_proto::GameMessageId::from_u8(g) {
+            Some(name) => format!("{g}({name:?})"),
+            None => format!("{g}(?)"),
+        },
+        None => "-".to_string(),
+    }
+}
+
+fn ms_since(anchor: Option<Instant>, now: Instant) -> String {
+    anchor.map_or_else(
+        || "-".to_string(),
+        |a| now.saturating_duration_since(a).as_millis().to_string(),
+    )
+}
+
+/// The #871 post-match inbound line. Opcode and length only, never payload bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_post_match_op(
+    gsid: Uuid,
+    peer: &SocketAddr,
+    slot: Option<usize>,
+    account: Option<Uuid>,
+    character_uuid: &str,
+    phase: &str,
+    carrier: Option<u8>,
+    gmid: Option<u8>,
+    len: usize,
+    ms_since_decided: &str,
+    ms_since_finished: &str,
+    n: u32,
+) -> String {
+    format!(
+        "arena-postmatch-op #871: match={gsid} peer={peer} slot={} account={} char={} \
+         phase={phase} carrier={} gmid={} len={len}B ms_since_decided={ms_since_decided} \
+         ms_since_finished={ms_since_finished} n={n}/{POST_MATCH_LOG_CAP}",
+        slot.map_or_else(|| "-".to_string(), |s| s.to_string()),
+        account.map_or_else(|| "-".to_string(), |a| a.to_string()),
+        if character_uuid.is_empty() {
+            "-"
+        } else {
+            character_uuid
+        },
+        carrier.map_or_else(|| "-".to_string(), |c| format!("{c:#04x}")),
+        gmid_label(gmid),
+    )
+}
+
+/// Log one post-match inbound frame against `e`, respecting the cap, plus the
+/// one-off loadout line. `action` describes what the server did with the frame.
+fn record_post_match(
+    e: &mut PostMatchPeer,
+    peer: &SocketAddr,
+    phase: &str,
+    plain: &[u8],
+    now: Instant,
+    action: impl FnOnce() -> String,
+) -> PostMatchNote {
+    let carrier = plain.get(1).copied();
+    let gmid = crate::arena::combat::messages::user_message_gmid(plain);
+    let decided = ms_since(e.decided_at, now);
+    let finished = ms_since(e.finished_at, now);
+    let mut note = PostMatchNote {
+        logged: false,
+        loadout_logged: false,
+        gmid,
+    };
+    if e.logged < POST_MATCH_LOG_CAP {
+        e.logged += 1;
+        info!(
+            "{}",
+            format_post_match_op(
+                e.game_session_id,
+                peer,
+                e.slot,
+                e.account,
+                &e.character_uuid,
+                phase,
+                carrier,
+                gmid,
+                plain.len(),
+                &decided,
+                &finished,
+                e.logged,
+            )
+        );
+        note.logged = true;
+    } else if !e.cap_noted {
+        e.cap_noted = true;
+        info!(
+            "arena-postmatch-op #871: match={} peer={peer} reached {POST_MATCH_LOG_CAP} lines — \
+             further post-match inbound from this peer is not logged",
+            e.game_session_id
+        );
+    }
+    if is_loadout_gmid(gmid) && !e.loadout_noted {
+        e.loadout_noted = true;
+        info!(
+            "arena-postmatch-op #871: LOADOUT op gmid={} after match end — match={} peer={peer} \
+             phase={phase} ms_since_decided={decided} ms_since_finished={finished} → {}",
+            gmid_label(gmid),
+            e.game_session_id,
+            action(),
+        );
+        note.loadout_logged = true;
+    }
+    note
+}
+
 /// Whether an address that belonged to match `owner` (bound or released at `at`)
 /// is still barred from other matches (#681): `owner` is still registered, or the
 /// address left it under [`STALE_SOCKET_TTL`] ago.
@@ -822,6 +1023,7 @@ impl MatchRegistry {
             debug_hold_expires_at: None,
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            post_match: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
             connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
@@ -848,6 +1050,7 @@ impl MatchRegistry {
             debug_hold_expires_at: Some(expires_at),
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            post_match: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
             connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
@@ -882,6 +1085,7 @@ impl MatchRegistry {
             debug_hold_expires_at: debug_hold_window.map(|window| now + window),
             last_pvp_end: Mutex::new(None),
             ended: Mutex::new(HashMap::new()),
+            post_match: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
             connect_bar: Mutex::new(HashMap::new()),
             connect_data_memory: Arc::new(Mutex::new(HashMap::new())),
@@ -1090,6 +1294,7 @@ impl MatchRegistry {
                 fallback_logged: false,
                 misaddress_logged: false,
                 connect_data_memory: self.connect_data_memory.clone(),
+                decided_at: None,
             },
         );
         let mut pending = self.pending.lock().unwrap();
@@ -1455,6 +1660,10 @@ impl MatchRegistry {
         let sender = m.peer_to_slot.get(peer).copied().unwrap_or(enet_slot);
 
         let now = Instant::now();
+        // #871: is this match already past its final round? Checked BEFORE the frame
+        // is applied, so the frame that decides the match is not itself counted.
+        m.note_decided(now);
+        let post_match = m.decided_at.is_some();
         let mut replies: Vec<(SocketAddr, u8, Vec<u8>)> = Vec::new();
         for (target, mut user_data) in m.instance.on_c2s(sender, &plain, now) {
             // Resolve the engine's target FIGHTER SLOT to a connected PEER (authoritative
@@ -1473,6 +1682,25 @@ impl MatchRegistry {
             log_round_start_timing(&m.game_session_id, target, channel, &user_data, "c2s-reply");
             chacha20_legacy_xor(&mut user_data, &tp.crypto.key, &tp.crypto.nonce);
             replies.push((tp.addr, channel, user_data));
+        }
+        if post_match {
+            let state = m.instance.state_name();
+            let n_replies = replies.len();
+            let mut pm = self.post_match.lock().unwrap();
+            let e = pm
+                .entry(*peer)
+                .and_modify(|e| {
+                    if e.game_session_id != m.game_session_id {
+                        *e = m.post_match_peer(peer);
+                    }
+                })
+                .or_insert_with(|| m.post_match_peer(peer));
+            record_post_match(e, peer, state, &plain, now, || {
+                format!(
+                    "fed to the match FSM in phase {state}: {n_replies} reply frame(s) \
+                     (op36 is only acted on between rounds, in NextState)"
+                )
+            });
         }
         Some(LiveOutcome {
             opcode,
@@ -2189,13 +2417,15 @@ impl MatchRegistry {
             .collect()
     }
 
-    /// Is `character_uuid` a HUMAN fighter in a live match? Bot copies do not count.
+    /// Is `character_uuid` a HUMAN fighter in a live match? Bot copies do not count,
+    /// and neither does a match that is already decided (#871): a loadout saved on
+    /// the results screen has no next round to be adopted for.
     pub fn has_live_human(&self, character_uuid: &str) -> bool {
         self.matches
             .lock()
             .unwrap()
             .values()
-            .any(|m| m.instance.human_slot_of(character_uuid).is_some())
+            .any(|m| !m.instance.is_decided() && m.instance.human_slot_of(character_uuid).is_some())
     }
 
     /// Hand a loadout rebuilt from the character row to the live match that human is
@@ -2203,10 +2433,9 @@ impl MatchRegistry {
     /// False when that character is not a human in any live match.
     pub fn stage_between_rounds_loadout(&self, character_uuid: &str, lo: Loadout) -> bool {
         let mut matches = self.matches.lock().unwrap();
-        match matches
-            .values_mut()
-            .find(|m| m.instance.human_slot_of(character_uuid).is_some())
-        {
+        match matches.values_mut().find(|m| {
+            !m.instance.is_decided() && m.instance.human_slot_of(character_uuid).is_some()
+        }) {
             Some(m) => m.instance.stage_between_rounds_loadout(character_uuid, lo),
             None => false,
         }
@@ -2331,6 +2560,7 @@ impl MatchRegistry {
         let mut matches = self.matches.lock().unwrap();
         let mut out = Vec::new();
         for m in matches.values_mut() {
+            m.note_decided(now);
             // IDENTITY GATE. The engine fires its whole round-start burst — spawns,
             // avatars, the opponent op54 profile — on the single tick where
             // `connected >= expected_peers`, and every frame in it is addressed by
@@ -2366,6 +2596,59 @@ impl MatchRegistry {
         out
     }
 
+    /// #871: keep each peer of a match that just reached `Finished` (key included)
+    /// so frames it sends between now and the ENet disconnect can still be named.
+    fn remember_retired_peers(&self, m: &Match, now: Instant) {
+        let mut pm = self.post_match.lock().unwrap();
+        pm.retain(|_, e| {
+            e.anchor()
+                .is_some_and(|a| now.saturating_duration_since(a) < POST_MATCH_MEMORY)
+        });
+        for p in &m.players {
+            let e = pm
+                .entry(p.addr)
+                .and_modify(|e| {
+                    if e.game_session_id != m.game_session_id {
+                        *e = m.post_match_peer(&p.addr);
+                    }
+                })
+                .or_insert_with(|| m.post_match_peer(&p.addr));
+            e.decided_at = e.decided_at.or(m.decided_at);
+            e.finished_at = Some(now);
+            e.crypto = Some(p.crypto.clone());
+        }
+    }
+
+    /// #871: an inbound frame from an address that is NOT in a live match. If the
+    /// address belonged to a match that recently reached `Finished` and the frame
+    /// decrypts under that peer's key, log it (capped) and report what was done:
+    /// nothing — the match is gone, so no reply is sent. `None` when the address
+    /// has no retired match or the frame is not that peer's ciphertext.
+    pub fn note_retired_peer_inbound(
+        &self,
+        peer: &SocketAddr,
+        data: &[u8],
+        now: Instant,
+    ) -> Option<PostMatchNote> {
+        let mut pm = self.post_match.lock().unwrap();
+        let e = pm.get_mut(peer)?;
+        let fresh = e
+            .finished_at
+            .is_some_and(|f| now.saturating_duration_since(f) < POST_MATCH_MEMORY);
+        if !fresh {
+            return None;
+        }
+        let c = e.crypto.as_ref()?;
+        let mut plain = data.to_vec();
+        chacha20_legacy_xor(&mut plain, &c.key, &c.nonce);
+        if plain.first() != Some(&0x84) {
+            return None;
+        }
+        Some(record_post_match(e, peer, "retired", &plain, now, || {
+            "dropped: the match already left the registry, no reply sent".to_string()
+        }))
+    }
+
     /// Collect + RETIRE every match whose FSM has reached the terminal
     /// `Finished` state (the post-match MatchState walk completed at
     /// `DisconnectingPlayersAfterMatch`(19)). Returns the peer addresses of those
@@ -2388,7 +2671,9 @@ impl MatchRegistry {
         let mut addrs = Vec::new();
         for gsid in &finished {
             if let Some(m) = matches.remove(gsid) {
-                self.note_retired(&m, Instant::now());
+                let now = Instant::now();
+                self.note_retired(&m, now);
+                self.remember_retired_peers(&m, now);
                 for p in &m.players {
                     addrs.push(p.addr);
                 }
@@ -4618,7 +4903,11 @@ mod tests {
 
     fn crypto_of(reg: &MatchRegistry, gsid: Uuid, addr: SocketAddr) -> ([u8; 32], [u8; 8]) {
         let matches = reg.matches.lock().unwrap();
-        let p = matches[&gsid].players.iter().find(|p| p.addr == addr).unwrap();
+        let p = matches[&gsid]
+            .players
+            .iter()
+            .find(|p| p.addr == addr)
+            .unwrap();
         (p.crypto.key, p.crypto.nonce)
     }
 
@@ -4647,7 +4936,12 @@ mod tests {
                     Some(arena_proto::NetDataValue::Float(f)) => f.round() as i64,
                     _ => -1,
                 };
-                out.push(format!("M{}/{}/{}", nd.int(5).unwrap(), nd.int(4).unwrap_or(-1), t));
+                out.push(format!(
+                    "M{}/{}/{}",
+                    nd.int(5).unwrap(),
+                    nd.int(4).unwrap_or(-1),
+                    t
+                ));
             }
         }
         out
@@ -4664,22 +4958,36 @@ mod tests {
         let t0 = Instant::now();
         // Inside SLOT_BIND_GRACE: the engine is still Connecting, nothing is bound.
         let early = reg.tick_matches(t0 + Duration::from_millis(500));
-        assert!(early.is_empty(), "the identity burst is held while slots are unbound");
-        assert!(!reg.matches.lock().unwrap()[&gsid].peer_to_slot.contains_key(&b));
+        assert!(
+            early.is_empty(),
+            "the identity burst is held while slots are unbound"
+        );
+        assert!(
+            !reg.matches.lock().unwrap()[&gsid]
+                .peer_to_slot
+                .contains_key(&b)
+        );
 
         let frames = reg.peer_departed(&b, t0 + Duration::from_secs(1));
-        assert!(frames.is_empty(), "no Match object exists yet, so nothing to update");
+        assert!(
+            frames.is_empty(),
+            "no Match object exists yet, so nothing to update"
+        );
         // Nothing more is ever sent to the survivor: no card, no walk.
         for i in 1..=40u64 {
             assert!(
-                reg.tick_matches(t0 + Duration::from_millis(1000 + 250 * i)).is_empty(),
+                reg.tick_matches(t0 + Duration::from_millis(1000 + 250 * i))
+                    .is_empty(),
                 "tick {i} sent the survivor something after an aborted setup"
             );
         }
         let released = reg.sweep_expired(t0 + Duration::from_secs(2));
         assert_eq!(
             released,
-            vec![ReclaimedPeer { addr: a, reason: disconnect_reason::NOT_ENOUGH_PLAYERS }],
+            vec![ReclaimedPeer {
+                addr: a,
+                reason: disconnect_reason::NOT_ENOUGH_PLAYERS
+            }],
             "the next sweep releases the survivor with NotEnoughPlayers (retail data 6)"
         );
         assert_eq!(reg.active_count(), 0, "the permit is freed");
@@ -4715,7 +5023,9 @@ mod tests {
         );
         let mut after = Vec::new();
         for i in 1..=120u64 {
-            after.extend(reg.tick_matches(t0 + Duration::from_secs(2) + Duration::from_millis(250 * i)));
+            after.extend(
+                reg.tick_matches(t0 + Duration::from_secs(2) + Duration::from_millis(250 * i)),
+            );
         }
         assert_eq!(
             nc_describe(&after, a, crypto),
@@ -4724,7 +5034,10 @@ mod tests {
         );
         assert_eq!(
             reg.sweep_expired(t0 + Duration::from_secs(5)),
-            vec![ReclaimedPeer { addr: a, reason: disconnect_reason::NOT_ENOUGH_PLAYERS }],
+            vec![ReclaimedPeer {
+                addr: a,
+                reason: disconnect_reason::NOT_ENOUGH_PLAYERS
+            }],
         );
         assert!(!reg.is_active(&a));
     }
@@ -4743,7 +5056,9 @@ mod tests {
             before.extend(reg.tick_matches(t0 + Duration::from_millis(ms)));
         }
         assert!(
-            nc_describe(&before, a, crypto).iter().any(|s| s.starts_with("M5/")),
+            nc_describe(&before, a, crypto)
+                .iter()
+                .any(|s| s.starts_with("M5/")),
             "BackendMatchCreation reached"
         );
         let leave = t0 + Duration::from_millis(4500);
@@ -4754,7 +5069,10 @@ mod tests {
         let seen = nc_describe(&frames, a, crypto);
         assert!(!seen.iter().any(|s| s.starts_with("M19/1/29")), "{seen:?}");
         assert!(seen.iter().any(|s| s.starts_with("M17/1/")), "{seen:?}");
-        assert!(seen.contains(&"op49".to_string()), "the survivor gets its card: {seen:?}");
+        assert!(
+            seen.contains(&"op49".to_string()),
+            "the survivor gets its card: {seen:?}"
+        );
         assert!(reg.sweep_expired(leave + Duration::from_secs(1)).is_empty());
     }
 
@@ -4783,7 +5101,185 @@ mod tests {
         assert!(!nc_describe(&sent, a, crypto).contains(&"op49".to_string()));
         assert_eq!(
             reg.sweep_expired(t0 + CONNECT_DEADLINE + Duration::from_secs(1)),
-            vec![ReclaimedPeer { addr: a, reason: disconnect_reason::NOT_ENOUGH_PLAYERS }],
+            vec![ReclaimedPeer {
+                addr: a,
+                reason: disconnect_reason::NOT_ENOUGH_PLAYERS
+            }],
+        );
+    }
+
+    // ---- #871: post-match inbound diagnostics ---------------------------------
+
+    /// A solo-vs-bot match whose human (character `char_uuid`) connected from
+    /// `addr` with a real key exchange. Returns the gsid and the client's crypto.
+    fn post_match_fixture(
+        reg: &MatchRegistry,
+        addr: SocketAddr,
+        char_uuid: &str,
+    ) -> (Uuid, CryptoCtx) {
+        let gsid = Uuid::new_v4();
+        let mut human = crate::arena::combat::loadout::starter();
+        human.character_uuid = char_uuid.to_string();
+        assert!(reg.allocate_with_bots_and_peer_ips(
+            &[format!("psess-{gsid}")],
+            vec![human, Loadout::default()],
+            gsid,
+            1,
+            &[None],
+            MatchRankingContext::default(),
+        ));
+        let (client_sk, client_pk) = gen_keypair();
+        let (server_pk, nonce) = reg.admit_connection(addr, &client_pk).expect("admitted");
+        (
+            gsid,
+            CryptoCtx {
+                key: x25519_shared(&client_sk, &server_pk),
+                nonce,
+            },
+        )
+    }
+
+    /// An encrypted c2s UserMessage carrying `gmid`, as the client sends it.
+    fn c2s_gmid(c: &CryptoCtx, gmid: u8) -> Vec<u8> {
+        let mut w = arena_proto::NetDataWriter::new();
+        w.int(0, 7).byte(1, 55).byte(2, 3).byte(3, gmid);
+        let mut f = crate::arena::combat::messages::frame_for_test(w.finish());
+        f[0] = 0x84;
+        chacha20_legacy_xor(&mut f, &c.key, &c.nonce);
+        f
+    }
+
+    fn post_match_logged(reg: &MatchRegistry, addr: &SocketAddr) -> Option<u32> {
+        reg.post_match.lock().unwrap().get(addr).map(|e| e.logged)
+    }
+
+    #[test]
+    fn a_retired_peers_frames_are_named_and_capped() {
+        let reg = MatchRegistry::new(4);
+        let addr: SocketAddr = "10.9.8.7:40001".parse().unwrap();
+        let (gsid, c) = post_match_fixture(&reg, addr, "c0ffee00-0000-0000-0000-000000000001");
+        reg.finish_for_test(gsid);
+        assert_eq!(reg.take_finished_peers(), vec![addr]);
+        assert!(!reg.is_active(&addr));
+        let now = Instant::now();
+
+        let first = reg
+            .note_retired_peer_inbound(&addr, &c2s_gmid(&c, 36), now)
+            .expect("a retired peer's own ciphertext is recognised");
+        assert_eq!(
+            first,
+            PostMatchNote {
+                logged: true,
+                loadout_logged: true,
+                gmid: Some(36)
+            }
+        );
+        // The loadout line is once per peer per match.
+        let again = reg
+            .note_retired_peer_inbound(&addr, &c2s_gmid(&c, 36), now)
+            .unwrap();
+        assert!(again.logged && !again.loadout_logged);
+
+        for _ in 2..POST_MATCH_LOG_CAP {
+            assert!(
+                reg.note_retired_peer_inbound(&addr, &c2s_gmid(&c, 23), now)
+                    .unwrap()
+                    .logged
+            );
+        }
+        assert_eq!(post_match_logged(&reg, &addr), Some(POST_MATCH_LOG_CAP));
+        let over = reg
+            .note_retired_peer_inbound(&addr, &c2s_gmid(&c, 23), now)
+            .unwrap();
+        assert!(!over.logged, "the cap holds");
+        assert_eq!(post_match_logged(&reg, &addr), Some(POST_MATCH_LOG_CAP));
+
+        // Someone else's ciphertext, another address, or a stale entry: not ours.
+        let stranger = CryptoCtx {
+            key: [9; 32],
+            nonce: [1; 8],
+        };
+        assert!(
+            reg.note_retired_peer_inbound(&addr, &c2s_gmid(&stranger, 36), now)
+                .is_none()
+        );
+        let other: SocketAddr = "10.9.8.7:40002".parse().unwrap();
+        assert!(
+            reg.note_retired_peer_inbound(&other, &c2s_gmid(&c, 36), now)
+                .is_none()
+        );
+        assert!(
+            reg.note_retired_peer_inbound(&addr, &c2s_gmid(&c, 36), now + POST_MATCH_MEMORY)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_decided_matchs_inbound_is_logged_but_a_live_one_is_not() {
+        let reg = MatchRegistry::new(4);
+        let addr: SocketAddr = "10.9.8.6:40001".parse().unwrap();
+        let (gsid, c) = post_match_fixture(&reg, addr, "c0ffee00-0000-0000-0000-000000000002");
+        reg.handle_live_user_data(&addr, &c2s_gmid(&c, 23))
+            .expect("live");
+        assert_eq!(
+            post_match_logged(&reg, &addr),
+            None,
+            "mid-match frames are not logged here"
+        );
+
+        reg.decide_for_test(gsid, 0);
+        for _ in 0..POST_MATCH_LOG_CAP + 5 {
+            reg.handle_live_user_data(&addr, &c2s_gmid(&c, 36))
+                .expect("still registered");
+        }
+        assert_eq!(post_match_logged(&reg, &addr), Some(POST_MATCH_LOG_CAP));
+
+        // Retirement keeps the same counter: the cap is per peer per match.
+        reg.finish_for_test(gsid);
+        reg.take_finished_peers();
+        let n = reg
+            .note_retired_peer_inbound(&addr, &c2s_gmid(&c, 36), Instant::now())
+            .unwrap();
+        assert!(!n.logged && !n.loadout_logged);
+    }
+
+    #[test]
+    fn a_decided_match_no_longer_takes_a_between_rounds_loadout() {
+        let reg = MatchRegistry::new(4);
+        let addr: SocketAddr = "10.9.8.5:40001".parse().unwrap();
+        let ch = "c0ffee00-0000-0000-0000-000000000003";
+        let (gsid, _) = post_match_fixture(&reg, addr, ch);
+        assert!(reg.has_live_human(ch));
+        reg.decide_for_test(gsid, 1);
+        assert!(
+            !reg.has_live_human(ch),
+            "a save on the results screen is not staged"
+        );
+        assert!(!reg.stage_between_rounds_loadout(ch, Loadout::default()));
+    }
+
+    #[test]
+    fn the_post_match_line_names_the_op_and_never_the_payload() {
+        let gsid = Uuid::nil();
+        let peer: SocketAddr = "1.2.3.4:5".parse().unwrap();
+        assert_eq!(
+            format_post_match_op(
+                gsid,
+                &peer,
+                Some(0),
+                None,
+                "abc",
+                "retired",
+                Some(0x36),
+                Some(36),
+                12,
+                "2100",
+                "40",
+                3
+            ),
+            "arena-postmatch-op #871: match=00000000-0000-0000-0000-000000000000 peer=1.2.3.4:5 \
+             slot=0 account=- char=abc phase=retired carrier=0x36 gmid=36(PlayerLoadoutReady) \
+             len=12B ms_since_decided=2100 ms_since_finished=40 n=3/50"
         );
     }
 }
