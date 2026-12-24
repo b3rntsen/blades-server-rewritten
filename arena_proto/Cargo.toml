@@ -12,7 +12,7 @@ description = "Pure byte-layer for the Blades arena UDP protocol (ENet walk, Cha
 chacha20 = { version = "0.10", features = ["legacy"] }
 # X25519 ECDH; the shared secret IS the 32-byte ChaCha20 key (no KDF).
 # `static_secrets` is non-default in 2.x and gates StaticSecret.
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 # Loud diagnostics for un-encodable NetData values (a >64 KB String/ByteArray
 # cannot fit the u16 wire length prefix — see `netdata::NETDATA_MAX_VALUE_LEN`).
 # Same version the `server` crate already uses; no new crate enters the lockfile.
