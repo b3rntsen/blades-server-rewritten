@@ -20,7 +20,7 @@ use crate::ServerGlobal;
 /// [`bodiless_posts_reach_the_handler`] reads the session before touching the
 /// database, so with no `Authorization` header the handler answers 401 without
 /// a connection — and that 401 is the proof the handler ran.
-fn global_with_pool(db_pool: crate::DbPool) -> Arc<ServerGlobal> {
+pub(crate) fn global_with_pool(db_pool: crate::DbPool) -> Arc<ServerGlobal> {
     let null = serde_json::Value::Null;
     let global = Arc::new(ServerGlobal {
         db_pool: db_pool.clone(),
@@ -55,7 +55,7 @@ fn global_with_pool(db_pool: crate::DbPool) -> Arc<ServerGlobal> {
     global
 }
 
-fn unconnected_global() -> Arc<ServerGlobal> {
+pub(crate) fn unconnected_global() -> Arc<ServerGlobal> {
     let manager = diesel_async::pooled_connection::AsyncDieselConnectionManager::<
         diesel_async::AsyncPgConnection,
     >::new("postgres://unused.invalid/none");
@@ -138,7 +138,7 @@ async fn bodiless_posts_reach_the_handler() {
 }
 
 /// `set_avatar` against a real Postgres (skipped without `TEST_DATABASE_URL`).
-mod set_avatar_ownership {
+pub(crate) mod set_avatar_ownership {
     use super::*;
     use crate::{json_db::JsonDbWrapper, models::UserDBEntry, schema, session::Session};
     use blades_lib::user_data::{CompleteCharacter, UserAccount};
@@ -149,7 +149,7 @@ mod set_avatar_ownership {
 
     const AVATAR: Uuid = crate::social::DEFAULT_AVATAR_ICON_ID;
 
-    async fn private_schema() -> Option<(String, String, AsyncPgConnection)> {
+    pub(crate) async fn private_schema() -> Option<(String, String, AsyncPgConnection)> {
         let Some(admin_url) = std::env::var("TEST_DATABASE_URL").ok() else {
             eprintln!("SKIP: TEST_DATABASE_URL unset — set_avatar ownership NOT verified");
             return None;
@@ -183,7 +183,7 @@ mod set_avatar_ownership {
         Some((admin_url, schema, conn))
     }
 
-    async fn add_user(conn: &mut AsyncPgConnection) -> UserDBEntry {
+    pub(crate) async fn add_user(conn: &mut AsyncPgConnection) -> UserDBEntry {
         let user = UserDBEntry {
             id: Uuid::new_v4(),
             secret_id: Uuid::new_v4(),
@@ -197,7 +197,7 @@ mod set_avatar_ownership {
         user
     }
 
-    async fn add_character(conn: &mut AsyncPgConnection, owner: Uuid) -> Uuid {
+    pub(crate) async fn add_character(conn: &mut AsyncPgConnection, owner: Uuid) -> Uuid {
         let id = Uuid::new_v4();
         diesel::sql_query("INSERT INTO characters (id, user_id, character, data, inventory, wallet, server_state) \
              VALUES ($1, $2, $3, '{}', '{}', '{}', '{}')",)
