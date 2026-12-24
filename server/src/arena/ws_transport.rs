@@ -16,6 +16,16 @@
 //! So the op-0x38 key exchange and the ChaCha20 frames are byte-for-byte the ENet ones,
 //! and a client shares its crypto code between both transports.
 //!
+//! **Ping echo.** Retail's fight HUD shows the ENet round trip
+//! (`PvpHUDMenu._orientedPvpPingValue`, quality from `NetPingInfo(80, 250)`). ENet
+//! answers its own PING command inside the transport, so that number never includes
+//! the game's message handling. A browser can't send WebSocket ping control frames, so
+//! the WebSocket transport has the same thing as a data frame: channel byte
+//! [`ECHO_CHANNEL`] (0xFF, outside the ENet channels) and an opaque 1–[`MAX_ECHO`]-byte
+//! body, sent straight back unchanged by the socket's own task. It never reaches the
+//! match, and it does not count as the key exchange (a socket that only pings is still
+//! closed at [`HANDSHAKE_TIMEOUT`]).
+//!
 //! **Identity.** The ENet path binds a connection to its match by the matchmaking
 //! request's source IP, because the retail key exchange carries no `playerSessionId`.
 //! A browser socket is authenticated instead: the upgrade carries the session token,
@@ -69,6 +79,12 @@ pub const MAX_SOCKETS_PER_USER: usize = 2;
 /// A socket that hasn't sent its key exchange by then is closed (as the ENet connect
 /// deadline).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Channel byte of a ping echo frame (see the module doc). Outside `0..CHANNEL_COUNT`,
+/// so it can never be mistaken for an ENet channel.
+pub const ECHO_CHANNEL: u8 = 0xFF;
+/// Largest echo body (the bytes after [`ECHO_CHANNEL`]): room for a sequence number and
+/// a timestamp, not a payload channel.
+pub const MAX_ECHO: usize = 64;
 /// Largest inbound message accepted. Client frames are small; the large ones (the
 /// op54 profile, MatchEnd) only travel server → client.
 pub const MAX_INBOUND: usize = 64 * 1024;
@@ -105,6 +121,16 @@ pub fn decode_frame(msg: &[u8]) -> Option<(u8, &[u8])> {
         return None;
     }
     Some((channel, payload))
+}
+
+/// A ping echo request (`[ECHO_CHANNEL] [1..=MAX_ECHO bytes]`)? Then the reply, which
+/// is the request itself, byte for byte. `None` for every other message, including an
+/// empty or oversized echo, which [`decode_frame`] then rejects as malformed.
+pub fn echo_reply(msg: &[u8]) -> Option<&[u8]> {
+    match msg.split_first() {
+        Some((&ECHO_CHANNEL, body)) if !body.is_empty() && body.len() <= MAX_ECHO => Some(msg),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------
@@ -414,6 +440,11 @@ async fn run_socket(
         tokio::select! {
             item = stream.next() => {
                 match item {
+                    Some(Ok(AggregatedMessage::Binary(bin))) if echo_reply(&bin).is_some() => {
+                        // Answered here, not on the ENet thread: the round trip is the
+                        // transport's, as ENet's own PING (module doc, "Ping echo").
+                        if session.binary(bin).await.is_err() { break; }
+                    }
                     Some(Ok(AggregatedMessage::Binary(bin))) => match decode_frame(&bin) {
                         Some((channel, payload)) => {
                             spoke = true;
@@ -485,6 +516,37 @@ mod tests {
                 assert_eq!((c, p), (ch, payload));
             }
         }
+    }
+
+    #[test]
+    fn ping_echo_returns_the_request_unchanged() {
+        let req = [ECHO_CHANNEL, 7, 0, 0, 0, 0x12, 0x34];
+        assert_eq!(echo_reply(&req), Some(&req[..]));
+        let max: Vec<u8> = std::iter::once(ECHO_CHANNEL)
+            .chain(std::iter::repeat_n(0xAB, MAX_ECHO))
+            .collect();
+        assert_eq!(echo_reply(&max), Some(&max[..]));
+    }
+
+    #[test]
+    fn ping_echo_refuses_game_frames_and_bad_echoes() {
+        // A game frame on any ENet channel is not an echo; it still decodes.
+        for ch in 0..CHANNEL_COUNT {
+            let f = encode_frame(ch, &[0xBE, 0x36]);
+            assert_eq!(echo_reply(&f), None, "channel {ch}");
+            assert!(decode_frame(&f).is_some(), "channel {ch}");
+        }
+        // Empty or oversized echo bodies are neither echoes nor game frames.
+        let empty = [ECHO_CHANNEL];
+        let big: Vec<u8> = std::iter::once(ECHO_CHANNEL)
+            .chain(std::iter::repeat_n(0, MAX_ECHO + 1))
+            .collect();
+        for bad in [&empty[..], &big[..]] {
+            assert_eq!(echo_reply(bad), None);
+            assert_eq!(decode_frame(bad), None);
+        }
+        assert_eq!(echo_reply(&[]), None);
+        assert!(ECHO_CHANNEL >= CHANNEL_COUNT);
     }
 
     #[test]
