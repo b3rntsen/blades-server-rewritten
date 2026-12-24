@@ -779,7 +779,11 @@ impl MatchInstance {
         for f in self.combat.fighters.iter_mut() {
             f.bot_ai.seen.clear();
         }
-        let rtts = if is_bot_match { rtts[..humans].to_vec() } else { rtts };
+        let rtts = if is_bot_match {
+            rtts[..humans].to_vec()
+        } else {
+            rtts
+        };
         if let Some(line) = super::input_delay::round_log_line(
             &self.combat.game_session_id,
             self.combat.round.saturating_add(1),
@@ -1276,8 +1280,7 @@ impl MatchInstance {
                     // emoter with it off never gets here: dropped above, no echo.)
                     let sender_hides = self.hides_guffaw.get(sender).copied().unwrap_or(false);
                     let opp_hides = self.hides_guffaw.get(opp).copied().unwrap_or(false);
-                    if (sender_hides || opp_hides)
-                        && crate::global_shop::is_guffaw_emote(&emote_id)
+                    if (sender_hides || opp_hides) && crate::global_shop::is_guffaw_emote(&emote_id)
                     {
                         let who = if opp_hides { "opponent" } else { "emoter" };
                         info!(
@@ -1443,8 +1446,9 @@ impl MatchInstance {
 
         // How the round ends on the wire:
         //   - a concession in a round (or before round 1): retail's round end, op79
-        //     RoundEnd → PostRound(14) → a per-recipient op48 (s394 2787931 → 2787936
-        //     → 2787937; s168 1039930 → 1039936 → 1039937);
+        //     RoundEnd → the Match's current state with timeout 0 → PostRound(14) → a
+        //     per-recipient op48 (s394 2787931 → 2787931 → 2787936 → 2787937; s168
+        //     1039930 → 1039936 → 1039937);
         //   - a concession between rounds: op79 RoundEnd + the current Match state
         //     with timeout 0, and NO PostRound or op48 (s127 964544 → 964550, s517
         //     3616820 → 3616825);
@@ -1481,12 +1485,24 @@ impl MatchInstance {
                 self.combat.round,
                 &self.combat.game_session_id,
             );
+            // The round's timer stops first: retail re-sends the Match in its current
+            // state (InRound 13 in both captures) with timeout 0 in the same packet as
+            // the RoundEnd (s394 2787931), then PostRound(14).
+            let stopped = messages::update_match(
+                self.combat.match_net_object_id,
+                self.combat.fighters.len() as u8,
+                self.combat.match_state,
+                0.0,
+                self.combat.round,
+                &self.combat.game_session_id,
+            );
             for slot in 0..self.combat.fighters.len() {
                 if let Some(m) =
                     messages::flow_state(self.combat.flow_controller_id, FlowState::RoundEnd)
                 {
                     out.push((slot, m));
                 }
+                out.push((slot, stopped.clone()));
                 out.push((slot, post_round.clone()));
                 out.push((slot, result_for(slot)));
             }
@@ -2096,7 +2112,9 @@ impl MatchInstance {
         }
         let who: Vec<usize> = self.skip_state_requested.iter().copied().collect();
         self.skip_state_requested.clear();
-        info!("combat FSM: Continue on the victory screen (op57) from slot(s) {who:?} — leaving Victory");
+        info!(
+            "combat FSM: Continue on the victory screen (op57) from slot(s) {who:?} — leaving Victory"
+        );
         true
     }
 
@@ -6448,8 +6466,14 @@ pub(in crate::arena::combat) mod tests {
                 kinds.push("RoundEnd");
             } else if b.len() > 2 && b[1] == 0x35 {
                 let nd = arena_proto::parse_netdata(&b[2..]);
+                let timeout = match nd.props.get(&6) {
+                    Some(arena_proto::NetDataValue::Float(f)) => Some(*f),
+                    _ => None,
+                };
                 if nd.int(1) == Some(54) && nd.int(5) == Some(14) {
                     kinds.push("PostRound");
+                } else if nd.int(1) == Some(54) && nd.int(5) == Some(13) && timeout == Some(0.0) {
+                    kinds.push("Stop13");
                 }
             } else if b.len() > 2
                 && b[1] == 0x36
@@ -6481,8 +6505,8 @@ pub(in crate::arena::combat) mod tests {
         for kinds in [&survivor_kinds, &conceder_kinds] {
             assert_eq!(
                 kinds,
-                &vec!["RoundEnd", "PostRound", "op48"],
-                "retail order: RoundEnd → PostRound(14) → op48"
+                &vec!["RoundEnd", "Stop13", "PostRound", "op48"],
+                "retail order (s394 2787931-2787937): RoundEnd → InRound(13) timeout 0 → PostRound(14) → op48"
             );
         }
 
@@ -6662,7 +6686,11 @@ pub(in crate::arena::combat) mod tests {
         assert_eq!(card.string(11), Some(survivor.as_str()), "WinnerPlayerId");
         assert_eq!(card.string(12), Some(""), "LoserPlayerId is empty");
         assert_eq!(card.int(14), Some(0), "MatchConceded");
-        assert_eq!(card.int(15), Some(24), "DisconnectReason.OtherPlayerTimedOut");
+        assert_eq!(
+            card.int(15),
+            Some(24),
+            "DisconnectReason.OtherPlayerTimedOut"
+        );
     }
 
     /// The control: a concession's card is flagged conceded, names the loser and has
@@ -6707,7 +6735,11 @@ pub(in crate::arena::combat) mod tests {
         let at = t + Duration::from_secs(2);
         let out = m.on_c2s(0, &[0xBE, GameMessageId::ConcedeMatch as u8], at);
         for slot in [0, 1] {
-            assert_eq!(ending_frames(&out, slot), vec!["RoundEnd", "M8/0/2"], "slot {slot}");
+            assert_eq!(
+                ending_frames(&out, slot),
+                vec!["RoundEnd", "M8/0/2"],
+                "slot {slot}"
+            );
         }
         assert_eq!(m.combat.rounds_won, [0, 2]);
         let (ticks, card) = walk_ending(&mut m, at, 1);
@@ -7147,7 +7179,11 @@ pub(in crate::arena::combat) mod tests {
         let inside = E.opens_at_secs + 900;
         // Slot 0 swings (its input is seen); slot 1 never sends a byte.
         let cards = event_cards_with_input(inside, [Some(4), Some(4)], [true, false]);
-        assert_eq!(card_sigil(&cards[&0]), None, "the player facing an idle side");
+        assert_eq!(
+            card_sigil(&cards[&0]),
+            None,
+            "the player facing an idle side"
+        );
         assert_eq!(card_sigil(&cards[&1]), None, "the idle side");
         let cards = event_cards_with_input(inside, [Some(4), Some(4)], [true, true]);
         assert_eq!(card_sigil(&cards[&0]), Some(5));
@@ -8868,7 +8904,11 @@ pub(in crate::arena::combat) mod tests {
         assert!(emote_viewers(&mut m, 0, &guffaw, t0).is_empty());
         assert!(emote_viewers(&mut m, 1, &guffaw, t0).is_empty());
         let heart = crate::global_shop::HEART_EMOTE_TEMPLATE.to_string();
-        assert_eq!(emote_viewers(&mut m, 0, &heart, t0), vec![0, 1], "the Heart is untouched");
+        assert_eq!(
+            emote_viewers(&mut m, 0, &heart, t0),
+            vec![0, 1],
+            "the Heart is untouched"
+        );
     }
 
     /// The #638 kill switch still swallows every Guffaw, the emoter's echo
@@ -9136,9 +9176,17 @@ pub(in crate::arena::combat) mod tests {
             assert_eq!(m.bot_fairplay_lag(), Some(ms(80)));
             assert_eq!(m.combat.bot_latency_compensation(1, 0), ms(0), "replaced");
             let m = live_bot(300, true, true);
-            assert_eq!(m.bot_fairplay_lag(), Some(ms(150)), "capped like the human case");
+            assert_eq!(
+                m.bot_fairplay_lag(),
+                Some(ms(150)),
+                "capped like the human case"
+            );
             let m = live_bot(0, true, true);
-            assert_eq!(m.bot_fairplay_lag(), Some(ms(0)), "unknown RTT holds nothing");
+            assert_eq!(
+                m.bot_fairplay_lag(),
+                Some(ms(0)),
+                "unknown RTT holds nothing"
+            );
         }
 
         /// AI switch off, or fairplay off: exactly today's compensation.
