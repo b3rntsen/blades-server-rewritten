@@ -561,6 +561,16 @@ fn handle_packet(
         return;
     }
 
+    // #871: a peer whose match just reached Finished keeps sending until the
+    // `disconnect_later` drains (or ENet times it out). Name what it sent instead of
+    // logging it as an unknown peer; the registry logs it, capped, and drops it.
+    if registry
+        .note_retired_peer_inbound(&addr, data, std::time::Instant::now())
+        .is_some()
+    {
+        return;
+    }
+
     info!(
         "arena-enet: {addr} {}B from an unknown peer — NOT an op-0x38 handshake \
          (b0={:#04x} b1={:#04x} b12={:#04x} b13={:#04x})",

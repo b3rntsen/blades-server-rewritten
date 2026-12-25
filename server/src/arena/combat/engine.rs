@@ -1004,6 +1004,16 @@ impl MatchInstance {
             .unwrap_or("")
     }
 
+    /// The character uuid of the fighter in `slot` (empty for a starter loadout).
+    /// Used to name the player in the post-match inbound diagnostics (#871).
+    pub fn fighter_character_uuid(&self, slot: usize) -> &str {
+        self.combat
+            .fighters
+            .get(slot)
+            .map(|f| f.loadout.character_uuid.as_str())
+            .unwrap_or("")
+    }
+
     /// Drive the engine on a decrypted inbound c2s `user_data` (`marker ‖
     /// MessageType ‖ body`) from player `sender`.
     ///
