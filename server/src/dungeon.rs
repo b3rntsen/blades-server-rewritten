@@ -3025,6 +3025,21 @@ mod event_run_lifecycle_db {
         .await
     }
 
+    /// When the stored attempt was entered, as epoch seconds. `entered_at` moves only
+    /// when a fresh attempt starts, so it is what tells a new run from a resumed one.
+    async fn attempt_entered_at(conn: &mut AsyncPgConnection, p: &Player) -> i64 {
+        json_of(
+            conn,
+            "SELECT to_jsonb(extract(epoch FROM entered_at)::bigint) AS v FROM event_dungeons \
+             WHERE character_id = $1 AND dungeon_id = $2",
+            p.character,
+            p.template,
+        )
+        .await
+        .and_then(|v| v.as_i64())
+        .expect("an attempt row")
+    }
+
     async fn quest_info(conn: &mut AsyncPgConnection, p: &Player) -> Value {
         json_of(
             conn,
@@ -3316,7 +3331,7 @@ mod event_run_lifecycle_db {
     async fn an_attempt_kept_from_a_previous_window_is_not_resumed() {
         let mut conn = db!();
         let p = seed(&mut conn).await;
-        let first = enter(&mut conn, &p, Some("INSTANCE"))
+        enter(&mut conn, &p, Some("INSTANCE"))
             .await
             .expect("fresh enter");
         mid_run(&mut conn, &p, 1, ENEMY).await;
@@ -3326,12 +3341,13 @@ mod event_run_lifecycle_db {
         // That attempt was entered before the window open at NOW began.
         let window_start =
             event_window_start_at(&world().sd, p.template, NOW).expect("an open window at NOW");
+        let kept_entered_at = window_start - chrono::Duration::days(28);
         diesel::sql_query(
             "UPDATE event_dungeons SET entered_at = $3 WHERE character_id = $1 AND dungeon_id = $2",
         )
         .bind::<diesel::sql_types::Uuid, _>(p.character)
         .bind::<diesel::sql_types::Uuid, _>(p.template)
-        .bind::<diesel::sql_types::Timestamp, _>(window_start - chrono::Duration::days(28))
+        .bind::<diesel::sql_types::Timestamp, _>(kept_entered_at)
         .execute(&mut conn)
         .await
         .unwrap();
@@ -3345,7 +3361,21 @@ mod event_run_lifecycle_db {
             entered.enemy_status.keys().collect::<Vec<_>>()
         );
         assert_eq!(entered.revive_count, 0);
-        assert_ne!(entered.seed, first.seed, "a new run, not the kept one");
+        // A fresh attempt re-dates the row; a resume leaves it alone (the control
+        // below). The seed cannot tell the two apart: since S1 a first enter reports
+        // the quest row's own seed, and only an exit after a COMPLETED run rolls a new
+        // one — the kept run was walked out of unfinished, so its layout seed stands,
+        // as retail's did. What #782 is about, the old run's dead enemies and looted
+        // corpses, is pinned by the enemy-status checks.
+        assert!(
+            attempt_entered_at(&mut conn, &p).await > kept_entered_at.and_utc().timestamp(),
+            "a new run, not the kept one"
+        );
+        assert_eq!(
+            json!(entered.seed),
+            quest_info(&mut conn, &p).await["seed"],
+            "the new run reports the quest's own seed (S1)"
+        );
         let stored = attempt(&mut conn, &p).await.expect("a live attempt");
         assert_eq!(
             stored["dungeonStatus"]["enemyStatus"],
@@ -3366,9 +3396,16 @@ mod event_run_lifecycle_db {
         mid_run(&mut conn, &p, 1, ENEMY).await;
         exit(&mut conn, &p, false).await;
 
+        let entered_at = attempt_entered_at(&mut conn, &p).await;
+
         let resumed = enter(&mut conn, &p, None).await.expect("resumes");
         assert_eq!(resumed.seed, first.seed, "the same run");
         assert_eq!(resumed.enemy_status.len(), 1, "its kill is kept");
+        assert_eq!(
+            attempt_entered_at(&mut conn, &p).await,
+            entered_at,
+            "a resume does not re-date the attempt"
+        );
     }
 
     /// A resume that finds NO live attempt — rows the old exit stranded — starts the
