@@ -413,7 +413,7 @@ mod http_tests {
                 )
                 .await
                 .unwrap();
-        Some((admin_url, schema, conn, global_with_pool(pool)))
+        Some((admin_url, schema, conn, global_with_pool(pool.into())))
     }
 
     async fn teardown(admin_url: &str, schema: &str, conn: AsyncPgConnection) {

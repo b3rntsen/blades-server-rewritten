@@ -55,6 +55,11 @@ pub struct Session {
     /// recorded it when the client proved it could sign in with it, so a later
     /// request cannot name some other device in its body.
     pub device_id: Option<String>,
+    /// A new-app (client6) session: seen with [`crate::realm::NEW_APP_HEADER`]
+    /// at least once. Sticky for the life of the session and copied by a token
+    /// refresh, so a request that omits the header still plays in the new world
+    /// ([`crate::realm`]). Persisted in `sessions.realm` so a restart keeps it.
+    pub new_app: std::sync::atomic::AtomicBool,
 }
 
 /// The rms WebSocket is not a stable pipe: the client reconnects it roughly once a
@@ -131,6 +136,7 @@ impl Session {
             client_gear_ratings: Default::default(),
             rms_feed: Default::default(),
             device_id: None,
+            new_app: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -148,7 +154,18 @@ impl Session {
         let mut next = Session::new(self.user_id, self.secret_user_id, ttl);
         next.authenticated_at_unix = self.authenticated_at_unix;
         next.device_id = self.device_id.clone();
+        next.new_app = std::sync::atomic::AtomicBool::new(self.is_new_app());
         Some(next)
+    }
+
+    /// Mark this session as a new-app session. Returns true the first time, so
+    /// the caller persists the mark once.
+    pub fn mark_new_app(&self) -> bool {
+        !self.new_app.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn is_new_app(&self) -> bool {
+        self.new_app.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Record the device key this session was established from. See
@@ -926,6 +943,8 @@ struct SessionRow {
     authenticated_at_secs: i64,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
     device_id: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    realm: Option<String>,
 }
 
 /// Reads `sessions.device_id` through `to_jsonb` rather than by column name, so
@@ -933,7 +952,7 @@ struct SessionRow {
 /// (migration 2026-11-23). Naming the column would turn "migration not applied
 /// yet" into "no persisted session loads", which logs every player out; this
 /// way the worst case is a restored session that cannot move a device binding.
-pub(crate) const LOAD_SESSION_SQL: &str = "SELECT s.user_id, s.secret_user_id, s.extra_secret,      CAST(EXTRACT(epoch FROM s.expires_at) AS BIGINT) AS expires_at_secs,      to_jsonb(s)->>'device_id' AS device_id,      CAST(EXTRACT(epoch FROM s.authenticated_at) AS BIGINT) AS authenticated_at_secs      FROM sessions s WHERE s.session_id = $1 AND s.expires_at > now()";
+pub(crate) const LOAD_SESSION_SQL: &str = "SELECT s.user_id, s.secret_user_id, s.extra_secret,      CAST(EXTRACT(epoch FROM s.expires_at) AS BIGINT) AS expires_at_secs,      to_jsonb(s)->>'device_id' AS device_id,      to_jsonb(s)->>'realm' AS realm,      CAST(EXTRACT(epoch FROM s.authenticated_at) AS BIGINT) AS authenticated_at_secs      FROM sessions s WHERE s.session_id = $1 AND s.expires_at > now()";
 
 /// Persist a freshly-created session so it survives an arena-server restart (the
 /// `sessions` migration). Best-effort: a DB hiccup must NOT fail login — the session
@@ -1020,7 +1039,26 @@ async fn load_persisted_session(db: &DbPool, session_id: Uuid) -> Option<Session
         client_gear_ratings: Default::default(),
         rms_feed: Default::default(),
         device_id: row.device_id.filter(|d| !d.is_empty()),
+        new_app: std::sync::atomic::AtomicBool::new(row.realm.as_deref() == Some("new_app")),
     })
+}
+
+/// Remember in `sessions.realm` that this is a new-app session, so a restart
+/// does not turn it back into a real-world one. Best-effort; a database
+/// without the column (migration 2026-12-25 not applied) only loses the
+/// restart survival, and client6 re-marks the session on its next request.
+pub async fn persist_session_realm(db: &DbPool, session_id: Uuid) {
+    use diesel_async::RunQueryDsl;
+    let Ok(mut conn) = db.get_in(crate::realm::Realm::Real).await else {
+        return;
+    };
+    if let Err(e) = diesel::sql_query("UPDATE sessions SET realm = 'new_app' WHERE session_id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(session_id)
+        .execute(&mut conn)
+        .await
+    {
+        log::warn!("sessions: could not record the new-app realm: {e}");
+    }
 }
 
 #[derive(Serialize)]

@@ -4732,6 +4732,7 @@ mod device_identity_tests {
             .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(url))
             .await
             .unwrap();
+        let db_pool: crate::DbPool = db_pool.into();
         let null = serde_json::Value::Null;
         let global = Arc::new(ServerGlobal {
             db_pool: db_pool.clone(),

@@ -191,7 +191,7 @@ pub fn note(pool: &DbPool, user: Uuid, areas: i32) {
     };
     let Some(bits) = write else { return };
     let pool = pool.clone();
-    tokio::spawn(async move {
+    crate::realm::spawn(async move {
         let result = async {
             let mut conn = pool.get().await.map_err(|e| e.to_string())?;
             diesel::sql_query(UPSERT_SQL)

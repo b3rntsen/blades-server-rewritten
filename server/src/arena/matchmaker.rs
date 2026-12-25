@@ -274,6 +274,10 @@ pub fn trusted_client_ip(req: &actix_web::HttpRequest) -> Option<IpAddr> {
 }
 
 pub struct TicketRequest {
+    /// The data world this player queued from ([`crate::realm`]). Tickets of
+    /// different worlds are never paired with each other, and a match is
+    /// loaded from and persisted to its tickets' world.
+    pub realm: crate::realm::Realm,
     pub ticket_id: Uuid,
     pub user_id: Uuid,
     /// The character this player is queueing AS.
@@ -4694,6 +4698,14 @@ async fn matchmaker_loop(
             // ticket's `since` is the cooldown's end, in the future).
             // An AI-only ticket (left over from a deploy drain) has nobody to wait for,
             // and is nobody a human may wait for.
+            // Nor a ticket of the other data world ([`crate::realm`]): pairing never
+            // crosses worlds, so counting it would send a Fight-AI-off ticket to last
+            // call on every pass with nobody to pair — a busy loop.
+            let oldest_realm = waiting
+                .iter()
+                .find(|(t, _)| t.ticket_id == tid)
+                .map(|(t, _)| t.realm)
+                .unwrap_or_default();
             let oldest_ai_only = oldest_user.is_some_and(|u| is_ai_only_user(&config, u));
             let waiting_others = if oldest_ai_only {
                 0
@@ -4702,7 +4714,10 @@ async fn matchmaker_loop(
                     .into_iter()
                     .map(|i| &waiting[i])
                     .filter(|(t, s)| {
-                        t.ticket_id != tid && Some(t.user_id) != oldest_user && *s <= now
+                        t.ticket_id != tid
+                            && Some(t.user_id) != oldest_user
+                            && t.realm == oldest_realm
+                            && *s <= now
                     })
                     .count()
             };
@@ -4839,7 +4854,11 @@ async fn matchmaker_loop(
                 }
                 waiting = live_tickets;
 
-                let humans = humans_in_queue(&config, &waiting);
+                // Last call stays inside the lone ticket's data world.
+                let humans: Vec<usize> = humans_in_queue(&config, &waiting)
+                    .into_iter()
+                    .filter(|&i| waiting[i].0.realm == lone.realm)
+                    .collect();
                 let shape: Vec<(Option<Skill>, Instant, Uuid)> = humans
                     .iter()
                     .map(|&i| (waiting[i].0.skill, waiting[i].1, waiting[i].0.user_id))
@@ -5026,7 +5045,11 @@ async fn matchmaker_loop(
         if hold.is_none() && !ai_only {
             arrivals.push((req.user_id, Instant::now()));
         }
-        record_match_queued(&db, req.ticket_id, req.user_id).await;
+        crate::realm::scope(
+            req.realm,
+            record_match_queued(&db, req.ticket_id, req.user_id),
+        )
+        .await;
         if let Some(cap) = req.quick_ai.filter(|_| req.fights_ai) {
             info!(
                 "matchmaker: ticket {} — AI opponent after a short wait is on: a human if one \
@@ -5297,7 +5320,44 @@ async fn run_pairing_round(
 }
 
 /// [`run_pairing_round`] over a queue holding only tickets that may meet a human.
+///
+/// One round per data world ([`crate::realm`]): a new-app ticket is only ever
+/// paired with another new-app ticket, a real one with a real one.
 async fn pair_humans(
+    waiting: &mut Vec<(TicketRequest, Instant)>,
+    registry: &MatchRegistry,
+    config: &ArenaConfig,
+    db: &Option<DbPool>,
+    active_tickets: &ActiveTickets,
+    match_users: &mut std::collections::HashMap<Uuid, Vec<Uuid>>,
+    now: Instant,
+) -> Vec<Uuid> {
+    let (new_app, real): (Vec<_>, Vec<_>) = std::mem::take(waiting)
+        .into_iter()
+        .partition(|(t, _)| t.realm.is_new_app());
+    let mut paired = Vec::new();
+    for mut group in [real, new_app] {
+        if group.len() >= 2 {
+            paired.extend(
+                pair_humans_in_one_realm(
+                    &mut group,
+                    registry,
+                    config,
+                    db,
+                    active_tickets,
+                    match_users,
+                    now,
+                )
+                .await,
+            );
+        }
+        waiting.extend(group);
+    }
+    paired
+}
+
+/// [`pair_humans`] over tickets of ONE data world.
+async fn pair_humans_in_one_realm(
     waiting: &mut Vec<(TicketRequest, Instant)>,
     registry: &MatchRegistry,
     config: &ArenaConfig,
@@ -5365,6 +5425,12 @@ async fn resolve(
 ) -> Option<Uuid> {
     let game_session_id = Uuid::new_v4();
     let paired = tickets.len() >= 2;
+    // The match's data world: its tickets' ([`crate::realm`]). Pairing never
+    // mixes worlds, so every ticket agrees; the players' characters are read
+    // from it and the result is written back to it. A bot is a copy drawn from
+    // the real roster either way and is never written to.
+    let realm = tickets.first().map(|t| t.realm).unwrap_or_default();
+    debug_assert!(tickets.iter().all(|t| t.realm == realm));
     // #580: `cups_rule` resolved for the active season, so a season's rule is
     // what its matches pay.
     let ranking_config = match db {
@@ -5391,7 +5457,7 @@ async fn resolve(
     for t in tickets {
         let mut lo = match tokio::time::timeout(
             std::time::Duration::from_millis(1500),
-            load_loadout(db, t.user_id, t.character_id),
+            crate::realm::scope(t.realm, load_loadout(db, t.user_id, t.character_id)),
         )
         .await
         {
@@ -5675,7 +5741,11 @@ async fn resolve(
         .map(|ticket| ticket.expected_udp_ip)
         .collect();
     let h2h_pair_matches_today = if paired && bots == 0 && loadouts.len() >= 2 {
-        pair_daily_h2h_count(db, &loadouts[0].character_uuid, &loadouts[1].character_uuid).await
+        crate::realm::scope(
+            realm,
+            pair_daily_h2h_count(db, &loadouts[0].character_uuid, &loadouts[1].character_uuid),
+        )
+        .await
     } else {
         0
     };
@@ -5688,7 +5758,7 @@ async fn resolve(
         for (slot, t) in tickets.iter().enumerate() {
             hides_guffaw[slot] = tokio::time::timeout(
                 Duration::from_millis(1500),
-                crate::arena::hide_guffaw::hides_guffaw(db, t.user_id),
+                crate::realm::scope(t.realm, crate::arena::hide_guffaw::hides_guffaw(db, t.user_id)),
             )
             .await
             // A timed-out read falls back to the default, which is hidden.
@@ -5713,6 +5783,7 @@ async fn resolve(
         MatchRankingContext {
             config: ranking_config,
             h2h_pair_matches_today,
+            realm,
         },
     ) {
         // Lost a race for the last slot (the loop's full gate normally holds tickets
@@ -5741,9 +5812,10 @@ async fn resolve(
     registry.set_slot_hides_guffaw(game_session_id, &hides_guffaw);
     registry.set_fairplay(game_session_id, fairplay);
     info!(
-        "matchmaker: resolved {} ({} player(s), gsid {game_session_id}) — clients dial {}:{}",
+        "matchmaker: resolved {} ({} player(s), gsid {game_session_id}, world {}) — clients dial {}:{}",
         if paired { "PAIR" } else { "solo/bot" },
         tickets.len(),
+        realm.as_str(),
         config.advertise_host,
         config.udp_port
     );
@@ -5771,7 +5843,11 @@ async fn resolve(
             );
         }
         // Record the resolution so the web /arena page can show "matched".
-        record_match_resolved(db, t.ticket_id, game_session_id, paired).await;
+        crate::realm::scope(
+            t.realm,
+            record_match_resolved(db, t.ticket_id, game_session_id, paired),
+        )
+        .await;
     }
     Some(game_session_id)
 }
@@ -6043,6 +6119,9 @@ pub async fn create_match(
         .arena
         .matchmaker_tx
         .send(MatchmakerCommand::Enqueue(TicketRequest {
+            // The request's realm (the middleware set it): a new-app session
+            // queues in the new world's pool.
+            realm: crate::realm::current(),
             ticket_id,
             user_id: session.session.user_id,
             character_id,
@@ -6368,6 +6447,7 @@ mod tests {
         let (rms_a, mut recv_a) = unbounded_channel();
         let (rms_b, mut recv_b) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -6381,6 +6461,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -6478,6 +6559,7 @@ mod tests {
         let (rms_a, mut recv_a) = unbounded_channel();
         let (rms_b, mut recv_b) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: tid_a,
@@ -6491,6 +6573,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: tid_b,
@@ -6596,6 +6679,7 @@ mod tests {
         let (rms, mut recv) = unbounded_channel();
         let ticket_id = Uuid::new_v4();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id,
@@ -6688,6 +6772,7 @@ mod tests {
         let (rms_a, recv_a) = unbounded_channel();
         drop(recv_a);
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -6769,6 +6854,7 @@ mod tests {
         let (rms_b, mut recv_b) = unbounded_channel();
 
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -6788,6 +6874,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(800)).await;
 
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -6879,6 +6966,7 @@ mod tests {
 
         let (rms_a, _keep_a) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -6901,6 +6989,7 @@ mod tests {
 
         let (rms_b, mut recv_b) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -6981,6 +7070,7 @@ mod tests {
         let uid = Uuid::new_v4();
         let (rms, mut recv) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: tid,
@@ -7060,6 +7150,7 @@ mod tests {
         let ticket_id = Uuid::new_v4();
         let (rms, mut recv) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id,
@@ -7143,6 +7234,7 @@ mod tests {
         let ticket_id = Uuid::new_v4();
         let (rms, mut recv) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id,
@@ -7248,6 +7340,7 @@ mod tests {
         let (rms_a, mut recv_a) = unbounded_channel();
         let (rms_dup, mut recv_dup) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: first_ticket,
@@ -7261,6 +7354,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: duplicate_ticket,
@@ -7442,6 +7536,7 @@ mod tests {
         let uid = Uuid::new_v4();
         let (rms, mut recv) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: tid,
@@ -7520,6 +7615,7 @@ mod tests {
         let ticket_id = Uuid::new_v4();
         let (rms, mut recv) = unbounded_channel();
         let tickets = vec![TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id,
@@ -8156,6 +8252,7 @@ mod no_show_375 {
 
         let a = between_sockets().await;
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: false,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -8173,6 +8270,7 @@ mod no_show_375 {
         let (rms_b, mut recv_b) = unbounded_channel();
         let ticket_b = Uuid::new_v4();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: false,
             expected_udp_ip: None,
             ticket_id: ticket_b,
@@ -8624,6 +8722,7 @@ mod pre_fight_quits_496 {
         let (tx, rx) = unbounded_channel();
         (
             TicketRequest {
+                realm: crate::realm::Realm::Real,
                 via_vpn: false,
                 expected_udp_ip: None,
                 ticket_id: Uuid::new_v4(),
@@ -8894,6 +8993,7 @@ mod humans_first_tests {
         let (tx, rx) = unbounded_channel();
         (
             TicketRequest {
+                realm: crate::realm::Realm::Real,
                 via_vpn: false,
                 expected_udp_ip: None,
                 ticket_id: Uuid::new_v4(),
@@ -9548,6 +9648,7 @@ mod fight_ai_off_tests {
         let (tx, rx) = unbounded_channel();
         (
             TicketRequest {
+                realm: crate::realm::Realm::Real,
                 ticket_id: Uuid::new_v4(),
                 user_id: Uuid::new_v4(),
                 character_id: None,
@@ -9810,6 +9911,7 @@ mod ai_only_tests {
     ) -> (TicketRequest, UnboundedReceiver<MatchmakingMessage>) {
         let (tx, rx) = unbounded_channel();
         let t = TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id: Uuid::new_v4(),
@@ -10010,6 +10112,7 @@ mod arena_full_tests {
         let ticket_id = Uuid::new_v4();
         let (rms, recv) = unbounded_channel();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
+            realm: crate::realm::Realm::Real,
             via_vpn: true,
             expected_udp_ip: None,
             ticket_id,
@@ -10223,6 +10326,7 @@ mod quick_ai_tests {
         let (tx, rx) = unbounded_channel();
         (
             TicketRequest {
+                realm: crate::realm::Realm::Real,
                 ticket_id: Uuid::new_v4(),
                 user_id: Uuid::new_v4(),
                 character_id: None,
@@ -10423,5 +10527,145 @@ mod quick_ai_tests {
             bot.display_name
         );
         assert!(is_bot_loadout(&bot));
+    }
+}
+
+/// The new-app world ([`crate::realm`]): a new-app ticket never meets a real one.
+#[cfg(test)]
+mod realm_separation_tests {
+    use super::*;
+    use crate::realm::Realm;
+
+    fn cfg() -> ArenaConfig {
+        ArenaConfig {
+            public_advertise_host: None,
+            advertise_host: "127.0.0.1".into(),
+            udp_port: 7777,
+            max_concurrent_matches: 4,
+            max_queued_players: 64,
+            full_grace_secs: 15,
+            // Long: within the test window nobody is handed a bot, so the only
+            // way a ticket resolves is by being paired.
+            solo_fallback_secs: 600,
+            debug_ghost_user_id: None,
+            bot_user_ids: Vec::new(),
+            immediate_bot_users: Vec::new(),
+            ai_only_users: Vec::new(),
+            busy_fallback_secs: 600,
+            recent_fallback_secs: 600,
+            recent_window_secs: 300,
+            bot_delay_min_secs: 0,
+            bot_delay_max_secs: 0,
+            prefight_cancel_cooldown_secs: 0,
+            humans_first_cooldown_secs: 0,
+            humans_first_max_wait_secs: 0,
+            humans_first_active_cooldown_secs: 0,
+            humans_first_active_max_wait_secs: 0,
+            active_min_h2h: 0,
+            active_window_days: 28,
+            reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
+        }
+    }
+
+    fn ticket(realm: Realm, rms: UnboundedSender<MatchmakingMessage>) -> TicketRequest {
+        TicketRequest {
+            realm,
+            via_vpn: true,
+            expected_udp_ip: None,
+            ticket_id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            character_id: None,
+            rms: RmsHandle::Direct(rms),
+            active: false,
+            skill: None,
+            fights_ai: true,
+            quick_ai: None,
+        }
+    }
+
+    /// Did the pair get RESOLVED within the window? DB-less, a pairing ends in
+    /// `Failed` (the paired-match appearance guard: both starter loadouts have an
+    /// empty character UUID), so a `Failed` — or a `Succeeded` — means "paired".
+    async fn resolved_within(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<MatchmakingMessage>,
+        within: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(MatchmakingMessage::Failed { .. }))
+                | Ok(Some(MatchmakingMessage::Succeeded { .. })) => return true,
+                Ok(Some(_)) => continue,
+                _ => return false,
+            }
+        }
+    }
+
+    async fn two_tickets(a: Realm, b: Realm) -> (bool, bool) {
+        let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
+        tokio::spawn(matchmaker_loop(
+            rx,
+            cfg(),
+            MatchRegistry::new(4),
+            Arc::new(ActiveTickets::default()),
+            None,
+        ));
+        let (rms_a, mut recv_a) = unbounded_channel();
+        let (rms_b, mut recv_b) = unbounded_channel();
+        tx.send(MatchmakerCommand::Enqueue(ticket(a, rms_a))).unwrap();
+        tx.send(MatchmakerCommand::Enqueue(ticket(b, rms_b))).unwrap();
+        let window = Duration::from_millis(1500);
+        let ra = resolved_within(&mut recv_a, window).await;
+        let rb = resolved_within(&mut recv_b, window).await;
+        (ra, rb)
+    }
+
+    #[tokio::test]
+    async fn two_real_tickets_are_paired_the_control() {
+        assert_eq!(two_tickets(Realm::Real, Realm::Real).await, (true, true));
+    }
+
+    #[tokio::test]
+    async fn two_new_app_tickets_are_paired_with_each_other() {
+        assert_eq!(two_tickets(Realm::NewApp, Realm::NewApp).await, (true, true));
+    }
+
+    #[tokio::test]
+    async fn a_new_app_ticket_is_never_paired_with_a_real_one() {
+        assert_eq!(
+            two_tickets(Realm::NewApp, Realm::Real).await,
+            (false, false),
+            "both keep waiting: the pools are separate"
+        );
+    }
+
+    /// Last call (the fallback deadline drops the bracket and takes ANY waiting
+    /// human before an AI) must stay inside the lone ticket's world too.
+    #[tokio::test]
+    async fn last_call_does_not_cross_worlds() {
+        let mut c = cfg();
+        c.solo_fallback_secs = 1;
+        c.busy_fallback_secs = 1;
+        c.recent_fallback_secs = 1;
+        // Fight AI off on both, so the only thing last call can do is pair.
+        let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
+        tokio::spawn(matchmaker_loop(
+            rx,
+            c,
+            MatchRegistry::new(4),
+            Arc::new(ActiveTickets::default()),
+            None,
+        ));
+        let (rms_a, mut recv_a) = unbounded_channel();
+        let (rms_b, mut recv_b) = unbounded_channel();
+        let mut a = ticket(Realm::NewApp, rms_a);
+        let mut b = ticket(Realm::Real, rms_b);
+        a.fights_ai = false;
+        b.fights_ai = false;
+        tx.send(MatchmakerCommand::Enqueue(a)).unwrap();
+        tx.send(MatchmakerCommand::Enqueue(b)).unwrap();
+        let window = Duration::from_millis(3500);
+        assert!(!resolved_within(&mut recv_a, window).await);
+        assert!(!resolved_within(&mut recv_b, Duration::from_millis(200)).await);
     }
 }

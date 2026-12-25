@@ -3091,6 +3091,7 @@ impl MatchInstance {
                                 .map(|id| (id, u64::from(*n)))
                         })
                         .collect(),
+                    realm: self.ranking.realm,
                 });
             }
         }
@@ -8196,9 +8197,44 @@ pub(in crate::arena::combat) mod tests {
             crate::arena::ranking::MatchRankingContext {
                 config: crate::arena::ranking::RankingConfig::default(),
                 h2h_pair_matches_today: 3,
+                realm: crate::realm::Realm::Real,
             },
         );
         assert_eq!(got, 0);
+    }
+
+    /// The new-app world: a match the matchmaker resolved in the new world hands
+    /// the economy writer outcomes stamped with that world, so they are persisted
+    /// onto the player's copy (`arena_economy::install` scopes the write). The
+    /// control: the same match in the real world is stamped real.
+    #[test]
+    fn a_new_app_match_records_its_result_in_the_new_world() {
+        const HUMAN: &str = "38c987fd-c42b-4ea6-b869-c8d4c03055f9";
+        for realm in [crate::realm::Realm::NewApp, crate::realm::Realm::Real] {
+            crate::arena::arena_economy::TEST_RECORDED.with(|r| r.borrow_mut().clear());
+            human_post_trophies_after_match(
+                opponent_loadout("Meryl Andra", Some(455)),
+                2,
+                588,
+                true,
+                crate::arena::ranking::MatchRankingContext {
+                    realm,
+                    ..Default::default()
+                },
+            );
+            let recorded = crate::arena::arena_economy::TEST_RECORDED
+                .with(|r| r.borrow().clone());
+            let human: Vec<_> = recorded
+                .iter()
+                .filter(|o| o.character_id.to_string() == HUMAN)
+                .collect();
+            assert_eq!(human.len(), 1, "{realm:?}: one outcome for the human");
+            assert_eq!(human[0].realm, realm);
+            assert!(
+                recorded.iter().all(|o| o.realm == realm),
+                "{realm:?}: every side of the match is written to the same world"
+            );
+        }
     }
 
     /// Ranking v2 default: bot matches use the fixed AI award, so the copied

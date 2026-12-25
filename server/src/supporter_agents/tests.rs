@@ -101,6 +101,7 @@ async fn globals() -> Option<Arc<ServerGlobal>> {
         .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(url))
         .await
         .ok()?;
+    let db_pool: crate::DbPool = db_pool.into();
     let null = Value::Null;
     let mut static_data = StaticData::default();
     let mut grant = RewardGrant::default();

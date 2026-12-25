@@ -489,7 +489,7 @@ mod tests {
             .build_unchecked(mgr);
         let start = std::time::Instant::now();
         assert_eq!(
-            fairplay_switches(&Some(pool)).await,
+            fairplay_switches(&Some(pool.into())).await,
             FairplaySwitches::default()
         );
         assert!(FairplaySwitches::default().enabled && FairplaySwitches::default().ai_enabled);

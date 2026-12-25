@@ -59,7 +59,7 @@ pub(crate) fn unconnected_global() -> Arc<ServerGlobal> {
     let manager = diesel_async::pooled_connection::AsyncDieselConnectionManager::<
         diesel_async::AsyncPgConnection,
     >::new("postgres://unused.invalid/none");
-    global_with_pool(bb8::Pool::builder().max_size(1).build_unchecked(manager))
+    global_with_pool(bb8::Pool::builder().max_size(1).build_unchecked(manager).into())
 }
 
 const C: &str =
@@ -242,7 +242,7 @@ pub(crate) mod set_avatar_ownership {
             .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(url))
             .await
             .unwrap();
-        let global = global_with_pool(pool);
+        let global = global_with_pool(pool.into());
 
         let me = add_user(&mut conn).await;
         let other = add_user(&mut conn).await;

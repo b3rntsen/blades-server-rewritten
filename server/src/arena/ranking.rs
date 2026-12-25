@@ -695,6 +695,9 @@ pub fn invalidate_cache() {
 pub struct MatchRankingContext {
     pub config: RankingConfig,
     pub h2h_pair_matches_today: usize,
+    /// The data world the match is fought in ([`crate::realm`]); its results are
+    /// written there.
+    pub realm: crate::realm::Realm,
 }
 
 impl Default for MatchRankingContext {
@@ -702,6 +705,7 @@ impl Default for MatchRankingContext {
         Self {
             config: RankingConfig::default(),
             h2h_pair_matches_today: 0,
+            realm: crate::realm::Realm::Real,
         }
     }
 }
@@ -2201,7 +2205,8 @@ mod tests {
             .connection_timeout(Duration::from_secs(30))
             .build_unchecked(AsyncDieselConnectionManager::<
                 diesel_async::AsyncPgConnection,
-            >::new("postgres://nobody@127.0.0.1:1/none"));
+            >::new("postgres://nobody@127.0.0.1:1/none"))
+            .into();
         *SEASON_CACHE.lock().unwrap() = Some(CachedSeason {
             fetched_at: Instant::now() - CACHE_TTL - Duration::from_secs(1),
             number: Some(3),
