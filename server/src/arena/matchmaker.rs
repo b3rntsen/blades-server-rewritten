@@ -5978,15 +5978,17 @@ pub async fn create_match(
         // ever follow (#375).
         let registry = &app_state.arena.registry;
         let now = Instant::now();
+        // Forced: the repeat itself says the client did not act on the frame, even
+        // when it went to this very socket (board item 38).
         if session
             .session
-            .replay_pending_match(None, |p| {
+            .resend_pending_match(|p| {
                 p.ticket_id == ticket_id && match_still_wants(p, registry, now)
             })
             .await
         {
             info!(
-                "matchmaker: repeated create for matched ticket {ticket_id} (user {}) — replayed MatchmakingSucceeded",
+                "matchmaker: repeated create for matched ticket {ticket_id} (user {}) — replayed MatchmakingSucceeded (forced resend)",
                 session.session.user_id
             );
         }
@@ -8282,7 +8284,8 @@ mod no_show_375 {
         );
         assert!(rx.try_recv().is_ok(), "delivered live");
 
-        // A repeated create on the same socket: it already has this frame.
+        // The plain replay (what a socket opening does) never re-sends onto the socket
+        // that already had the frame; only a repeated create forces that.
         let now = Instant::now();
         assert!(
             !s.replay_pending_match(None, |p| p.ticket_id == ticket
@@ -8304,6 +8307,108 @@ mod no_show_375 {
         );
         assert!(new_rx.try_recv().is_err());
         drop(new_tx);
+    }
+
+    /// What `create_match` does for a repeated create on a live ticket.
+    async fn repeated_create(
+        s: &Session,
+        registry: &MatchRegistry,
+        ticket: Uuid,
+        now: Instant,
+    ) -> bool {
+        s.resend_pending_match(|p| p.ticket_id == ticket && match_still_wants(p, registry, now))
+            .await
+    }
+
+    /// A live socket that has already been sent `Succeeded` for `ticket`.
+    async fn matched_on_live_socket(
+        registry: &MatchRegistry,
+    ) -> (
+        Arc<Session>,
+        Uuid,
+        Uuid,
+        tokio::sync::mpsc::UnboundedReceiver<MatchmakingMessage>,
+    ) {
+        let gsid = two_slot_match(registry);
+        let s = session();
+        let (live, mut rx) = unbounded_channel();
+        s.set_matchmaking_ws(live).await;
+        let ticket = Uuid::new_v4();
+        assert!(
+            RmsHandle::Session(s.clone())
+                .send_succeeded(succeeded(ticket, gsid, "psess-eugene"))
+                .await
+                .is_ok()
+        );
+        assert!(rx.try_recv().is_ok(), "delivered live");
+        (s, ticket, gsid, rx)
+    }
+
+    /// Board item 38: a client that re-creates on the SAME socket never acted on the
+    /// `Succeeded` it was sent there. The repeat gets it again, so it dials instead of
+    /// sitting on a bare QUEUED until the 30 s deadline.
+    #[tokio::test]
+    async fn a_repeated_create_on_the_same_socket_resends_succeeded() {
+        let registry = MatchRegistry::new(4);
+        let (s, ticket, gsid, mut rx) = matched_on_live_socket(&registry).await;
+        let now = Instant::now();
+        assert!(repeated_create(&s, &registry, ticket, now).await);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatchmakingMessage::Succeeded { ticket_id, game_session_id, .. })
+                if ticket_id == ticket && game_session_id == gsid
+        ));
+        // Every repeat asks again, and is answered again while the match waits.
+        assert!(repeated_create(&s, &registry, ticket, now).await);
+        assert!(rx.try_recv().is_ok());
+        // A repeat for some other ticket gets nothing.
+        assert!(!repeated_create(&s, &registry, Uuid::new_v4(), now).await);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Once this player has connected, the match no longer waits for them: nothing.
+    #[tokio::test]
+    async fn a_repeated_create_after_the_match_is_claimed_sends_nothing() {
+        let registry = MatchRegistry::new(4);
+        let (s, ticket, _gsid, mut rx) = matched_on_live_socket(&registry).await;
+        let peer: std::net::SocketAddr = "174.196.197.55:2997".parse().unwrap();
+        assert!(registry.admit(peer, "psess-eugene", &[9u8; 32]).is_some());
+        assert!(!repeated_create(&s, &registry, ticket, Instant::now()).await);
+        assert!(rx.try_recv().is_err());
+        assert!(s.pending_match().is_none(), "a spent match is forgotten");
+    }
+
+    /// A match the sweep has reclaimed is gone: nothing.
+    #[tokio::test]
+    async fn a_repeated_create_after_the_match_is_reclaimed_sends_nothing() {
+        let registry = MatchRegistry::new(4);
+        let (s, ticket, _gsid, mut rx) = matched_on_live_socket(&registry).await;
+        let later = Instant::now()
+            + crate::arena::match_registry::CONNECT_DEADLINE
+            + StdDuration::from_secs(1);
+        let _ = registry.sweep_expired(later);
+        assert!(!repeated_create(&s, &registry, ticket, Instant::now()).await);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Past the replay cutoff a resend could only produce a dial after the sweep: nothing.
+    #[tokio::test]
+    async fn a_repeated_create_past_the_replay_cutoff_sends_nothing() {
+        let registry = MatchRegistry::new(4);
+        let (s, ticket, _gsid, mut rx) = matched_on_live_socket(&registry).await;
+        let late = Instant::now() + REPLAY_CUTOFF + StdDuration::from_secs(1);
+        assert!(!repeated_create(&s, &registry, ticket, late).await);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// An abandoned match awaits nobody: nothing.
+    #[tokio::test]
+    async fn a_repeated_create_after_the_match_is_abandoned_sends_nothing() {
+        let registry = MatchRegistry::new(4);
+        let (s, ticket, gsid, mut rx) = matched_on_live_socket(&registry).await;
+        assert!(registry.abandon_unfilled(gsid));
+        assert!(!repeated_create(&s, &registry, ticket, Instant::now()).await);
+        assert!(rx.try_recv().is_err());
     }
 
     /// Review follow-up 1: a connected peer whose slot is still unknown may be this
