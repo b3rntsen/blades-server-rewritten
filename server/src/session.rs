@@ -282,7 +282,8 @@ impl Session {
     /// [`replay_pending_match`](Self::replay_pending_match) registers a new socket
     /// under, so the two serialize: either this writes to the old socket and the new
     /// one replays, or the new socket is registered first and this writes to it and
-    /// nothing replays. Never both onto one socket, never neither.
+    /// nothing replays. Never both onto one socket, never neither. (A repeated
+    /// `matches/create` re-sends on purpose: [`resend_pending_match`](Self::resend_pending_match).)
     pub async fn send_matchmaking(&self, message: MatchmakingMessage) -> Result<(), ()> {
         let slot = self.matchmaking_ws.lock().await;
         let tx = slot.clone();
@@ -296,12 +297,42 @@ impl Session {
     /// Replay the remembered `Succeeded` onto a socket that has not had it yet.
     ///
     /// `new_socket`: register this sender as the live socket first (a freshly opened
-    /// rms socket) — or `None` to target the socket already registered (a repeated
-    /// `matches/create`). `still_wanted` decides whether the match still needs this
-    /// player; an unwanted one is forgotten. Returns whether a frame was sent.
+    /// rms socket) — or `None` to target the socket already registered. `still_wanted`
+    /// decides whether the match still needs this player; an unwanted one is
+    /// forgotten. Returns whether a frame was sent.
     pub async fn replay_pending_match(
         &self,
         new_socket: Option<UnboundedSender<MatchmakingMessage>>,
+        still_wanted: impl FnOnce(&PendingMatch) -> bool,
+    ) -> bool {
+        self.replay_pending_match_inner(new_socket, false, still_wanted)
+            .await
+    }
+
+    /// Re-send the remembered `Succeeded` to the socket registered now, EVEN IF that
+    /// socket already had it — for a repeated `matches/create`, which is the client
+    /// saying it never acted on the frame (board item 38: a client that re-creates on
+    /// the same socket was left with a bare QUEUED and never dialled ENet; the match
+    /// died at `CONNECT_DEADLINE` with DisconnectReason 6).
+    ///
+    /// Safe for the client: `PvpClient.ProcessMatchmakingEvent` ignores a frame whose
+    /// ticketId is not its current ticket, and acts on a `Succeeded` only in
+    /// `PvpState.FindingMatch` / `FindMatchCancelled`; the first one it handles calls
+    /// `Connect`, which fires `PvpStateTrigger.Connecting`, so a second copy that lands
+    /// after the first was handled is dropped. `still_wanted` gates it the same way as
+    /// a replay. Returns whether a frame was sent.
+    pub async fn resend_pending_match(
+        &self,
+        still_wanted: impl FnOnce(&PendingMatch) -> bool,
+    ) -> bool {
+        self.replay_pending_match_inner(None, true, still_wanted)
+            .await
+    }
+
+    async fn replay_pending_match_inner(
+        &self,
+        new_socket: Option<UnboundedSender<MatchmakingMessage>>,
+        force: bool,
         still_wanted: impl FnOnce(&PendingMatch) -> bool,
     ) -> bool {
         let mut slot = self.matchmaking_ws.lock().await;
@@ -320,10 +351,11 @@ impl Session {
         let Some(pending) = feed.pending.as_mut() else {
             return false;
         };
-        if pending
-            .sent_on
-            .as_ref()
-            .is_some_and(|sent| sent.same_channel(&target))
+        if !force
+            && pending
+                .sent_on
+                .as_ref()
+                .is_some_and(|sent| sent.same_channel(&target))
         {
             return false;
         }
