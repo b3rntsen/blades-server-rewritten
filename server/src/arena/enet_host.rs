@@ -553,6 +553,10 @@ fn handle_packet(
         for (channel, bytes) in &rebind.replay {
             send_to(host, peer_at, &addr, *channel, bytes);
         }
+        // #924: a cross-IP rebind held its first proven frame; deliver it first.
+        for held in &rebind.held {
+            handle_packet(host, registry, peer_at, addr, held);
+        }
         handle_packet(host, registry, peer_at, addr, data);
         return;
     }
