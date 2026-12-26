@@ -851,7 +851,19 @@ async fn main() -> Result<()> {
                                         &global.db_pool,
                                         session.session.user_id,
                                         activity,
-                                    )
+                                    );
+                                    // Today's December door is bound at the
+                                    // account's first game request of the day,
+                                    // not only at `/announcements` (tracker #499,
+                                    // owner 2026-12-26).
+                                    december::note_request(
+                                        &global.db_pool,
+                                        session.session.user_id,
+                                        start_timestamp
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_secs() as i64)
+                                            .unwrap_or(0),
+                                    );
                                 })
                                 .await;
                             }

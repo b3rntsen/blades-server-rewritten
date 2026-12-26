@@ -134,18 +134,40 @@ pub async fn get_announcements(
     // where the account's first character of the day is bound to the door
     // (`crate::december`); the account's other alts are shown no banner.
     let calendar_now = crate::december::clock_for(&mut conn, character_id, now).await;
+    let mut door_banner = false;
     if let Some((_, holds_today)) =
         crate::december::todays_door(&mut conn, character_id, calendar_now, now).await
     {
         let advertised: std::collections::HashSet<String> =
             announcements.iter().map(|a| a.id.clone()).collect();
-        announcements.extend(crate::december::door_announcements(
+        let doors = crate::december::door_announcements(
             &owner.server_state.0.gift_claims,
             &advertised,
             calendar_now,
             now,
             holds_today,
-        ));
+        );
+        door_banner = !doors.is_empty();
+        announcements.extend(doors);
+    }
+
+    // A make-up door (owner, 2026-12-26): a past door this account was in the
+    // game for and did not get. ONE at a time, the oldest first, and not while
+    // today's door is on offer — two calendar banners at once is exactly the
+    // "several open gifts" shape that wedges the client. The next appears once
+    // this one is claimed.
+    if !door_banner {
+        if let Some(day) = crate::december::next_makeup_for(
+            &mut conn,
+            character_id,
+            &owner.server_state.0.gift_claims,
+            calendar_now,
+            now,
+        )
+        .await
+        {
+            announcements.push(crate::december::makeup_announcement(day, now));
+        }
     }
 
     // Gifted gear that did not fit when its gift was claimed (tracker #499): its

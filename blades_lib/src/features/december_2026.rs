@@ -282,6 +282,199 @@ pub fn gear_cap_rule(gift_id: Uuid) -> Option<GearCapRule> {
         })
 }
 
+// --- make-up doors -----------------------------------------------------------
+//
+// The owner, 2026-12-26: "we should be generous — if people were in the game on
+// a day and did not get the gift, they get it retrospectively, on their next
+// check-in." A make-up is owed per (account, day) in the server's
+// `december_2026_door_makeups` table (filled by `scripts/december_door_makeups.py`
+// after review); this is the pure half: its gift id, what it pays, and which
+// owed day is offered next.
+//
+// A make-up has its OWN gift id, not the door's, for two reasons: the door's id
+// carries the door's one-day window and its backpack rule, and a door the
+// client refused to claim (12 armour pieces, tracker #499 day 24) must not be
+// shown to it again in the same shape. Its view therefore lists NO gear: the
+// gear of the door is filed straight into `deferredGiftGear` by the claim and
+// arrives through the ordinary held-back-gear payout, as room allows.
+
+/// The gift id of the make-up for the door of `day`. Fixed, like the door's.
+pub const fn makeup_gift_id(day: u32) -> Uuid {
+    Uuid::from_u128(0xad7e2026_1200_4d0c_9a01_000000000000 + day as u128)
+}
+
+/// The door day whose make-up this gift id is, if it is one.
+pub fn makeup_day(gift_id: Uuid) -> Option<u32> {
+    doors()
+        .iter()
+        .map(|d| d.day)
+        .find(|day| makeup_gift_id(*day) == gift_id)
+}
+
+/// The label of a make-up gift, German first as the doors are.
+pub fn makeup_label(day: u32) -> String {
+    let what = if day <= 24 {
+        format!("Türchen Nr. {day} / door no. {day}")
+    } else {
+        "Silvester-Geschenk / New Year's Eve gift".to_string()
+    };
+    format!(
+        "Nachgereicht: {what} — Rüstung kommt mit der Rucksack-Auszahlung / \
+         Make-up: {what} — armour arrives with the backpack payout"
+    )
+}
+
+/// The make-up gift for a door, built from the door's gift as in force (an
+/// authored override of the door included): every line but the gear, no window
+/// (a make-up is owed until paid; the owed row is the gate), claimable once.
+/// The gear is not lost: the claim files it in `deferredGiftGear`.
+pub fn makeup_def(
+    day: u32,
+    door_gift: &GiftDef,
+    items: &std::collections::HashMap<Uuid, crate::game_data::GameDataItem>,
+) -> GiftDef {
+    GiftDef {
+        global_gift_id: makeup_gift_id(day),
+        items: door_gift
+            .items
+            .iter()
+            .filter(|l| !crate::features::gifts::is_gear_line(l.item_template_id, items))
+            .cloned()
+            .collect(),
+        chests: door_gift.chests.clone(),
+        start_time: 0,
+        end_time: 0,
+        claim_count_limit: 1,
+        description: Some(makeup_label(day)),
+    }
+}
+
+/// Whether this character's own claims already cover the door of `day`: the
+/// door itself or its make-up. Either one means the day is paid.
+pub fn day_is_claimed(day: u32, claims: &std::collections::HashMap<Uuid, u64>) -> bool {
+    claims.get(&door_gift_id(day)).copied().unwrap_or(0) > 0
+        || claims.get(&makeup_gift_id(day)).copied().unwrap_or(0) > 0
+}
+
+/// The make-up to offer next out of an account's unpaid owed days: the OLDEST
+/// day whose door has closed (a door still open is offered as itself) and that
+/// the live character has not already been paid. One at a time — the client
+/// wedges on several open gift banners and hangs on bulk grants — so the next
+/// appears only once this one is claimed.
+pub fn next_makeup(
+    owed_days: &[u32],
+    claims: &std::collections::HashMap<Uuid, u64>,
+    now: i64,
+) -> Option<u32> {
+    let mut days: Vec<u32> = owed_days.to_vec();
+    days.sort_unstable();
+    days.into_iter().find(|day| {
+        doors()
+            .iter()
+            .find(|d| d.day == *day)
+            .is_some_and(|d| d.closes_at_secs <= now)
+            && !day_is_claimed(*day, claims)
+    })
+}
+
+#[cfg(test)]
+mod makeup_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn at(day: u32) -> i64 {
+        DECEMBER_1_SECS + (i64::from(day) - 1) * SECS_PER_DAY
+    }
+
+    #[test]
+    fn makeup_ids_are_distinct_from_door_ids_and_round_trip() {
+        for d in doors() {
+            assert_ne!(makeup_gift_id(d.day), door_gift_id(d.day));
+            assert_eq!(makeup_day(makeup_gift_id(d.day)), Some(d.day));
+            assert_eq!(makeup_day(door_gift_id(d.day)), None);
+            assert!(door(makeup_gift_id(d.day)).is_none());
+        }
+        assert_eq!(makeup_day(makeup_gift_id(27)), None, "no door on the 27th");
+    }
+
+    /// OLDEST FIRST, ONE AT A TIME: owed 24, 6 and 13 offers 6; once 6 is
+    /// claimed, 13; then 24.
+    #[test]
+    fn the_oldest_owed_day_is_offered_first_and_only_one() {
+        let owed = [24, 6, 13];
+        let now = at(26);
+        let mut claims = HashMap::new();
+        assert_eq!(next_makeup(&owed, &claims, now), Some(6));
+        claims.insert(makeup_gift_id(6), 1);
+        assert_eq!(next_makeup(&owed, &claims, now), Some(13));
+        claims.insert(makeup_gift_id(13), 1);
+        assert_eq!(next_makeup(&owed, &claims, now), Some(24));
+        claims.insert(makeup_gift_id(24), 1);
+        assert_eq!(next_makeup(&owed, &claims, now), None);
+    }
+
+    /// NEVER TWICE: a day whose door this character did open is not offered
+    /// as a make-up, whatever the owed list says.
+    #[test]
+    fn a_day_whose_door_was_opened_is_never_made_up() {
+        let claims: HashMap<Uuid, u64> = [(door_gift_id(6), 1)].into();
+        assert_eq!(next_makeup(&[6, 7], &claims, at(26)), Some(7));
+        assert_eq!(next_makeup(&[6], &claims, at(26)), None);
+    }
+
+    /// A door that has not closed yet is not made up (it is offered as itself),
+    /// and a day without a door never is.
+    #[test]
+    fn an_open_door_and_a_day_without_a_door_are_not_made_up() {
+        let none = HashMap::new();
+        assert_eq!(next_makeup(&[24], &none, at(24) + 3_600), None);
+        assert_eq!(next_makeup(&[24], &none, at(25)), Some(24));
+        assert_eq!(next_makeup(&[27, 28], &none, at(30)), None);
+        assert_eq!(next_makeup(&[31], &none, at(31) + 60), None);
+        assert_eq!(next_makeup(&[31], &none, at(32)), Some(31));
+    }
+
+    /// The make-up lists everything of its door but the gear — so the client
+    /// is never shown 12 armour pieces at once — and is always open, once.
+    #[test]
+    fn the_makeup_lists_no_gear_and_keeps_everything_else() {
+        let parsed: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../deploy/static/parsed.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let items: HashMap<Uuid, crate::game_data::GameDataItem> =
+            serde_json::from_value(parsed["items_template"].clone()).unwrap();
+        let items = &items;
+        for day in [6u32, 24] {
+            let door = &doors().iter().find(|d| d.day == day).unwrap().gift;
+            let gear: Vec<_> = door
+                .items
+                .iter()
+                .filter(|l| crate::features::gifts::is_gear_line(l.item_template_id, items))
+                .collect();
+            assert!(!gear.is_empty(), "door {day} carries armour");
+            let m = makeup_def(day, door, items);
+            assert_eq!(m.global_gift_id, makeup_gift_id(day));
+            assert_eq!(m.items.len(), door.items.len() - gear.len());
+            assert!(
+                m.items
+                    .iter()
+                    .all(|l| !crate::features::gifts::is_gear_line(l.item_template_id, items))
+            );
+            assert!(m.items.iter().any(|l| l.item_template_id == GEMS));
+            assert_eq!((m.start_time, m.end_time, m.claim_count_limit), (0, 0, 1));
+            assert!(crate::features::gifts::is_open(&m, at(26)));
+        }
+        // A door without armour is made up whole.
+        let door = &doors()[0].gift;
+        assert_eq!(makeup_def(1, door, items).items.len(), door.items.len());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,7 +20,7 @@ use actix_web::{
 };
 use blades_lib::economy::{RewardGrant, apply_reward, grant_chest};
 use blades_lib::features::{
-    chests, gift_capacity,
+    chests, december_2026, gift_capacity,
     gifts::{self, GiftError},
 };
 use blades_lib::static_data::GiftDef;
@@ -673,8 +673,7 @@ pub async fn get_global_gift(
 /// Drop held artifacts (and a second copy) from an unclaimed gift's view (#705).
 /// `false` when the gift then lists nothing it listed something before.
 fn strip_gift_view_artifacts(def: &mut GiftDef, entry: &CharacterDbEntryEconomy) -> bool {
-    let held =
-        blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0);
+    let held = blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0);
     let removed = blades_lib::economy::strip_duplicate_artifacts_from_gift(def, &held);
     removed.is_empty() || gift_capacity::lists_anything(def)
 }
@@ -841,6 +840,48 @@ async fn global_gift_view(
                 // Never counted as claimed: a payout that left pieces owed must
                 // stay claimable for the next time there is room.
                 claim_count: 0,
+                global_gift_override: def.for_client(),
+            },
+        }));
+    }
+
+    // A make-up door (tracker #499, owner 2026-12-26): the door's contents as
+    // in force, minus the gear (filed for the held-back-gear payout by the
+    // claim). Served to a character whose account is owed it, or that claimed it.
+    if let Some(day) = december_2026::makeup_day(gift_id) {
+        let claim_count = entry
+            .server_state
+            .0
+            .gift_claims
+            .get(&gift_id)
+            .copied()
+            .unwrap_or(0);
+        if claim_count == 0 {
+            let door_claimed = entry
+                .server_state
+                .0
+                .gift_claims
+                .contains_key(&december_2026::door_gift_id(day));
+            if door_claimed
+                || !crate::december::makeup_owed(&mut conn, character_id, day)
+                    .await
+                    .unwrap_or(false)
+            {
+                return Err(map_gift_err(GiftError::NotFound));
+            }
+        }
+        let door = crate::free_for_all::effective_gift(
+            &app_state,
+            &mut conn,
+            december_2026::door_gift_id(day),
+        )
+        .await
+        .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
+        let def = december_2026::makeup_def(day, &door, &app_state.game_data.items_template);
+        return Ok(Json(GiftViewResponse {
+            global_gift: GiftView {
+                global_gift_id: gift_id,
+                claim_count,
                 global_gift_override: def.for_client(),
             },
         }));
@@ -1039,7 +1080,10 @@ pub async fn claim_global_gift(
                         &mut reward,
                         &globals.static_data.chest_loots,
                         entry.character.0.level as u64,
-                        &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
+                        &blades_lib::economy::held_item_templates(
+                            &entry.inventory.0,
+                            &entry.server_state.0,
+                        ),
                         // Per alt: two alts claiming one season must not roll the same chest.
                         &match alt {
                             Some(alt) => format!("arena-season:{gift_id}:{character_id}:{alt}"),
@@ -1050,7 +1094,13 @@ pub async fn claim_global_gift(
 
                     // An artifact is unique (#705): drop a copy the character already holds
                     // before the reward is applied and echoed.
-                    strip_artifacts_logged(&mut reward, &entry.inventory.0, &entry.server_state.0, character_id, "arena season gift")?;
+                    strip_artifacts_logged(
+                        &mut reward,
+                        &entry.inventory.0,
+                        &entry.server_state.0,
+                        character_id,
+                        "arena season gift",
+                    )?;
                     let mut tracker = InventoryChangeTracker::default();
                     apply_reward(
                         &reward,
@@ -1395,6 +1445,35 @@ pub async fn claim_global_gift(
             .await;
     }
 
+    // A make-up door (tracker #499, owner 2026-12-26): see `crate::december`.
+    if let Some(day) = december_2026::makeup_day(gift_id) {
+        let door = crate::free_for_all::effective_gift(
+            &app_state,
+            &mut conn,
+            december_2026::door_gift_id(day),
+        )
+        .await
+        .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
+        let globals = app_state.get_ref().clone();
+        return conn
+            .transaction(move |mut conn| {
+                async move {
+                    claim_makeup(
+                        &mut conn,
+                        &globals,
+                        user_id,
+                        character_id,
+                        day,
+                        &door,
+                        real_now,
+                    )
+                    .await
+                }
+                .scope_boxed()
+            })
+            .await;
+    }
+
     // Database first, static catalogue second. Reading `static_data.gifts`
     // directly would serve the payload this process booted with, and would miss
     // every gift created at runtime — a Free for All opened today would not
@@ -1531,6 +1610,146 @@ pub async fn claim_global_gift(
         .scope_boxed()
     })
     .await
+}
+
+/// The reward of a make-up door: the door's contents as in force, every gear
+/// piece filed in `deferred` (to be paid by the held-back-gear gift as room
+/// allows) instead of handed over — the client is never shown a dozen armour
+/// pieces at once, which is what kept day-24 holders from claiming. Pure, so
+/// the split is tested without a database. Returns how many pieces were filed.
+pub(crate) fn makeup_reward(
+    day: u32,
+    door: &GiftDef,
+    items: &std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem>,
+    repair_data: &blades_lib::features::repair::RepairData,
+    inventory: &blades_lib::user_data::CompleteInventory,
+    state: &mut blades_lib::server_state::ServerState,
+    character_id: Uuid,
+) -> Result<(RewardGrant, u64), BladeApiError> {
+    let mut reward = gifts::build_gift_reward(door, items, repair_data);
+    for item in &mut reward.items {
+        item.id = Uuid::new_v4();
+    }
+    strip_artifacts_logged(&mut reward, inventory, state, character_id, "make-up door")?;
+    let filed = gift_capacity::withhold_gear(
+        &mut reward,
+        0,
+        december_2026::door_gift_id(day),
+        december_2026::DEFERRED_ARMOR_FROM_SECS,
+        &mut state.deferred_gift_gear,
+    );
+    Ok((reward, filed))
+}
+
+/// Claim the make-up of door `day` for the character playing `character_id`,
+/// inside the caller's transaction. Locks the character row, then the owed
+/// row; pays at most once per account (see `crate::december`).
+async fn claim_makeup(
+    conn: &mut diesel_async::AsyncPgConnection,
+    globals: &ServerGlobal,
+    user_id: Uuid,
+    character_id: Uuid,
+    day: u32,
+    door: &GiftDef,
+    now: i64,
+) -> Result<Json<GiftClaimResponse>, BladeApiError> {
+    use crate::december::{MakeupTake, mark_makeup_paid, take_makeup};
+    let gift_id = december_2026::makeup_gift_id(day);
+    let mut entry = {
+        use crate::schema::characters;
+        characters::table
+            .filter(characters::id.eq(character_id))
+            .filter(characters::user_id.eq(user_id))
+            .select(CharacterDbEntryEconomy::as_select())
+            .for_no_key_update()
+            .load(conn)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))?
+    };
+    let live = match take_makeup(conn, character_id, day).await? {
+        MakeupTake::Owed(live) => live,
+        MakeupTake::Paid => return Err(map_gift_err(GiftError::LimitReached)),
+        MakeupTake::NotOwed => return Err(map_gift_err(GiftError::NotFound)),
+    };
+    if december_2026::day_is_claimed(day, &entry.server_state.0.gift_claims) {
+        // This alt already has the day: settle the row, pay nothing.
+        mark_makeup_paid(
+            conn,
+            live,
+            day,
+            character_id,
+            now,
+            Some("already claimed by this character"),
+        )
+        .await?;
+        return Err(map_gift_err(GiftError::LimitReached));
+    }
+
+    let (mut reward, filed) = makeup_reward(
+        day,
+        door,
+        &globals.game_data.items_template,
+        &globals.repair_data,
+        &entry.inventory.0,
+        &mut entry.server_state.0,
+        character_id,
+    )?;
+    for chest in &mut reward.chests {
+        if chest.level == 0 {
+            chest.level = blades_lib::features::loot_level::effective_loot_level_u64(
+                entry.character.0.level as u64,
+            );
+        }
+    }
+    let mut tracker = InventoryChangeTracker::default();
+    apply_reward(
+        &reward,
+        &mut entry.wallet.0,
+        &mut entry.inventory.0,
+        &mut entry.character.0,
+        &mut tracker,
+    );
+    for chest in &reward.chests {
+        grant_chest(
+            &mut entry.inventory.0,
+            chest.tier,
+            chest.level,
+            &mut tracker,
+        );
+    }
+    if !reward.stackable_items.is_empty() || !reward.items.is_empty() {
+        entry.inventory.0.backpack_version += 1;
+    }
+    if !reward.chests.is_empty() {
+        entry.inventory.0.treasury_version += 1;
+    }
+    entry.server_state.0.gift_claims.insert(gift_id, 1);
+    let inventory = entry.inventory.0.generate_client_update(&tracker);
+    let wallet = entry.wallet.0.clone();
+    {
+        use crate::schema::characters;
+        diesel::update(characters::table)
+            .filter(characters::id.eq(entry.id))
+            .set(entry)
+            .execute(conn)
+            .await?;
+    }
+    mark_makeup_paid(conn, live, day, character_id, now, None).await?;
+    log::info!(
+        "[december] make-up door {day} paid to character {character_id} (account {}); {filed} gear piece(s) filed for the backpack payout",
+        live.account
+    );
+    Ok(Json(GiftClaimResponse {
+        reward,
+        global_gift: ClaimedGiftInfo {
+            global_gift_id: gift_id,
+            claim_count: 1,
+        },
+        inventory,
+        wallet,
+    }))
 }
 
 #[cfg(test)]
@@ -2736,5 +2955,118 @@ mod arena_bundle_db_tests {
         assert_eq!(second_result, Err(StatusCode::CONFLICT));
         assert_eq!(paid, 9, "paid once");
         assert_eq!(rows, vec![Some(NOW), Some(NOW)]);
+    }
+}
+
+#[cfg(test)]
+mod makeup_door_tests {
+    use super::*;
+    use blades_lib::features::repair::RepairData;
+    use blades_lib::server_state::ServerState;
+    use blades_lib::user_data::{Backpack, CompleteInventory, Loadout, Treasury};
+    use std::collections::HashMap;
+
+    fn static_json(name: &str) -> serde_json::Value {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
+        serde_json::from_slice(&std::fs::read(dir.join(name)).expect(name)).expect(name)
+    }
+
+    fn inventory() -> CompleteInventory {
+        CompleteInventory {
+            backpack: Backpack::default(),
+            loadout: Loadout::default(),
+            treasury: Treasury::default(),
+            overflow_treasury: Treasury::default(),
+            backpack_version: 0,
+            treasury_version: 0,
+        }
+    }
+
+    /// THE DAY-24 MAKE-UP: the claim hands over the gems and everything else
+    /// of the door, and NONE of its 12 armour pieces — they are filed whole in
+    /// `deferredGiftGear` under the door's id (so its 3-free-slots rule pays
+    /// them out), whatever room the backpack has. The reward matches the view.
+    #[test]
+    fn the_day_24_makeup_files_every_armour_piece_for_the_payout() {
+        let items: HashMap<Uuid, blades_lib::game_data::GameDataItem> =
+            serde_json::from_value(static_json("parsed.json")["items_template"].clone()).unwrap();
+        let repair = RepairData::from_json(
+            &static_json("item_durability.json"),
+            &static_json("repair_costs.json"),
+        );
+        let door = december_2026::gift(december_2026::door_gift_id(24)).unwrap();
+        let gear_in_door: u64 = door
+            .items
+            .iter()
+            .filter(|l| gifts::is_gear_line(l.item_template_id, &items))
+            .map(|l| l.quantity)
+            .sum();
+        assert_eq!(gear_in_door, 12, "three Divine Dark Seducer sets");
+
+        let mut state = ServerState::default();
+        let (reward, filed) = makeup_reward(
+            24,
+            door,
+            &items,
+            &repair,
+            &inventory(),
+            &mut state,
+            Uuid::nil(),
+        )
+        .unwrap();
+        assert_eq!(filed, 12);
+        assert!(reward.items.is_empty(), "no gear handed over by the claim");
+        assert_eq!(reward.currencies[&blades_lib::economy::GEMS], 1_200);
+        assert_eq!(gift_capacity::owed(&state.deferred_gift_gear), 12);
+        assert!(
+            state
+                .deferred_gift_gear
+                .iter()
+                .all(|d| d.gift_id == december_2026::door_gift_id(24)
+                    && d.payable_from_secs == december_2026::DEFERRED_ARMOR_FROM_SECS)
+        );
+        // The payout of the filed armour keeps to the door's own limit.
+        assert_eq!(
+            gift_capacity::rule_for(state.deferred_gift_gear[0].gift_id).map(|r| r.limit),
+            Some(december_2026::ARMOR_GEAR_LIMIT)
+        );
+
+        // The view lists exactly what the claim hands over: no gear lines, the
+        // rest of the door in full.
+        let view = december_2026::makeup_def(24, door, &items);
+        let listed_stack: u64 = view
+            .items
+            .iter()
+            .filter(|l| !blades_lib::economy::is_currency(l.item_template_id))
+            .map(|l| l.quantity)
+            .sum();
+        let paid_stack: u64 = reward.stackable_items.values().sum();
+        assert_eq!(listed_stack, paid_stack);
+    }
+
+    /// A door without armour is made up whole and files nothing.
+    #[test]
+    fn a_door_without_armour_is_made_up_whole() {
+        let items: HashMap<Uuid, blades_lib::game_data::GameDataItem> =
+            serde_json::from_value(static_json("parsed.json")["items_template"].clone()).unwrap();
+        let repair = RepairData::from_json(
+            &static_json("item_durability.json"),
+            &static_json("repair_costs.json"),
+        );
+        let door = december_2026::gift(december_2026::door_gift_id(13)).unwrap();
+        let mut state = ServerState::default();
+        let (reward, filed) = makeup_reward(
+            13,
+            door,
+            &items,
+            &repair,
+            &inventory(),
+            &mut state,
+            Uuid::nil(),
+        )
+        .unwrap();
+        assert_eq!(filed, 0);
+        assert!(state.deferred_gift_gear.is_empty());
+        assert!(!reward.is_empty());
     }
 }
