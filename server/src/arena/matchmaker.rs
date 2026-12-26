@@ -161,14 +161,14 @@ pub fn match_still_wants(pending: &PendingMatch, registry: &MatchRegistry, now: 
 fn abandon_matched_ticket(
     active_tickets: &ActiveTickets,
     registry: &MatchRegistry,
-    user_id: Uuid,
+    owner: TicketOwner,
     ticket_id: Uuid,
 ) -> Option<Uuid> {
-    let game_session_id = active_tickets.matched_game_session(user_id, ticket_id)?;
+    let game_session_id = active_tickets.matched_game_session(owner, ticket_id)?;
     if !registry.abandon_unfilled(game_session_id) {
         return None;
     }
-    active_tickets.remove(user_id, ticket_id);
+    active_tickets.remove(owner, ticket_id);
     Some(game_session_id)
 }
 
@@ -185,15 +185,15 @@ fn cancel_matched_ticket(
     active_tickets: &ActiveTickets,
     registry: &MatchRegistry,
     cooldown_secs: u64,
-    user_id: Uuid,
+    owner: TicketOwner,
     ticket_id: Uuid,
     now: Instant,
 ) -> Option<(Uuid, Option<Instant>)> {
-    let vs_human = active_tickets.matched_vs_human(user_id, ticket_id);
-    let game_session_id = abandon_matched_ticket(active_tickets, registry, user_id, ticket_id)?;
+    let vs_human = active_tickets.matched_vs_human(owner, ticket_id);
+    let game_session_id = abandon_matched_ticket(active_tickets, registry, owner, ticket_id)?;
     let cooldown = (vs_human && cooldown_secs > 0).then(|| {
         let until = now + Duration::from_secs(cooldown_secs);
-        active_tickets.start_cooldown(user_id, until);
+        active_tickets.start_cooldown(owner, until);
         until
     });
     Some((game_session_id, cooldown))
@@ -568,11 +568,91 @@ fn pairing_round_avoiding(
 /// `match_users` is the matchmaker's own record of who it put into which match; the
 /// registry says which of those are still live and when the others ended. A match
 /// whose only human is `me` is not someone else matching.
+/// The whole arena's view (the real world's); production goes through
+/// [`others_activity_in`].
+#[cfg(test)]
 fn others_activity(
     arrivals: &[(Uuid, Instant)],
     match_users: &std::collections::HashMap<Uuid, Vec<Uuid>>,
     registry: &MatchRegistry,
     me: Uuid,
+) -> (bool, Option<Instant>) {
+    others_activity_core(arrivals, match_users, registry, me, true)
+}
+
+/// Which users the matchmaker put into which match (game session id), with the
+/// match's data world ([`crate::realm`]).
+type MatchUsers = std::collections::HashMap<Uuid, (crate::realm::Realm, Vec<Uuid>)>;
+
+/// The arrival log of ONE data world, in the shape the wait signals read.
+fn world_arrivals(
+    log: &[(Uuid, Instant, crate::realm::Realm)],
+    realm: crate::realm::Realm,
+) -> Vec<(Uuid, Instant)> {
+    log.iter()
+        .filter(|(_, _, r)| *r == realm)
+        .map(|(u, at, _)| (*u, *at))
+        .collect()
+}
+
+/// The matches of ONE data world, in the shape the wait signals read.
+fn world_match_users(
+    match_users: &MatchUsers,
+    realm: crate::realm::Realm,
+) -> std::collections::HashMap<Uuid, Vec<Uuid>> {
+    match_users
+        .iter()
+        .filter(|(_, (r, _))| *r == realm)
+        .map(|(gsid, (_, users))| (*gsid, users.clone()))
+        .collect()
+}
+
+/// Humans in the live matches of ONE world, from the matchmaker's own record:
+/// what [`MatchRegistry::live_human_count`] is for the whole arena.
+fn world_live_humans(
+    match_users: &std::collections::HashMap<Uuid, Vec<Uuid>>,
+    registry: &MatchRegistry,
+) -> usize {
+    match_users
+        .iter()
+        .filter(|(gsid, _)| registry.has_match(**gsid))
+        .map(|(_, users)| users.len())
+        .sum()
+}
+
+/// [`others_activity`] for a ticket of data world `realm`.
+///
+/// The new world's players are only ever paired with each other (owner,
+/// 2026-12-26), so a real-world human fighting or queueing is nobody a new-world
+/// ticket can wait for: holding its AI for them only makes the tester stare at
+/// the search screen (up to the humans-first valve, minutes) for a partner that
+/// can never come. The real world reads exactly what it did before, the
+/// registry-wide signals included.
+fn others_activity_in(
+    realm: crate::realm::Realm,
+    arrivals: &[(Uuid, Instant, crate::realm::Realm)],
+    match_users: &MatchUsers,
+    registry: &MatchRegistry,
+    me: Uuid,
+) -> (bool, Option<Instant>) {
+    others_activity_core(
+        &world_arrivals(arrivals, realm),
+        &world_match_users(match_users, realm),
+        registry,
+        me,
+        // The registry's own pvp signals cover the real world's fights the
+        // matchmaker did not see start (before a restart); it cannot tell the
+        // worlds apart, so the new world goes by the matchmaker's record alone.
+        !realm.is_new_app(),
+    )
+}
+
+fn others_activity_core(
+    arrivals: &[(Uuid, Instant)],
+    match_users: &std::collections::HashMap<Uuid, Vec<Uuid>>,
+    registry: &MatchRegistry,
+    me: Uuid,
+    registry_wide: bool,
 ) -> (bool, Option<Instant>) {
     let mut live = false;
     let mut last = arrivals
@@ -589,6 +669,9 @@ fn others_activity(
         } else if let Some(end) = registry.match_ended_at(*gsid) {
             last = last.max(Some(end));
         }
+    }
+    if !registry_wide {
+        return (live, last);
     }
     // A human-vs-human fight the matchmaker did not see start (e.g. before a restart)
     // still counts.
@@ -1764,7 +1847,8 @@ async fn pick_bot_loadout(
             warn!("matchmaker: AI mimic control read failed; using the managed pool: {error}");
             true
         });
-    let source = roster_source(managed, !config.bot_user_ids.is_empty());
+    let realm = crate::realm::current();
+    let source = roster_source_in(realm, managed, !config.bot_user_ids.is_empty());
     let mut rows: Vec<CharacterDbEntryCharacterWalletInventory> = match source {
         BotRosterSource::Managed => characters::table
             .inner_join(arena_ai_mimics::table)
@@ -1799,7 +1883,7 @@ async fn pick_bot_loadout(
     // 2026-11-21): the legacy `ARENA_BOT_USER_IDS` migration seeded original rows,
     // not copies. A user with an unexpired game session is playing that row, so it
     // is not a copy and must not be drawn. Their mimic copies stay eligible.
-    let logged_in = users_with_live_sessions(&mut conn).await;
+    let logged_in = users_with_live_sessions(&mut conn, realm).await;
     drop_rows_of_logged_in_users(&mut rows, &logged_in);
     // Nor a developer's lock child: it would come out as "X (TST) (AI)", a copy
     // of a test copy of a real alt.
@@ -1943,6 +2027,27 @@ enum BotRosterSource {
     WideFallback,
 }
 
+/// [`roster_source`] for a match of data world `realm`.
+///
+/// Owner, 2026-12-26: *"new app players should only meet each other in arena"*.
+/// The managed roster (`arena_ai_mimics`) and the legacy `ARENA_BOT_USER_IDS`
+/// name REAL-world characters, so a new-world match never draws from them. It
+/// draws from the new world's own characters (this connection's `characters`
+/// resolves to `newapp.characters`), and the bot is a copy marked "(AI)" like
+/// every bot ([`mark_loadout_as_bot`]). With nobody presentable there, the
+/// starter fallback stands; it is no character at all.
+fn roster_source_in(
+    realm: crate::realm::Realm,
+    managed: bool,
+    has_legacy_env: bool,
+) -> BotRosterSource {
+    if realm.is_new_app() {
+        BotRosterSource::WideFallback
+    } else {
+        roster_source(managed, has_legacy_env)
+    }
+}
+
 fn roster_source(managed: bool, has_legacy_env: bool) -> BotRosterSource {
     if managed {
         BotRosterSource::Managed
@@ -1980,18 +2085,37 @@ fn candidate_of_row(r: &CharacterDbEntryCharacterWalletInventory) -> BotCandidat
 /// Users holding an unexpired game session — i.e. people currently playing their
 /// own character. Fail open to an empty set: a transient read error must not
 /// empty the bot pool (the in-match `busy` filter still applies).
-async fn users_with_live_sessions(conn: &mut AsyncPgConnection) -> std::collections::HashSet<Uuid> {
-    sessions::table
-        .filter(sessions::expires_at.gt(chrono::Utc::now()))
-        .select(sessions::user_id)
-        .load::<Uuid>(conn)
+///
+/// Only the sessions of the match's world while the new world is on: a user
+/// playing client6 is playing their NEW-world row, so it is that row, not the
+/// real one, that is not a copy ([`LIVE_SESSION_USERS_SQL`]).
+async fn users_with_live_sessions(
+    conn: &mut AsyncPgConnection,
+    realm: crate::realm::Realm,
+) -> std::collections::HashSet<Uuid> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Uuid)]
+        user_id: Uuid,
+    }
+    let scope = crate::realm::current_session_scope(realm.is_new_app());
+    diesel::sql_query(LIVE_SESSION_USERS_SQL)
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(scope.map(|r| r.as_str()))
+        .load::<Row>(conn)
         .await
-        .map(|v| v.into_iter().collect())
+        .map(|v| v.into_iter().map(|r| r.user_id).collect())
         .unwrap_or_else(|error| {
             warn!("matchmaker: live-session read failed; not filtering logged-in owners: {error}");
             Default::default()
         })
 }
+
+/// Users with an unexpired session, of world `$1` when given (`real` /
+/// `new_app`; a NULL `sessions.realm` is a real session). `realm` is read
+/// through `to_jsonb`, so this also runs on a table that predates the column.
+const LIVE_SESSION_USERS_SQL: &str = "SELECT DISTINCT s.user_id FROM sessions s \
+     WHERE s.expires_at > now() \
+       AND ($1::text IS NULL OR COALESCE(to_jsonb(s)->>'realm', 'real') = $1)";
 
 /// Drop every candidate row owned by a logged-in user (tracker #577).
 fn drop_rows_of_logged_in_users(
@@ -2749,7 +2873,7 @@ mod bot_pick_tests {
         loadout
     }
 
-    fn renderable_row(id: Uuid) -> CharacterDbEntryCharacterWalletInventory {
+    pub(super) fn renderable_row(id: Uuid) -> CharacterDbEntryCharacterWalletInventory {
         use crate::json_db::JsonDbWrapper;
         let mut character = blades_lib::user_data::CompleteCharacter::default();
         character.level = 50;
@@ -4091,6 +4215,40 @@ pub struct ArenaGlobal {
     pub accepting_matches: AtomicBool,
 }
 
+/// Whose live ticket an [`ActiveTickets`] entry is: one account in ONE data world.
+///
+/// Owner, 2026-12-26: the retail app and client6 may both be active at once for
+/// the same account. Keyed by the account alone, a client6 search was handed the
+/// retail search's ticket (and a pre-fight-cancel cooldown in one world held the
+/// other). The real world's key is the account id itself, so nothing changes for
+/// a retail player ([`crate::realm::world_account`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TicketOwner(Uuid);
+
+impl TicketOwner {
+    pub fn of(user_id: Uuid, realm: crate::realm::Realm) -> Self {
+        Self(crate::realm::world_account(user_id, realm))
+    }
+
+    #[cfg(test)]
+    fn real(user_id: Uuid) -> Self {
+        Self::of(user_id, crate::realm::Realm::Real)
+    }
+}
+
+impl TicketRequest {
+    /// This ticket's [`TicketOwner`].
+    pub fn owner(&self) -> TicketOwner {
+        TicketOwner::of(self.user_id, self.realm)
+    }
+
+    /// The account's key in this ticket's world, for the match registry's slot
+    /// accounts ([`crate::realm::world_account`]).
+    pub fn world_account(&self) -> Uuid {
+        crate::realm::world_account(self.user_id, self.realm)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ActiveTicket {
     ticket_id: Uuid,
@@ -4102,10 +4260,12 @@ struct ActiveTicket {
 
 #[derive(Default)]
 pub struct ActiveTickets {
-    by_user: Mutex<HashMap<Uuid, ActiveTicket>>,
+    /// Keyed by account AND world ([`TicketOwner`]): one account may search in
+    /// both worlds at once (owner, 2026-12-26), and each search is its own.
+    by_user: Mutex<HashMap<TicketOwner, ActiveTicket>>,
     /// Users who cancelled after being paired with a human, and until when their
     /// next search is held (`ArenaConfig::prefight_cancel_cooldown_secs`, #496).
-    cooldowns: Mutex<HashMap<Uuid, Instant>>,
+    cooldowns: Mutex<HashMap<TicketOwner, Instant>>,
 }
 
 impl ActiveTickets {
@@ -4114,7 +4274,7 @@ impl ActiveTickets {
     /// walk keeps the match registered for ~12 s, and reusing the old ticket during that
     /// window handed the player's NEXT search a ticket that can never match again — the
     /// client sat on "waiting for opponent" after every first fight (#293).
-    fn prune_locked(by_user: &mut HashMap<Uuid, ActiveTicket>, registry: &MatchRegistry) {
+    fn prune_locked(by_user: &mut HashMap<TicketOwner, ActiveTicket>, registry: &MatchRegistry) {
         by_user.retain(|_, ticket| {
             ticket
                 .game_session_id
@@ -4125,17 +4285,17 @@ impl ActiveTickets {
 
     fn reserve_or_existing(
         &self,
-        user_id: Uuid,
+        owner: TicketOwner,
         ticket_id: Uuid,
         registry: &MatchRegistry,
     ) -> Uuid {
         let mut by_user = self.by_user.lock().unwrap();
         Self::prune_locked(&mut by_user, registry);
-        match by_user.get(&user_id) {
+        match by_user.get(&owner) {
             Some(ticket) => ticket.ticket_id,
             None => {
                 by_user.insert(
-                    user_id,
+                    owner,
                     ActiveTicket {
                         ticket_id,
                         game_session_id: None,
@@ -4147,26 +4307,26 @@ impl ActiveTickets {
         }
     }
 
-    fn mark_matched(&self, user_id: Uuid, ticket_id: Uuid, game_session_id: Uuid) {
-        self.mark_matched_with(user_id, ticket_id, game_session_id, false);
+    fn mark_matched(&self, owner: TicketOwner, ticket_id: Uuid, game_session_id: Uuid) {
+        self.mark_matched_with(owner, ticket_id, game_session_id, false);
     }
 
     /// [`mark_matched`](Self::mark_matched) for a human-vs-human pairing.
-    fn mark_matched_vs_human(&self, user_id: Uuid, ticket_id: Uuid, game_session_id: Uuid) {
-        self.mark_matched_with(user_id, ticket_id, game_session_id, true);
+    fn mark_matched_vs_human(&self, owner: TicketOwner, ticket_id: Uuid, game_session_id: Uuid) {
+        self.mark_matched_with(owner, ticket_id, game_session_id, true);
     }
 
     fn mark_matched_with(
         &self,
-        user_id: Uuid,
+        owner: TicketOwner,
         ticket_id: Uuid,
         game_session_id: Uuid,
         vs_human: bool,
     ) {
         let mut by_user = self.by_user.lock().unwrap();
-        if matches!(by_user.get(&user_id), Some(ticket) if ticket.ticket_id == ticket_id) {
+        if matches!(by_user.get(&owner), Some(ticket) if ticket.ticket_id == ticket_id) {
             by_user.insert(
-                user_id,
+                owner,
                 ActiveTicket {
                     ticket_id,
                     game_session_id: Some(game_session_id),
@@ -4177,30 +4337,30 @@ impl ActiveTickets {
     }
 
     /// Was `ticket_id` (this user's live ticket) paired with a human?
-    fn matched_vs_human(&self, user_id: Uuid, ticket_id: Uuid) -> bool {
+    fn matched_vs_human(&self, owner: TicketOwner, ticket_id: Uuid) -> bool {
         let by_user = self.by_user.lock().unwrap();
         by_user
-            .get(&user_id)
+            .get(&owner)
             .is_some_and(|t| t.ticket_id == ticket_id && t.vs_human)
     }
 
-    fn start_cooldown(&self, user_id: Uuid, until: Instant) {
-        self.cooldowns.lock().unwrap().insert(user_id, until);
+    fn start_cooldown(&self, owner: TicketOwner, until: Instant) {
+        self.cooldowns.lock().unwrap().insert(owner, until);
     }
 
     /// Until when this user's searches are held, if a cooldown is running at `now`.
-    fn cooldown_until(&self, user_id: Uuid, now: Instant) -> Option<Instant> {
+    fn cooldown_until(&self, owner: TicketOwner, now: Instant) -> Option<Instant> {
         let mut cooldowns = self.cooldowns.lock().unwrap();
         cooldowns.retain(|_, until| *until > now);
-        cooldowns.get(&user_id).copied()
+        cooldowns.get(&owner).copied()
     }
 
     /// The match this user's live ticket was resolved into, if `ticket_id` is that
     /// ticket and it has one.
-    fn matched_game_session(&self, user_id: Uuid, ticket_id: Uuid) -> Option<Uuid> {
+    fn matched_game_session(&self, owner: TicketOwner, ticket_id: Uuid) -> Option<Uuid> {
         let by_user = self.by_user.lock().unwrap();
         by_user
-            .get(&user_id)
+            .get(&owner)
             .filter(|ticket| ticket.ticket_id == ticket_id)
             .and_then(|ticket| ticket.game_session_id)
     }
@@ -4215,20 +4375,20 @@ impl ActiveTickets {
             .count()
     }
 
-    fn remove_queued(&self, user_id: Uuid, ticket_id: Uuid) {
+    fn remove_queued(&self, owner: TicketOwner, ticket_id: Uuid) {
         let mut by_user = self.by_user.lock().unwrap();
         if matches!(
-            by_user.get(&user_id),
+            by_user.get(&owner),
             Some(ticket) if ticket.ticket_id == ticket_id && ticket.game_session_id.is_none()
         ) {
-            by_user.remove(&user_id);
+            by_user.remove(&owner);
         }
     }
 
-    fn remove(&self, user_id: Uuid, ticket_id: Uuid) {
+    fn remove(&self, owner: TicketOwner, ticket_id: Uuid) {
         let mut by_user = self.by_user.lock().unwrap();
-        if matches!(by_user.get(&user_id), Some(ticket) if ticket.ticket_id == ticket_id) {
-            by_user.remove(&user_id);
+        if matches!(by_user.get(&owner), Some(ticket) if ticket.ticket_id == ticket_id) {
+            by_user.remove(&owner);
         }
     }
 }
@@ -4442,9 +4602,9 @@ async fn resolve_ai_only(
     db: &Option<DbPool>,
     active_tickets: &ActiveTickets,
 ) {
-    let (user_id, ticket_id) = (req.user_id, req.ticket_id);
+    let (user_id, ticket_id, owner) = (req.user_id, req.ticket_id, req.owner());
     if req.rms.is_gone().await {
-        active_tickets.remove_queued(user_id, ticket_id);
+        active_tickets.remove_queued(owner, ticket_id);
         info!("matchmaker: AI-only ticket {ticket_id} abandoned (RMS gone) — dropped");
         return;
     }
@@ -4453,9 +4613,9 @@ async fn resolve_ai_only(
          vs bot now, never a human"
     );
     if let Some(game_session_id) = resolve(registry, config, db, &[req], 1).await {
-        active_tickets.mark_matched(user_id, ticket_id, game_session_id);
+        active_tickets.mark_matched(owner, ticket_id, game_session_id);
     } else {
-        active_tickets.remove(user_id, ticket_id);
+        active_tickets.remove(owner, ticket_id);
     }
 }
 
@@ -4465,9 +4625,26 @@ async fn resolve_ai_only(
 /// pin the wiring — a test of `fallback_delay` alone passes even if the loop never
 /// asks the registry anything, which is how this feature would ship green and do
 /// nothing at all.
+#[cfg(test)]
 fn fallback_deadline(
     config: &ArenaConfig,
     registry: &MatchRegistry,
+    since: Instant,
+    recent: usize,
+    waiting_others: usize,
+    immediate: bool,
+    prev: Option<(Instant, u8)>,
+    now: Instant,
+) -> (Instant, u8) {
+    fallback_deadline_with_live(config, registry.live_human_count(), since, recent, waiting_others, immediate, prev, now)
+}
+
+/// [`fallback_deadline`] with the count of humans in live matches given: the
+/// matchmaker passes its ticket's own world's ([`world_live_humans`]) for a
+/// new-world ticket, and the registry's whole-arena count for a real one.
+fn fallback_deadline_with_live(
+    config: &ArenaConfig,
+    live: usize,
     since: Instant,
     recent: usize,
     waiting_others: usize,
@@ -4494,7 +4671,7 @@ fn fallback_deadline(
         return (since, IMMEDIATE_TIER);
     }
 
-    let live = registry.live_human_count();
+
     let delay = fallback_delay(config, live, recent, waiting_others);
     let tier = tier_rank(live, recent, waiting_others);
     let floor = match prev {
@@ -4579,7 +4756,9 @@ async fn matchmaker_loop(
     // Who queued recently, for the middle fallback tier. Not the same as `waiting`: a
     // player who queued, got a bot and is now mid-fight has LEFT `waiting` but is
     // exactly the person the next queuer should hold the door for.
-    let mut arrivals: Vec<(Uuid, Instant)> = Vec::new();
+    // Each with the data world it queued in: the wait signals below only count
+    // the humans of a ticket's own world, the only ones it can be paired with.
+    let mut arrivals: Vec<(Uuid, Instant, crate::realm::Realm)> = Vec::new();
     // Per-ticket earliest-fallback floor and the tier that set it, so a deadline can
     // never move backwards into the past when the arena empties out. See [`next_floor`].
     let mut floors: std::collections::HashMap<Uuid, (Instant, u8)> =
@@ -4589,8 +4768,7 @@ async fn matchmaker_loop(
     let mut bot_floors: std::collections::HashMap<Uuid, Instant> = std::collections::HashMap::new();
     // Which users the matchmaker put into which match (game session id), so the
     // humans-first gate can tell another player's fight from this player's own.
-    let mut match_users: std::collections::HashMap<Uuid, Vec<Uuid>> =
-        std::collections::HashMap::new();
+    let mut match_users: MatchUsers = std::collections::HashMap::new();
     // Tickets currently held by the humans-first gate, so its log line fires on change.
     let mut gated: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     // The HTTP admission flag prevents normal arrivals during a deploy, while this
@@ -4613,7 +4791,7 @@ async fn matchmaker_loop(
                 .humans_first_cooldown_secs
                 .max(config.humans_first_active_cooldown_secs),
         ));
-        arrivals.retain(|(_, at)| cutoff.saturating_duration_since(*at) <= keep);
+        arrivals.retain(|(_, at, _)| cutoff.saturating_duration_since(*at) <= keep);
         match_users.retain(|gsid, _| {
             registry.has_match(*gsid)
                 || registry
@@ -4654,6 +4832,8 @@ async fn matchmaker_loop(
         let oldest_ticket = waiting.iter().min_by_key(|(_, s)| *s);
         let oldest = oldest_ticket.map(|(_, s)| *s);
         let oldest_user = oldest_ticket.map(|(t, _)| t.user_id);
+        let oldest_owner = oldest_ticket.map(|(t, _)| t.owner());
+        let oldest_world = oldest_ticket.map(|(t, _)| t.realm).unwrap_or_default();
         let oldest_tid = oldest_ticket.map(|(t, _)| t.ticket_id);
         let next = if draining {
             rx.recv().await
@@ -4689,7 +4869,9 @@ async fn matchmaker_loop(
             // deadline collapses to `solo_fallback_secs`. Nobody is left waiting
             // minutes for a player who left.
             let recent = oldest_user
-                .map(|me| others_recent(&arrivals, me, window, cutoff))
+                .map(|me| {
+                    others_recent(&world_arrivals(&arrivals, oldest_world), me, window, cutoff)
+                })
                 .unwrap_or(0);
             let now = Instant::now();
             let tid = oldest_tid.expect("waiting is non-empty");
@@ -4721,14 +4903,20 @@ async fn matchmaker_loop(
                     })
                     .count()
             };
-            let others_live = registry.live_human_count();
+            // Humans in live matches of this ticket's own world: a new-world ticket
+            // is never paired with a real-world fighter, so it does not wait for one.
+            let others_live = if oldest_world.is_new_app() {
+                world_live_humans(&world_match_users(&match_users, oldest_world), &registry)
+            } else {
+                registry.live_human_count()
+            };
             let immediate = oldest_ai_only
                 || oldest_user
                     .map(|u| is_immediate_bot_user(&config, u))
                     .unwrap_or(false);
-            let (floor, tier) = fallback_deadline(
+            let (floor, tier) = fallback_deadline_with_live(
                 &config,
-                &registry,
+                others_live,
                 since,
                 recent,
                 waiting_others,
@@ -4747,7 +4935,8 @@ async fn matchmaker_loop(
             // Humans first: while people are fighting each other (or just did), no AI.
             // Only gates the bot; a human in the queue is still paired at `floor`.
             let oldest_active = oldest_ticket_active(&waiting);
-            let (others_fighting, others_seen) = others_activity(
+            let (others_fighting, others_seen) = others_activity_in(
+                oldest_world,
                 &arrivals,
                 &match_users,
                 &registry,
@@ -4803,8 +4992,8 @@ async fn matchmaker_loop(
                 };
                 if gone {
                     waiting.retain(|(t, _)| t.ticket_id != tid);
-                    if let Some(user) = oldest_user {
-                        active_tickets.remove_queued(user, tid);
+                    if let Some(owner) = oldest_owner {
+                        active_tickets.remove_queued(owner, tid);
                     }
                     info!("matchmaker: Fight-AI-off ticket {tid} abandoned (RMS gone) — dropped");
                     continue;
@@ -4906,7 +5095,7 @@ async fn matchmaker_loop(
                 // Humans first, re-checked at the moment of handing out the AI: the
                 // partner last call expected may have vanished while others still fight.
                 let (fighting_now, seen_last) =
-                    others_activity(&arrivals, &match_users, &registry, lone.user_id);
+                    others_activity_in(lone.realm, &arrivals, &match_users, &registry, lone.user_id);
                 if !quick_due
                     && humans_matching_until(
                         &config,
@@ -4937,11 +5126,13 @@ async fn matchmaker_loop(
                 );
                 let lone_user_id = lone.user_id;
                 let lone_ticket_id = lone.ticket_id;
+                let lone_owner = lone.owner();
+                let lone_realm = lone.realm;
                 if let Some(game_session_id) = resolve(&registry, &config, &db, &[lone], 1).await {
-                    active_tickets.mark_matched(lone_user_id, lone_ticket_id, game_session_id);
-                    match_users.insert(game_session_id, vec![lone_user_id]);
+                    active_tickets.mark_matched(lone_owner, lone_ticket_id, game_session_id);
+                    match_users.insert(game_session_id, (lone_realm, vec![lone_user_id]));
                 } else {
-                    active_tickets.remove(lone_user_id, lone_ticket_id);
+                    active_tickets.remove(lone_owner, lone_ticket_id);
                 }
                 continue;
             }
@@ -4976,10 +5167,16 @@ async fn matchmaker_loop(
             // timer — the client saw a `Succeeded` for a match it had abandoned. Match
             // on both ticket_id AND user_id so a cancel can only drop THAT user's ticket.
             MatchmakerCommand::Cancel { ticket_id, user_id } => {
-                let before = waiting.len();
+                let cancelled: Vec<TicketOwner> = waiting
+                    .iter()
+                    .filter(|(t, _)| t.ticket_id == ticket_id && t.user_id == user_id)
+                    .map(|(t, _)| t.owner())
+                    .collect();
                 waiting.retain(|(t, _)| !(t.ticket_id == ticket_id && t.user_id == user_id));
-                if waiting.len() < before {
-                    active_tickets.remove_queued(user_id, ticket_id);
+                if !cancelled.is_empty() {
+                    for owner in cancelled {
+                        active_tickets.remove_queued(owner, ticket_id);
+                    }
                     info!(
                         "matchmaker: cancelled waiting ticket {ticket_id} (user {user_id}) — dequeued"
                     );
@@ -5012,7 +5209,7 @@ async fn matchmaker_loop(
             req.ticket_id, req.user_id
         );
         let live_ticket_id =
-            active_tickets.reserve_or_existing(req.user_id, req.ticket_id, &registry);
+            active_tickets.reserve_or_existing(req.owner(), req.ticket_id, &registry);
         if live_ticket_id != req.ticket_id {
             info!(
                 "matchmaker: duplicate create for user {} — returning existing live ticket {} instead of allocating {}",
@@ -5040,10 +5237,10 @@ async fn matchmaker_loop(
         let hold = if ai_only {
             None
         } else {
-            active_tickets.cooldown_until(req.user_id, Instant::now())
+            active_tickets.cooldown_until(req.owner(), Instant::now())
         };
         if hold.is_none() && !ai_only {
-            arrivals.push((req.user_id, Instant::now()));
+            arrivals.push((req.user_id, Instant::now(), req.realm));
         }
         crate::realm::scope(
             req.realm,
@@ -5170,7 +5367,7 @@ async fn refuse_full_tickets(
             continue;
         }
         if t.rms.is_gone().await {
-            active_tickets.remove_queued(t.user_id, t.ticket_id);
+            active_tickets.remove_queued(t.owner(), t.ticket_id);
             info!(
                 "matchmaker: arena full — waiting ticket {} abandoned (RMS gone), dropped",
                 t.ticket_id
@@ -5196,7 +5393,7 @@ async fn refuse_full_tickets(
             keep.push((t, since));
             continue;
         }
-        active_tickets.remove_queued(t.user_id, t.ticket_id);
+        active_tickets.remove_queued(t.owner(), t.ticket_id);
         registry.capacity.note_refusal();
         warn!(
             "matchmaker: arena FULL ({} slots in use, full for {:.0}s) — ticket {} (user {}) \
@@ -5248,7 +5445,7 @@ async fn resolve_pair(
     config: &ArenaConfig,
     db: &Option<DbPool>,
     active_tickets: &ActiveTickets,
-    match_users: &mut std::collections::HashMap<Uuid, Vec<Uuid>>,
+    match_users: &mut MatchUsers,
 ) {
     let (u1, t1, u2, t2) = (
         first.user_id,
@@ -5256,13 +5453,14 @@ async fn resolve_pair(
         second.user_id,
         second.ticket_id,
     );
+    let (o1, o2, realm) = (first.owner(), second.owner(), first.realm);
     if let Some(game_session_id) = resolve(registry, config, db, &[first, second], 0).await {
-        active_tickets.mark_matched_vs_human(u1, t1, game_session_id);
-        active_tickets.mark_matched_vs_human(u2, t2, game_session_id);
-        match_users.insert(game_session_id, vec![u1, u2]);
+        active_tickets.mark_matched_vs_human(o1, t1, game_session_id);
+        active_tickets.mark_matched_vs_human(o2, t2, game_session_id);
+        match_users.insert(game_session_id, (realm, vec![u1, u2]));
     } else {
-        active_tickets.remove(u1, t1);
-        active_tickets.remove(u2, t2);
+        active_tickets.remove(o1, t1);
+        active_tickets.remove(o2, t2);
     }
 }
 
@@ -5297,7 +5495,7 @@ async fn run_pairing_round(
     config: &ArenaConfig,
     db: &Option<DbPool>,
     active_tickets: &ActiveTickets,
-    match_users: &mut std::collections::HashMap<Uuid, Vec<Uuid>>,
+    match_users: &mut MatchUsers,
 ) -> Vec<Uuid> {
     let now = Instant::now();
     // AI-only test accounts sit out every pairing round (they get a bot instead).
@@ -5329,7 +5527,7 @@ async fn pair_humans(
     config: &ArenaConfig,
     db: &Option<DbPool>,
     active_tickets: &ActiveTickets,
-    match_users: &mut std::collections::HashMap<Uuid, Vec<Uuid>>,
+    match_users: &mut MatchUsers,
     now: Instant,
 ) -> Vec<Uuid> {
     let (new_app, real): (Vec<_>, Vec<_>) = std::mem::take(waiting)
@@ -5363,7 +5561,7 @@ async fn pair_humans_in_one_realm(
     config: &ArenaConfig,
     db: &Option<DbPool>,
     active_tickets: &ActiveTickets,
-    match_users: &mut std::collections::HashMap<Uuid, Vec<Uuid>>,
+    match_users: &mut MatchUsers,
     now: Instant,
 ) -> Vec<Uuid> {
     let shape: Vec<(Option<Skill>, Instant, Uuid)> = waiting
@@ -5519,7 +5717,9 @@ async fn resolve(
             for i in 0..bots {
                 let mut lo = match tokio::time::timeout(
                     std::time::Duration::from_millis(1500),
-                    load_loadout(db, ghost_id, None),
+                    // The match's world: a new-world match never loads a real
+                    // character, the debug ghost included.
+                    crate::realm::scope(realm, load_loadout(db, ghost_id, None)),
                 )
                 .await
                 {
@@ -5604,15 +5804,20 @@ async fn resolve(
                         BOT_LOAD_ATTEMPTS
                     );
                 }
-                load_bot_loadout(
-                    db,
-                    &human_char_uuid,
-                    human_skill,
-                    config,
-                    &ranking_config,
-                    human_live_trophies,
-                    game_session_id,
-                    &busy,
+                // In the match's world: a new-world player's AI is a copy of a
+                // NEW-world character, never of a real one (owner, 2026-12-26).
+                crate::realm::scope(
+                    realm,
+                    load_bot_loadout(
+                        db,
+                        &human_char_uuid,
+                        human_skill,
+                        config,
+                        &ranking_config,
+                        human_live_trophies,
+                        game_session_id,
+                        &busy,
+                    ),
                 )
             })
             .await
@@ -5807,7 +6012,11 @@ async fn resolve(
     }
     // #506: which account holds each ticket slot, so a reconnect from a new IP can
     // be checked against that account's authenticated requests.
-    let slot_accounts: Vec<Option<Uuid>> = tickets.iter().map(|t| Some(t.user_id)).collect();
+    // Each slot's account in the match's world ([`crate::realm::world_account`]):
+    // one account may hold a retail and a client6 slot at once, and a resume
+    // (`resumable_psid`) or IP sighting must only ever reach its own world's.
+    let slot_accounts: Vec<Option<Uuid>> =
+        tickets.iter().map(|t| Some(t.world_account())).collect();
     registry.set_slot_accounts(game_session_id, &slot_accounts);
     registry.set_slot_hides_guffaw(game_session_id, &hides_guffaw);
     registry.set_fairplay(game_session_id, fairplay);
@@ -6043,7 +6252,7 @@ pub async fn create_match(
 
     let new_ticket_id = Uuid::new_v4();
     let ticket_id = app_state.arena.active_tickets.reserve_or_existing(
-        session.session.user_id,
+        TicketOwner::of(session.session.user_id, crate::realm::current()),
         new_ticket_id,
         &app_state.arena.registry,
     );
@@ -6088,7 +6297,7 @@ pub async fn create_match(
         app_state
             .arena
             .active_tickets
-            .remove_queued(session.session.user_id, ticket_id);
+            .remove_queued(TicketOwner::of(session.session.user_id, crate::realm::current()), ticket_id);
         return Err(refusal);
     }
 
@@ -6146,7 +6355,7 @@ pub async fn create_match(
             app_state
                 .arena
                 .active_tickets
-                .remove_queued(session.session.user_id, ticket_id);
+                .remove_queued(TicketOwner::of(session.session.user_id, crate::realm::current()), ticket_id);
             BladeApiError::new(StatusCode::SERVICE_UNAVAILABLE, 4, 2)
         })?;
 
@@ -6177,7 +6386,7 @@ pub async fn cancel_match(
         &app_state.arena.active_tickets,
         &app_state.arena.registry,
         app_state.arena.config.prefight_cancel_cooldown_secs,
-        session.session.user_id,
+        TicketOwner::of(session.session.user_id, crate::realm::current()),
         ticket_id,
         Instant::now(),
     ) {
@@ -6193,7 +6402,7 @@ pub async fn cancel_match(
     app_state
         .arena
         .active_tickets
-        .remove_queued(session.session.user_id, ticket_id);
+        .remove_queued(TicketOwner::of(session.session.user_id, crate::realm::current()), ticket_id);
     // Route the cancel INTO the matchmaker actor so it actually DEQUEUES the ticket
     // from `waiting`. This was previously an acknowledged no-op, so a cancelled ticket
     // still zombie-resolved into a bot match on the solo-fallback timer (the client got
@@ -7412,11 +7621,11 @@ mod tests {
         let first_ticket = Uuid::new_v4();
         let duplicate_ticket = Uuid::new_v4();
         assert_eq!(
-            active.reserve_or_existing(user_id, first_ticket, &registry),
+            active.reserve_or_existing(TicketOwner::real(user_id), first_ticket, &registry),
             first_ticket
         );
         assert_eq!(
-            active.reserve_or_existing(user_id, duplicate_ticket, &registry),
+            active.reserve_or_existing(TicketOwner::real(user_id), duplicate_ticket, &registry),
             first_ticket
         );
 
@@ -7430,16 +7639,16 @@ mod tests {
             game_session_id,
             1,
         ));
-        active.mark_matched(user_id, first_ticket, game_session_id);
+        active.mark_matched(TicketOwner::real(user_id), first_ticket, game_session_id);
         assert_eq!(
-            active.reserve_or_existing(user_id, Uuid::new_v4(), &registry),
+            active.reserve_or_existing(TicketOwner::real(user_id), Uuid::new_v4(), &registry),
             first_ticket
         );
 
         registry.sweep_expired(Instant::now() + Duration::from_secs(46));
         let next_ticket = Uuid::new_v4();
         assert_eq!(
-            active.reserve_or_existing(user_id, next_ticket, &registry),
+            active.reserve_or_existing(TicketOwner::real(user_id), next_ticket, &registry),
             next_ticket
         );
     }
@@ -7453,7 +7662,7 @@ mod tests {
         let active = ActiveTickets::default();
         let user_id = Uuid::new_v4();
         let first_ticket = Uuid::new_v4();
-        active.reserve_or_existing(user_id, first_ticket, &registry);
+        active.reserve_or_existing(TicketOwner::real(user_id), first_ticket, &registry);
 
         let game_session_id = Uuid::new_v4();
         assert!(registry.allocate_with_bots(
@@ -7465,11 +7674,11 @@ mod tests {
             game_session_id,
             1,
         ));
-        active.mark_matched(user_id, first_ticket, game_session_id);
+        active.mark_matched(TicketOwner::real(user_id), first_ticket, game_session_id);
 
         // Control: mid-fight, a duplicate create still reuses the live ticket.
         assert_eq!(
-            active.reserve_or_existing(user_id, Uuid::new_v4(), &registry),
+            active.reserve_or_existing(TicketOwner::real(user_id), Uuid::new_v4(), &registry),
             first_ticket
         );
 
@@ -7482,7 +7691,7 @@ mod tests {
 
         let next_ticket = Uuid::new_v4();
         assert_eq!(
-            active.reserve_or_existing(user_id, next_ticket, &registry),
+            active.reserve_or_existing(TicketOwner::real(user_id), next_ticket, &registry),
             next_ticket,
             "a decided match must not pin the player's next search to the old ticket"
         );
@@ -8615,15 +8824,15 @@ mod no_show_375 {
         let active = ActiveTickets::default();
         let gsid = two_slot_match(&registry);
         let (user, ticket) = (Uuid::new_v4(), Uuid::new_v4());
-        active.reserve_or_existing(user, ticket, &registry);
-        active.mark_matched(user, ticket, gsid);
+        active.reserve_or_existing(TicketOwner::real(user), ticket, &registry);
+        active.mark_matched(TicketOwner::real(user), ticket, gsid);
         assert_eq!(
-            abandon_matched_ticket(&active, &registry, user, ticket),
+            abandon_matched_ticket(&active, &registry, TicketOwner::real(user), ticket),
             Some(gsid)
         );
         let next = Uuid::new_v4();
         assert_eq!(
-            active.reserve_or_existing(user, next, &registry),
+            active.reserve_or_existing(TicketOwner::real(user), next, &registry),
             next,
             "a re-create after the cancel must not be handed the abandoned ticket"
         );
@@ -8640,14 +8849,14 @@ mod no_show_375 {
             assert!(registry.admit(peer, psid, &[i as u8; 32]).is_some());
         }
         let (user, ticket) = (Uuid::new_v4(), Uuid::new_v4());
-        active.reserve_or_existing(user, ticket, &registry);
-        active.mark_matched(user, ticket, gsid);
+        active.reserve_or_existing(TicketOwner::real(user), ticket, &registry);
+        active.mark_matched(TicketOwner::real(user), ticket, gsid);
         assert_eq!(
-            abandon_matched_ticket(&active, &registry, user, ticket),
+            abandon_matched_ticket(&active, &registry, TicketOwner::real(user), ticket),
             None
         );
         assert_eq!(
-            active.reserve_or_existing(user, Uuid::new_v4(), &registry),
+            active.reserve_or_existing(TicketOwner::real(user), Uuid::new_v4(), &registry),
             ticket
         );
     }
@@ -8659,16 +8868,16 @@ mod no_show_375 {
         let active = ActiveTickets::default();
         let (user, ticket, gsid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         assert!(registry.allocate(&["p0".into(), "p1".into()], Vec::new(), gsid));
-        active.reserve_or_existing(user, ticket, &registry);
+        active.reserve_or_existing(TicketOwner::real(user), ticket, &registry);
         assert_eq!(
-            active.matched_game_session(user, ticket),
+            active.matched_game_session(TicketOwner::real(user), ticket),
             None,
             "still queued"
         );
-        active.mark_matched(user, ticket, gsid);
-        assert_eq!(active.matched_game_session(user, ticket), Some(gsid));
-        assert_eq!(active.matched_game_session(user, Uuid::new_v4()), None);
-        assert_eq!(active.matched_game_session(Uuid::new_v4(), ticket), None);
+        active.mark_matched(TicketOwner::real(user), ticket, gsid);
+        assert_eq!(active.matched_game_session(TicketOwner::real(user), ticket), Some(gsid));
+        assert_eq!(active.matched_game_session(TicketOwner::real(user), Uuid::new_v4()), None);
+        assert_eq!(active.matched_game_session(TicketOwner::real(Uuid::new_v4()), ticket), None);
     }
 }
 
@@ -8867,14 +9076,14 @@ mod pre_fight_quits_496 {
         // Paired with a human, match not started: cooldown.
         let active = ActiveTickets::default();
         let (user, t) = (Uuid::new_v4(), Uuid::new_v4());
-        active.reserve_or_existing(user, t, &registry);
+        active.reserve_or_existing(TicketOwner::real(user), t, &registry);
         let gsid = two_slot_match(&registry);
-        active.mark_matched_vs_human(user, t, gsid);
-        let (_, until) = cancel_matched_ticket(&active, &registry, 120, user, t, now).unwrap();
+        active.mark_matched_vs_human(TicketOwner::real(user), t, gsid);
+        let (_, until) = cancel_matched_ticket(&active, &registry, 120, TicketOwner::real(user), t, now).unwrap();
         assert_eq!(until, Some(now + StdDuration::from_secs(120)));
-        assert_eq!(active.cooldown_until(user, now), until);
+        assert_eq!(active.cooldown_until(TicketOwner::real(user), now), until);
         assert_eq!(
-            active.cooldown_until(user, now + StdDuration::from_secs(121)),
+            active.cooldown_until(TicketOwner::real(user), now + StdDuration::from_secs(121)),
             None,
             "it ends"
         );
@@ -8882,25 +9091,25 @@ mod pre_fight_quits_496 {
         // Paired with a bot: free.
         let active = ActiveTickets::default();
         let (user, t) = (Uuid::new_v4(), Uuid::new_v4());
-        active.reserve_or_existing(user, t, &registry);
-        active.mark_matched(user, t, two_slot_match(&registry));
-        let (_, until) = cancel_matched_ticket(&active, &registry, 120, user, t, now).unwrap();
+        active.reserve_or_existing(TicketOwner::real(user), t, &registry);
+        active.mark_matched(TicketOwner::real(user), t, two_slot_match(&registry));
+        let (_, until) = cancel_matched_ticket(&active, &registry, 120, TicketOwner::real(user), t, now).unwrap();
         assert_eq!(until, None);
-        assert_eq!(active.cooldown_until(user, now), None);
+        assert_eq!(active.cooldown_until(TicketOwner::real(user), now), None);
 
         // Still searching (not matched): free.
         let active = ActiveTickets::default();
         let (user, t) = (Uuid::new_v4(), Uuid::new_v4());
-        active.reserve_or_existing(user, t, &registry);
-        assert!(cancel_matched_ticket(&active, &registry, 120, user, t, now).is_none());
-        assert_eq!(active.cooldown_until(user, now), None);
+        active.reserve_or_existing(TicketOwner::real(user), t, &registry);
+        assert!(cancel_matched_ticket(&active, &registry, 120, TicketOwner::real(user), t, now).is_none());
+        assert_eq!(active.cooldown_until(TicketOwner::real(user), now), None);
 
         // Switched off.
         let active = ActiveTickets::default();
         let (user, t) = (Uuid::new_v4(), Uuid::new_v4());
-        active.reserve_or_existing(user, t, &registry);
-        active.mark_matched_vs_human(user, t, two_slot_match(&registry));
-        let (_, until) = cancel_matched_ticket(&active, &registry, 0, user, t, now).unwrap();
+        active.reserve_or_existing(TicketOwner::real(user), t, &registry);
+        active.mark_matched_vs_human(TicketOwner::real(user), t, two_slot_match(&registry));
+        let (_, until) = cancel_matched_ticket(&active, &registry, 0, TicketOwner::real(user), t, now).unwrap();
         assert_eq!(until, None, "0 = off");
     }
 
@@ -8910,7 +9119,7 @@ mod pre_fight_quits_496 {
     async fn a_player_in_the_cooldown_is_held_then_matched() {
         let active = Arc::new(ActiveTickets::default());
         let quitter = Uuid::new_v4();
-        active.start_cooldown(quitter, Instant::now() + StdDuration::from_secs(2));
+        active.start_cooldown(TicketOwner::real(quitter), Instant::now() + StdDuration::from_secs(2));
         let tx = spawn(config(0, 0, 0, 120), active.clone());
 
         let (q, mut rx_q) = ticket(quitter, None);
@@ -9852,14 +10061,14 @@ mod fight_ai_off_tests {
         tokio::time::sleep(StdDuration::from_millis(300)).await;
         let probe = Uuid::new_v4();
         assert_eq!(
-            active.reserve_or_existing(user, probe, &registry),
+            active.reserve_or_existing(TicketOwner::real(user), probe, &registry),
             tid,
             "control: while the client is there its ticket is the live one"
         );
         drop(rx_a);
         tokio::time::sleep(StdDuration::from_millis(2600)).await;
         assert_eq!(
-            active.reserve_or_existing(user, probe, &registry),
+            active.reserve_or_existing(TicketOwner::real(user), probe, &registry),
             probe,
             "the gone client's ticket still holds the account's reservation"
         );
@@ -10667,5 +10876,275 @@ mod realm_separation_tests {
         let window = Duration::from_millis(3500);
         assert!(!resolved_within(&mut recv_a, window).await);
         assert!(!resolved_within(&mut recv_b, Duration::from_millis(200)).await);
+    }
+    // ---- Owner, 2026-12-26: "new app players should only meet each other in
+    // arena. The two worlds and alts are separate, so they can be signed into
+    // both apps at the same time, even active at the same time."
+
+    /// The first message a ticket's feed gets: `Searching { ticket_id }`, the
+    /// live ticket the matchmaker filed it under.
+    async fn searching_ticket(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<MatchmakingMessage>,
+    ) -> Option<Uuid> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(MatchmakingMessage::Searching { ticket_id })) => return Some(ticket_id),
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    /// One account searching from BOTH apps at once gets two searches, one per
+    /// world. Control: the same account searching twice in one world is handed
+    /// its live ticket back (the duplicate-create rule, unchanged).
+    #[tokio::test]
+    async fn one_account_searches_in_both_worlds_at_once() {
+        let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
+        tokio::spawn(matchmaker_loop(
+            rx,
+            cfg(),
+            MatchRegistry::new(4),
+            Arc::new(ActiveTickets::default()),
+            None,
+        ));
+        let me = Uuid::new_v4();
+        let (rms_r, mut recv_r) = unbounded_channel();
+        let (rms_n, mut recv_n) = unbounded_channel();
+        let (rms_dup, mut recv_dup) = unbounded_channel();
+        let mut real = ticket(Realm::Real, rms_r);
+        let mut new = ticket(Realm::NewApp, rms_n);
+        let mut dup = ticket(Realm::Real, rms_dup);
+        real.user_id = me;
+        new.user_id = me;
+        dup.user_id = me;
+        let (real_id, new_id) = (real.ticket_id, new.ticket_id);
+        tx.send(MatchmakerCommand::Enqueue(real)).unwrap();
+        tx.send(MatchmakerCommand::Enqueue(new)).unwrap();
+        assert_eq!(searching_ticket(&mut recv_r).await, Some(real_id));
+        assert_eq!(
+            searching_ticket(&mut recv_n).await,
+            Some(new_id),
+            "the client6 search is its own, not the retail one"
+        );
+        // Control: a second retail create is handed the live retail ticket.
+        tx.send(MatchmakerCommand::Enqueue(dup)).unwrap();
+        assert_eq!(searching_ticket(&mut recv_dup).await, Some(real_id));
+        // And the two searches of one account never pair with each other.
+        assert!(!resolved_within(&mut recv_r, Duration::from_millis(800)).await);
+        assert!(!resolved_within(&mut recv_n, Duration::from_millis(100)).await);
+    }
+
+    /// The per-world ticket state itself: reservation, match and pre-fight
+    /// cooldown of one world never answer for the other. Each assertion's
+    /// control is the old key (the account alone), under which they collide.
+    #[test]
+    fn per_world_ticket_state_is_independent() {
+        let registry = MatchRegistry::new(4);
+        let active = ActiveTickets::default();
+        let me = Uuid::new_v4();
+        let (real, new) = (TicketOwner::of(me, Realm::Real), TicketOwner::of(me, Realm::NewApp));
+        let (t_real, t_new) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(active.reserve_or_existing(real, t_real, &registry), t_real);
+        assert_eq!(active.reserve_or_existing(new, t_new, &registry), t_new);
+        let gsid = Uuid::new_v4();
+        active.mark_matched(real, t_real, gsid);
+        assert_eq!(active.matched_game_session(real, t_real), Some(gsid));
+        assert_eq!(active.matched_game_session(new, t_new), None);
+        let now = Instant::now();
+        active.start_cooldown(new, now + Duration::from_secs(60));
+        assert!(active.cooldown_until(new, now).is_some());
+        assert_eq!(active.cooldown_until(real, now), None, "a client6 cooldown does not hold retail");
+        active.remove_queued(new, t_new);
+        assert_eq!(active.matched_game_session(real, t_real), Some(gsid), "retail match kept");
+        // The real world's key is the account id itself: retail is unchanged.
+        assert_eq!(real, TicketOwner(me));
+        // CONTROL: keyed by the account alone, the second world's search was
+        // handed the first one's ticket.
+        let old = ActiveTickets::default();
+        assert_eq!(old.reserve_or_existing(TicketOwner(me), t_real, &registry), t_real);
+        assert_eq!(old.reserve_or_existing(TicketOwner(me), t_new, &registry), t_real);
+    }
+
+    /// A match records each slot's account in its world, so a client6 arena
+    /// socket can never resume the retail match the same account is in.
+    #[test]
+    fn a_match_slot_is_held_by_the_account_in_its_world() {
+        let (tx, _rx) = unbounded_channel();
+        let mut t = ticket(Realm::NewApp, tx);
+        let me = Uuid::new_v4();
+        t.user_id = me;
+        assert_ne!(t.world_account(), me);
+        assert_eq!(t.world_account(), crate::realm::world_account(me, Realm::NewApp));
+        let (tx, _rx) = unbounded_channel();
+        let mut r = ticket(Realm::Real, tx);
+        r.user_id = me;
+        assert_eq!(r.world_account(), me, "control: a retail slot keeps the account id");
+        let src = include_str!("matchmaker.rs");
+        assert!(
+            src.contains("tickets.iter().map(|t| Some(t.world_account())).collect();"),
+            "resolve must hand the registry world accounts"
+        );
+    }
+
+    /// The managed roster and the legacy env roster name REAL characters, so a
+    /// new-world match never draws from them. Control: the real world does.
+    #[test]
+    fn the_new_world_never_uses_the_real_rosters() {
+        for (managed, legacy) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(
+                roster_source_in(Realm::NewApp, managed, legacy),
+                BotRosterSource::WideFallback,
+                "managed {managed} legacy {legacy}"
+            );
+            assert_eq!(
+                roster_source_in(Realm::Real, managed, legacy),
+                roster_source(managed, legacy),
+                "control: real world unchanged"
+            );
+        }
+        assert_eq!(roster_source_in(Realm::Real, true, false), BotRosterSource::Managed);
+        // The draw runs in the match's world; pinned in source because deleting
+        // the scope compiles cleanly and silently draws real characters again.
+        let src = include_str!("matchmaker.rs");
+        let fill = src.split("\nasync fn resolve(").nth(1).expect("resolve");
+        let fill = &fill[..fill.find("\nasync fn ").unwrap_or(fill.len())];
+        assert!(fill.contains("// PRODUCTION BOT FILL"), "the bot fill is inside resolve");
+        let scope_at = fill.find("crate::realm::scope(\n                    realm,\n                    load_bot_loadout(");
+        assert!(scope_at.is_some(), "the bot draw must run in the match's realm");
+    }
+
+    /// The wait signals of a new-world ticket count only new-world humans: a
+    /// real-world fight is nobody it can be paired with. Control: the real
+    /// world counts the same entries it always did.
+    #[test]
+    fn a_new_world_ticket_does_not_wait_for_real_world_humans() {
+        let registry = MatchRegistry::new(4);
+        let now = Instant::now();
+        let (me, them) = (Uuid::new_v4(), Uuid::new_v4());
+        let arrivals = vec![(them, now, Realm::Real)];
+        let mut match_users: MatchUsers = Default::default();
+        match_users.insert(Uuid::new_v4(), (Realm::Real, vec![them]));
+        let (live, seen) = others_activity_in(Realm::NewApp, &arrivals, &match_users, &registry, me);
+        assert!(!live && seen.is_none(), "nobody of my world: {live} {seen:?}");
+        assert_eq!(others_recent(&world_arrivals(&arrivals, Realm::NewApp), me, Duration::from_secs(300), now), 0);
+        // Control: the real world sees that human.
+        let (_, seen) = others_activity_in(Realm::Real, &arrivals, &match_users, &registry, me);
+        assert_eq!(seen, Some(now));
+        assert_eq!(others_recent(&world_arrivals(&arrivals, Realm::Real), me, Duration::from_secs(300), now), 1);
+    }
+
+    /// Against a real Postgres with every migration applied and the new world's
+    /// schema mirrored (`NEWAPP_FULL_DB_URL`, a disposable database): a
+    /// new-world match draws its AI from the new world's characters, never from
+    /// the real roster. Control: the same draw in the real world takes the
+    /// roster's real character.
+    #[tokio::test]
+    async fn the_new_world_draws_its_ai_only_from_new_world_characters() {
+        use diesel::sql_types::{Jsonb, Uuid as SqlUuid};
+        use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+        let Ok(url) = std::env::var("NEWAPP_FULL_DB_URL") else {
+            eprintln!("SKIP: NEWAPP_FULL_DB_URL unset — new-world AI draw NOT verified against Postgres");
+            return;
+        };
+        let real_pool = bb8::Pool::builder()
+            .max_size(2)
+            .connection_timeout(Duration::from_secs(10))
+            .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(&url))
+            .await
+            .unwrap();
+        let new_pool = bb8::Pool::builder()
+            .max_size(2)
+            .connection_timeout(Duration::from_secs(10))
+            .build(crate::new_app_manager(&url))
+            .await
+            .unwrap();
+        let db = Some(crate::DbPool::from(real_pool).with_new_app(new_pool));
+        let pool = db.as_ref().unwrap();
+        let mut conn = pool.get_in(Realm::Real).await.unwrap();
+        diesel::sql_query("SET statement_timeout = '20s'").execute(&mut conn).await.unwrap();
+        diesel::sql_query("SELECT public.newapp_ensure_schema()").execute(&mut conn).await.unwrap();
+
+        let (real_id, new_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let (real_user, new_user) = (Uuid::new_v4(), Uuid::new_v4());
+        let insert = |table: &'static str, id: Uuid, user: Uuid| {
+            let row = super::bot_pick_tests::renderable_row(id);
+            diesel::sql_query(format!(
+                "INSERT INTO {table} (id, user_id, character, data, inventory, wallet, server_state) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)"
+            ))
+            .bind::<SqlUuid, _>(id)
+            .bind::<SqlUuid, _>(user)
+            .bind::<Jsonb, _>(serde_json::to_value(&row.character.0).unwrap())
+            .bind::<Jsonb, _>(serde_json::to_value(&row.data.0).unwrap())
+            .bind::<Jsonb, _>(serde_json::to_value(&row.inventory.0).unwrap())
+            .bind::<Jsonb, _>(serde_json::to_value(&row.wallet.0).unwrap())
+            .bind::<Jsonb, _>(serde_json::to_value(&row.server_state.0).unwrap())
+        };
+        diesel::sql_query("INSERT INTO public.users (id, secret_id, data) VALUES ($1, gen_random_uuid(), '{}')")
+            .bind::<SqlUuid, _>(real_user)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        insert("public.characters", real_id, real_user).execute(&mut conn).await.unwrap();
+        insert("newapp.characters", new_id, new_user).execute(&mut conn).await.unwrap();
+        diesel::sql_query("INSERT INTO public.arena_ai_mimics (character_id) VALUES ($1)")
+            .bind::<SqlUuid, _>(real_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        diesel::sql_query(
+            "INSERT INTO public.arena_ai_mimic_control (singleton, managed) VALUES (true, true) \
+             ON CONFLICT (singleton) DO UPDATE SET managed = true",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        drop(conn);
+
+        let config = cfg();
+        let busy = std::collections::HashSet::new();
+        let human = Uuid::new_v4().to_string();
+        let drawn_in = |realm: Realm| {
+            let db = &db;
+            let config = &config;
+            let busy = &busy;
+            let human = human.clone();
+            async move {
+                crate::realm::scope(
+                    realm,
+                    pick_bot_loadout(db, &human, None, config, Uuid::new_v4(), busy),
+                )
+                .await
+                .character_uuid
+                .to_lowercase()
+            }
+        };
+        let new_world = drawn_in(Realm::NewApp).await;
+        let real_world = drawn_in(Realm::Real).await;
+
+        let mut conn = pool.get_in(Realm::Real).await.unwrap();
+        for sql in [
+            "DELETE FROM public.arena_ai_mimics WHERE character_id = $1",
+            "DELETE FROM public.characters WHERE id = $1",
+            "DELETE FROM newapp.characters WHERE id = $1",
+        ] {
+            let id = if sql.contains("newapp") { new_id } else { real_id };
+            diesel::sql_query(sql).bind::<SqlUuid, _>(id).execute(&mut conn).await.unwrap();
+        }
+        diesel::sql_query("DELETE FROM public.users WHERE id = $1")
+            .bind::<SqlUuid, _>(real_user)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(new_world, new_id.to_string(), "the new world's AI is a new-world character");
+        assert_ne!(new_world, real_id.to_string());
+        assert_eq!(
+            real_world,
+            real_id.to_string(),
+            "control: the real world draws the roster's real character"
+        );
     }
 }

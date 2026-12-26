@@ -827,13 +827,20 @@ impl SessionStore {
     /// holds the rms socket the client keeps open while it runs (it reconnects it
     /// about once a minute and after every app pause). Empty right after a restart,
     /// until the client's next request.
+    ///
+    /// Only the sessions of the caller's world count while the new world is on
+    /// ([`crate::realm::current_session_scope`]): a client6 game holds the NEW
+    /// world's copy in memory, never the real character a web action changes.
     pub async fn user_activity(&self, user_id: Uuid) -> UserActivity {
+        let scope = crate::realm::current_session_scope(crate::realm::current().is_new_app());
         let sessions: Vec<Arc<Session>> = self
             .map
             .lock()
             .unwrap()
             .values()
-            .filter(|s| s.user_id == user_id)
+            .filter(|s| {
+                s.user_id == user_id && crate::realm::session_in_scope(scope, s.is_new_app())
+            })
             .cloned()
             .collect();
         let now = std::time::Instant::now();
@@ -865,10 +872,25 @@ impl SessionStore {
 
     /// Like [`Self::evict_other_sessions_for_user`], but spares every session in `keep`.
     pub fn evict_other_sessions_for_user_keeping(&self, user_id: Uuid, keep: &[Uuid]) -> Vec<Uuid> {
+        self.evict_other_sessions_for_user_in(user_id, keep, None)
+    }
+
+    /// [`Self::evict_other_sessions_for_user_keeping`] limited to the sessions of
+    /// one world (`scope`, [`crate::realm::session_scope`]); `None` = every world.
+    pub fn evict_other_sessions_for_user_in(
+        &self,
+        user_id: Uuid,
+        keep: &[Uuid],
+        scope: Option<crate::realm::Realm>,
+    ) -> Vec<Uuid> {
         let mut locked = self.map.lock().unwrap();
         let doomed: Vec<Uuid> = locked
             .iter()
-            .filter(|(id, s)| !keep.contains(id) && s.user_id == user_id)
+            .filter(|(id, s)| {
+                !keep.contains(id)
+                    && s.user_id == user_id
+                    && crate::realm::session_in_scope(scope, s.is_new_app())
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in &doomed {
@@ -958,6 +980,30 @@ pub(crate) const LOAD_SESSION_SQL: &str = "SELECT s.user_id, s.secret_user_id, s
 /// `sessions` migration). Best-effort: a DB hiccup must NOT fail login — the session
 /// still works in-memory this run; only cross-restart survival is lost.
 pub async fn persist_session(db: &DbPool, session_id: Uuid, session: &Session) {
+    // The new-app world: a session minted by a client6 request (the middleware
+    // ran this handler in the new world) belongs to the new world from its first
+    // moment, not from its first later request. Marked before anything can fail.
+    let new_app = crate::realm::current().is_new_app();
+    if new_app {
+        session.mark_new_app();
+    }
+    persist_session_row(db, session_id, session).await;
+    if new_app {
+        persist_session_realm(db, session_id).await;
+        // Copy the account into the new world at sign-in. Best-effort here: the
+        // middleware runs the same (idempotent) copy before the session's next
+        // request and refuses that request with 503 if it still fails, so a
+        // failure now can never let a handler see a half world.
+        if let Err(e) = crate::realm::ensure_world(db, session.user_id).await {
+            log::error!(
+                "new-app world: copy at sign-in for account {} failed (retried on the next request): {e}",
+                session.user_id
+            );
+        }
+    }
+}
+
+async fn persist_session_row(db: &DbPool, session_id: Uuid, session: &Session) {
     use diesel_async::RunQueryDsl; // scoped here so it doesn't shadow AtomicU64::load in `sync`
     let mut conn = match db.get().await {
         Ok(c) => c,
@@ -1109,15 +1155,37 @@ pub async fn claim_account_for_this_device_keeping(
     session_id: Uuid,
     same_device: Option<Uuid>,
 ) {
+    // The world of the session being kept: a sign-in displaces only the other
+    // sessions of its own world while the new world is on, so the retail app
+    // and client6 each keep one ([`crate::realm::session_scope`]). Every login
+    // path persists (and so marks) its session before claiming.
+    let minted_new_app = store
+        .get(session_id)
+        .map(|s| s.is_new_app())
+        .unwrap_or_else(|| crate::realm::current().is_new_app());
+    let scope = crate::realm::current_session_scope(minted_new_app);
+    claim_account_in_scope(store, db, user_id, session_id, same_device, scope).await
+}
+
+/// [`claim_account_for_this_device_keeping`] for an explicit world `scope`.
+pub(crate) async fn claim_account_in_scope(
+    store: &SessionStore,
+    db: &DbPool,
+    user_id: Uuid,
+    session_id: Uuid,
+    same_device: Option<Uuid>,
+    scope: Option<crate::realm::Realm>,
+) {
     let keep: Vec<Uuid> = std::iter::once(session_id).chain(same_device).collect();
-    let evicted = store.evict_other_sessions_for_user_keeping(user_id, &keep);
+    let evicted = store.evict_other_sessions_for_user_in(user_id, &keep, scope);
     if evicted.is_empty() {
         return;
     }
     log::info!(
-        "session: user {user_id} signed in on a new device — evicted {} other live session(s); \
-         the displaced device will reload from the start on its next request (no login needed)",
+        "session: user {user_id} signed in on a new device — evicted {} other live session(s) \
+         ({}); the displaced device will reload from the start on its next request (no login needed)",
         evicted.len(),
+        scope.map_or("every world", |r| r.as_str()),
     );
 
     use diesel_async::RunQueryDsl;
@@ -1128,18 +1196,26 @@ pub async fn claim_account_for_this_device_keeping(
             return;
         }
     };
-    if let Err(e) = diesel::sql_query(
-        "DELETE FROM sessions WHERE user_id = $1 AND session_id <> $2 AND session_id <> $3",
-    )
+    if let Err(e) = diesel::sql_query(EVICT_OTHER_SESSIONS_SQL)
     .bind::<diesel::sql_types::Uuid, _>(user_id)
     .bind::<diesel::sql_types::Uuid, _>(session_id)
     .bind::<diesel::sql_types::Uuid, _>(same_device.unwrap_or(session_id))
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(scope.map(|r| r.as_str()))
     .execute(&mut conn)
     .await
     {
         log::warn!("session: could not evict old sessions from the database: {e}");
     }
 }
+
+/// The persisted half of the one-session rule: delete the account's other rows,
+/// only those of world `$4` when it is given (`real` / `new_app`, the values of
+/// [`crate::realm::Realm::as_str`]; a NULL `sessions.realm` is a real session).
+/// `realm` is read through `to_jsonb` like [`LOAD_SESSION_SQL`] does, so the
+/// statement also runs on a table that predates the column.
+pub(crate) const EVICT_OTHER_SESSIONS_SQL: &str = "DELETE FROM sessions s \
+     WHERE s.user_id = $1 AND s.session_id <> $2 AND s.session_id <> $3 \
+       AND ($4::text IS NULL OR COALESCE(to_jsonb(s)->>'realm', 'real') = $4)";
 
 /// Drop every live session of `user_id` after its live character row was swapped
 /// to another alt (`switch-alt`), in memory and in the `sessions` table.
@@ -1154,8 +1230,13 @@ pub async fn claim_account_for_this_device_keeping(
 /// "displaced device" path a second phone takes ([`claim_account_for_this_device`]).
 ///
 /// Best-effort on the DB for the same reason as the login path.
+///
+/// Only the world the switch ran in: `switch-alt` rewrites that world's
+/// character row (the web's import-token route runs in the real world), so a
+/// client6 game holding the new world's copy is not disturbed by it.
 pub async fn release_account_after_alt_switch(store: &SessionStore, db: &DbPool, user_id: Uuid) {
-    let evicted = store.evict_all_sessions_for_user(user_id);
+    let scope = crate::realm::current_session_scope(crate::realm::current().is_new_app());
+    let evicted = store.evict_other_sessions_for_user_in(user_id, &[], scope);
     use diesel_async::RunQueryDsl;
     let mut conn = match db.get().await {
         Ok(c) => c,
@@ -1164,8 +1245,11 @@ pub async fn release_account_after_alt_switch(store: &SessionStore, db: &DbPool,
             return;
         }
     };
-    match diesel::sql_query("DELETE FROM sessions WHERE user_id = $1")
+    match diesel::sql_query(EVICT_OTHER_SESSIONS_SQL)
         .bind::<diesel::sql_types::Uuid, _>(user_id)
+        .bind::<diesel::sql_types::Uuid, _>(Uuid::nil())
+        .bind::<diesel::sql_types::Uuid, _>(Uuid::nil())
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(scope.map(|r| r.as_str()))
         .execute(&mut conn)
         .await
     {
@@ -1437,8 +1521,8 @@ mod one_device_owns_the_account {
             .split("pub async fn release_account_after_alt_switch(")
             .nth(1)
             .expect("the helper exists");
-        assert!(body.contains("evict_all_sessions_for_user(user_id)"));
-        assert!(body.contains("DELETE FROM sessions WHERE user_id = $1\""));
+        assert!(body.contains("evict_other_sessions_for_user_in(user_id, &[], scope)"));
+        assert!(body.contains("sql_query(EVICT_OTHER_SESSIONS_SQL)"));
     }
 
     /// The database half is not optional: sessions are repopulated from the
@@ -1451,6 +1535,172 @@ mod one_device_owns_the_account {
             .split("pub async fn claim_account_for_this_device(")
             .nth(1)
             .expect("the helper exists");
-        assert!(body.contains("DELETE FROM sessions WHERE user_id = $1 AND session_id <> $2"));
+        assert!(body.contains("sql_query(EVICT_OTHER_SESSIONS_SQL)"));
+        assert!(super::EVICT_OTHER_SESSIONS_SQL.contains(
+            "DELETE FROM sessions s WHERE s.user_id = $1 AND s.session_id <> $2"
+        ));
+    }
+}
+
+/// Owner, 2026-12-26: *"The two worlds and alts are separate, so they can be
+/// signed into both apps at the same time, even active at the same time."*
+///
+/// While the new world is on, the one-session rule holds per (account, world).
+/// Each test has a control that fails on the old rule (one session per account
+/// across both worlds).
+#[cfg(test)]
+mod one_session_per_world {
+    use super::{Session, SessionStore};
+    use crate::realm::{Realm, session_scope};
+    use std::{sync::Arc, time::Duration};
+    use uuid::Uuid;
+
+    fn store() -> SessionStore {
+        SessionStore::new(Duration::from_secs(3600))
+    }
+
+    fn add(s: &SessionStore, user: Uuid, new_app: bool) -> Uuid {
+        let session = Session::new(user, Uuid::new_v4(), Duration::from_secs(3600));
+        if new_app {
+            session.mark_new_app();
+        }
+        s.store_new_session(Arc::new(session))
+    }
+
+    /// What a sign-in does to the store, with the world switch `enabled`.
+    fn sign_in(s: &SessionStore, user: Uuid, new_app: bool, enabled: bool) -> (Uuid, Vec<Uuid>) {
+        let id = add(s, user, new_app);
+        let evicted = s.evict_other_sessions_for_user_in(user, &[id], session_scope(enabled, new_app));
+        (id, evicted)
+    }
+
+    #[test]
+    fn a_client6_sign_in_does_not_sign_the_retail_app_out() {
+        let s = store();
+        let me = Uuid::new_v4();
+        let (retail, _) = sign_in(&s, me, false, true);
+        let (client6, evicted) = sign_in(&s, me, true, true);
+        assert!(evicted.is_empty(), "nothing displaced: {evicted:?}");
+        assert!(s.contains(retail) && s.contains(client6), "both live");
+        // And the other way round: a retail sign-in keeps the client6 session.
+        let (retail2, evicted) = sign_in(&s, me, false, true);
+        assert_eq!(evicted, vec![retail], "only the older RETAIL session goes");
+        assert!(s.contains(client6) && s.contains(retail2));
+
+        // CONTROL: the old rule (one session per account, every world) signs the
+        // retail app out at the client6 sign-in.
+        let old = store();
+        let retail = add(&old, me, false);
+        let client6 = add(&old, me, true);
+        assert_eq!(old.evict_other_sessions_for_user_keeping(me, &[client6]), vec![retail]);
+    }
+
+    #[test]
+    fn inside_one_world_the_newest_sign_in_still_wins() {
+        let s = store();
+        let me = Uuid::new_v4();
+        let (retail, _) = sign_in(&s, me, false, true);
+        let (first6, _) = sign_in(&s, me, true, true);
+        let (second6, evicted) = sign_in(&s, me, true, true);
+        assert_eq!(evicted, vec![first6], "a second client6 device displaces the first");
+        assert!(s.contains(second6) && s.contains(retail));
+    }
+
+    #[test]
+    fn with_the_world_off_one_session_spans_both_apps_as_before() {
+        // Off (or closed): both apps play the real world; two live sessions
+        // would be two clients writing the same characters.
+        let s = store();
+        let me = Uuid::new_v4();
+        let (marked, _) = sign_in(&s, me, true, true);
+        let (retail, evicted) = sign_in(&s, me, false, false);
+        assert_eq!(evicted, vec![marked]);
+        assert!(s.contains(retail));
+    }
+
+    #[test]
+    fn alts_stay_separate_accounts() {
+        let s = store();
+        let (main, alt) = (Uuid::new_v4(), Uuid::new_v4());
+        let (main_retail, _) = sign_in(&s, main, false, true);
+        let (alt_retail, evicted) = sign_in(&s, alt, false, true);
+        assert!(evicted.is_empty());
+        let (_alt6, evicted) = sign_in(&s, alt, true, true);
+        assert!(evicted.is_empty());
+        assert!(s.contains(main_retail) && s.contains(alt_retail));
+    }
+
+    #[test]
+    fn an_alt_switch_in_the_real_world_leaves_the_client6_session() {
+        let s = store();
+        let me = Uuid::new_v4();
+        let (retail, _) = sign_in(&s, me, false, true);
+        let (client6, _) = sign_in(&s, me, true, true);
+        let evicted = s.evict_other_sessions_for_user_in(me, &[], session_scope(true, false));
+        assert_eq!(evicted, vec![retail]);
+        assert!(s.contains(client6));
+        // Control: with the world off the switch drops both, as before.
+        let retail = add(&s, me, false);
+        let mut all = s.evict_other_sessions_for_user_in(me, &[], session_scope(false, false));
+        all.sort();
+        let mut want = vec![retail, client6];
+        want.sort();
+        assert_eq!(all, want);
+    }
+
+    /// The whole claim, as every login path runs it: persisted (marked) first,
+    /// then claimed, the world read off the kept session. Needs no database:
+    /// the persisted half is best-effort and skipped when the pool is down.
+    #[tokio::test]
+    async fn the_claim_reads_the_world_off_the_kept_session() {
+        let manager = diesel_async::pooled_connection::AsyncDieselConnectionManager::<
+            diesel_async::AsyncPgConnection,
+        >::new("postgres://127.0.0.1:1/none");
+        let pool: crate::DbPool = bb8::Pool::builder()
+            .max_size(1)
+            .connection_timeout(Duration::from_millis(200))
+            .build_unchecked(manager)
+            .into();
+        let s = store();
+        let me = Uuid::new_v4();
+        let retail = add(&s, me, false);
+        let client6 = add(&s, me, true);
+        super::claim_account_in_scope(&s, &pool, me, client6, None, session_scope(true, true))
+            .await;
+        assert!(s.contains(retail), "world on: retail survives the client6 claim");
+        // Control: the same claim with the world off displaces it.
+        super::claim_account_in_scope(&s, &pool, me, client6, None, session_scope(false, true))
+            .await;
+        assert!(!s.contains(retail));
+        let _ = Realm::Real;
+    }
+
+    /// Both sessions answer at once: each stays a valid session in the store
+    /// while the other makes requests (the request counter is per session).
+    #[test]
+    fn both_sessions_can_make_calls_at_the_same_time() {
+        let s = Arc::new(store());
+        let me = Uuid::new_v4();
+        let (retail, _) = sign_in(&s, me, false, true);
+        let (client6, _) = sign_in(&s, me, true, true);
+        let handles: Vec<_> = [retail, client6]
+            .into_iter()
+            .map(|id| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    let start = s.get(id).unwrap().request_count.load(std::sync::atomic::Ordering::Relaxed);
+                    for _ in 0..500 {
+                        let sess = s.get(id).expect("still live");
+                        sess.note_request();
+                        sess.request_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    s.get(id).unwrap().request_count.load(std::sync::atomic::Ordering::Relaxed) - start
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 500, "each session counts only its own calls");
+        }
+        assert!(s.contains(retail) && s.contains(client6));
     }
 }
