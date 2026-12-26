@@ -45,6 +45,28 @@
 //! * The armour a door could not fit is on the holder's own `server_state`, so
 //!   its payout (as soon as it fits, tracker #743) follows that character and
 //!   nobody else.
+//! * **Any authenticated game request binds too** (owner, 2026-12-26): a player
+//!   who kept the app open from the day before made no `/announcements` request
+//!   all day and was never offered the door (day 24: Wuuthrad). The request
+//!   wrapper in `main.rs` calls [`note_request`], which binds the live alt at the
+//!   account's first game request of the day — at most one attempt per arena
+//!   user per day, spawned, never in the request's way.
+//!
+//! # Make-up doors
+//!
+//! Owner, 2026-12-26: a player who was in the game on a door's day and did not
+//! get the door gets it afterwards. What is owed is a row of
+//! `december_2026_door_makeups` per (account, day), written after review by
+//! `scripts/december_door_makeups.py`. The oldest unpaid one is offered — ONE
+//! at a time, the next once it is claimed — to whichever character of the
+//! account checks in next (so it follows the player, not the alt that missed
+//! it), under its own gift id ([`december_2026::makeup_gift_id`]). Its claim
+//! pays the door's contents as in force, except the gear, which goes straight
+//! to `deferredGiftGear` and is paid by the held-back-gear gift as room allows:
+//! the client is never shown 12 armour pieces at once (the very thing that kept
+//! nine day-24 holders from claiming). Never twice: the row is locked and
+//! marked paid in the claim's transaction, and a character that already holds
+//! the door's or the make-up's claim is not paid again.
 
 use std::collections::{HashMap, HashSet};
 
@@ -79,6 +101,30 @@ SELECT c.user_id,
   FROM characters c
  WHERE c.id = $1";
 
+/// The live alt of a character row and the account it plays for
+/// ([`ACCOUNT_SQL`]).
+#[derive(QueryableByName, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Live {
+    #[diesel(sql_type = SqlUuid)]
+    pub user_id: Uuid,
+    #[diesel(sql_type = SqlUuid)]
+    pub alt: Uuid,
+    #[diesel(sql_type = SqlUuid)]
+    pub account: Uuid,
+}
+
+/// [`Live`] for `character_id`; `None` for a row that does not exist.
+pub async fn live_account(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+) -> Result<Option<Live>, diesel::result::Error> {
+    diesel::sql_query(ACCOUNT_SQL)
+        .bind::<SqlUuid, _>(character_id)
+        .get_result(conn)
+        .await
+        .optional()
+}
+
 /// Whether the character playing `character_id` holds the door of `day` for
 /// its account, binding it to the door if the account has no holder for that
 /// day yet. `rehearsal` keeps a rehearsing test character's binding apart from
@@ -94,15 +140,6 @@ pub async fn holds_door(
     now: i64,
 ) -> Result<bool, diesel::result::Error> {
     #[derive(QueryableByName)]
-    struct Live {
-        #[diesel(sql_type = SqlUuid)]
-        user_id: Uuid,
-        #[diesel(sql_type = SqlUuid)]
-        alt: Uuid,
-        #[diesel(sql_type = SqlUuid)]
-        account: Uuid,
-    }
-    #[derive(QueryableByName)]
     struct Holder {
         #[diesel(sql_type = SqlUuid)]
         user_id: Uuid,
@@ -110,12 +147,7 @@ pub async fn holds_door(
         alt_uuid: Uuid,
     }
     let day = i16::try_from(day).unwrap_or(i16::MAX);
-    let Some(live): Option<Live> = diesel::sql_query(ACCOUNT_SQL)
-        .bind::<SqlUuid, _>(character_id)
-        .get_result(conn)
-        .await
-        .optional()?
-    else {
+    let Some(live) = live_account(conn, character_id).await? else {
         return Ok(false);
     };
     // Waits for a concurrent binder of the same (account, day) to commit, so
@@ -267,6 +299,263 @@ pub fn door_announcements(
         .collect()
 }
 
+// --- binding on any request -------------------------------------------------
+
+/// Which arena users have already had today's door bound (or attempted) by
+/// [`note_request`]: one day's worth, forgotten when the day changes.
+#[derive(Debug, Default)]
+pub struct BindDedupe {
+    day: Option<u32>,
+    seen: HashSet<Uuid>,
+}
+
+impl BindDedupe {
+    /// `true` when `user` has not been tried for door `day` yet (and records
+    /// it as tried). A new day forgets the old one.
+    pub fn first_today(&mut self, user: Uuid, day: u32) -> bool {
+        if self.day != Some(day) {
+            self.day = Some(day);
+            self.seen.clear();
+        }
+        self.seen.insert(user)
+    }
+
+    /// Forget `user` for `day`, so the next request tries again (the bind
+    /// failed, or there was no character row to bind yet).
+    pub fn forget(&mut self, user: Uuid, day: u32) {
+        if self.day == Some(day) {
+            self.seen.remove(&user);
+        }
+    }
+}
+
+fn bind_dedupe() -> &'static std::sync::Mutex<BindDedupe> {
+    static D: std::sync::OnceLock<std::sync::Mutex<BindDedupe>> = std::sync::OnceLock::new();
+    D.get_or_init(Default::default)
+}
+
+/// Bind today's door for the account of `user` at its first authenticated game
+/// request of the day, whatever the request is (owner, 2026-12-26) — not only
+/// at `/announcements`, which a client left open since the day before never
+/// sends. Same rule and same race safety as [`holds_door`]: the alt live on the
+/// user's character row now is bound if the account has no holder yet.
+///
+/// Never blocks the request: the work is spawned (in the request's realm), at
+/// most once per arena user per day while a door is open. A rehearsing test
+/// character binds nothing here (its calendar is not the real one).
+pub fn note_request(pool: &crate::DbPool, user: Uuid, now: i64) {
+    let Some(door) = december_2026::open_doors(now).next() else {
+        return;
+    };
+    let day = door.day;
+    let first = bind_dedupe()
+        .lock()
+        .map(|mut d| d.first_today(user, day))
+        .unwrap_or(false);
+    if !first {
+        return;
+    }
+    let pool = pool.clone();
+    crate::realm::spawn(async move {
+        let bound = async {
+            let mut conn = pool.get().await.map_err(|e| e.to_string())?;
+            match bind_for_user(&mut conn, user, day, now).await {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err("no character row yet".to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        .await;
+        if let Err(e) = bound {
+            log::debug!("[december] door {day}: request bind for user {user} not done: {e}");
+            if let Ok(mut d) = bind_dedupe().lock() {
+                d.forget(user, day);
+            }
+        }
+    });
+}
+
+/// [`note_request`]'s database half: bind door `day` for the account of arena
+/// user `user` through its (one) character row, unless that row's live alt is
+/// rehearsing on another clock. `Ok(None)`: the user has no character row yet;
+/// `Ok(Some(holds))`: whether that character now holds the day's door.
+pub async fn bind_for_user(
+    conn: &mut AsyncPgConnection,
+    user: Uuid,
+    day: u32,
+    now: i64,
+) -> Result<Option<bool>, diesel::result::Error> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = SqlUuid)]
+        id: Uuid,
+    }
+    let row: Option<Row> =
+        diesel::sql_query("SELECT id FROM characters WHERE user_id = $1 LIMIT 1")
+            .bind::<SqlUuid, _>(user)
+            .get_result(conn)
+            .await
+            .optional()?;
+    let Some(Row { id: character_id }) = row else {
+        return Ok(None);
+    };
+    if clock_for(conn, character_id, now).await != now {
+        return Ok(Some(false));
+    }
+    holds_door(conn, character_id, day, false, now)
+        .await
+        .map(Some)
+}
+
+// --- make-up doors -----------------------------------------------------------
+
+/// The unpaid owed make-up days of an account, oldest first.
+pub async fn owed_makeup_days(
+    conn: &mut AsyncPgConnection,
+    account: Uuid,
+) -> Result<Vec<u32>, diesel::result::Error> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Int2)]
+        day: i16,
+    }
+    let rows: Vec<Row> = diesel::sql_query(
+        "SELECT day FROM december_2026_door_makeups \
+          WHERE account_id = $1 AND paid_at IS NULL ORDER BY day",
+    )
+    .bind::<SqlUuid, _>(account)
+    .load(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| u32::try_from(r.day).ok())
+        .collect())
+}
+
+/// The make-up day to offer the character playing `character_id` now, if any
+/// ([`december_2026::next_makeup`]). Real clock only: a rehearsing test
+/// character is offered none. A failure (the table not yet migrated) is logged
+/// and offers nothing.
+pub async fn next_makeup_for(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+    claims: &HashMap<Uuid, u64>,
+    calendar_now: i64,
+    real_now: i64,
+) -> Option<u32> {
+    if calendar_now != real_now {
+        return None;
+    }
+    let found = async {
+        let Some(live) = live_account(conn, character_id).await? else {
+            return Ok(None);
+        };
+        let owed = owed_makeup_days(conn, live.account).await?;
+        Ok::<_, diesel::result::Error>(december_2026::next_makeup(&owed, claims, real_now))
+    }
+    .await;
+    found.unwrap_or_else(|e| {
+        log::warn!("[december] make-up doors unavailable for {character_id}: {e}");
+        None
+    })
+}
+
+/// Whether the account of `character_id` is still owed the make-up of `day`.
+pub async fn makeup_owed(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+    day: u32,
+) -> Result<bool, diesel::result::Error> {
+    let Some(live) = live_account(conn, character_id).await? else {
+        return Ok(false);
+    };
+    Ok(owed_makeup_days(conn, live.account).await?.contains(&day))
+}
+
+/// What [`take_makeup`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MakeupTake {
+    /// Owed and now locked for this transaction: pay it, then [`mark_makeup_paid`].
+    Owed(Live),
+    /// Already paid to this account (another alt, another phone).
+    Paid,
+    /// Not owed to this account at all.
+    NotOwed,
+}
+
+/// Lock the make-up row of (account of `character_id`, `day`) for the claim's
+/// transaction. Two phones of one account claiming at once: the second waits
+/// for the first to commit and then finds it paid.
+pub async fn take_makeup(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+    day: u32,
+) -> Result<MakeupTake, diesel::result::Error> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Nullable<Int8>)]
+        paid_at: Option<i64>,
+    }
+    let Some(live) = live_account(conn, character_id).await? else {
+        return Ok(MakeupTake::NotOwed);
+    };
+    let row: Option<Row> = diesel::sql_query(
+        "SELECT paid_at FROM december_2026_door_makeups \
+          WHERE account_id = $1 AND day = $2 FOR UPDATE",
+    )
+    .bind::<SqlUuid, _>(live.account)
+    .bind::<Int2, _>(i16::try_from(day).unwrap_or(i16::MAX))
+    .get_result(conn)
+    .await
+    .optional()?;
+    Ok(match row {
+        None => MakeupTake::NotOwed,
+        Some(Row { paid_at: Some(_) }) => MakeupTake::Paid,
+        Some(Row { paid_at: None }) => MakeupTake::Owed(live),
+    })
+}
+
+/// Mark a make-up paid, recording who took it. `note` says why when it was
+/// settled without a payout (the character already held the day's claim).
+pub async fn mark_makeup_paid(
+    conn: &mut AsyncPgConnection,
+    live: Live,
+    day: u32,
+    character_id: Uuid,
+    now: i64,
+    note: Option<&str>,
+) -> Result<(), diesel::result::Error> {
+    diesel::sql_query(
+        "UPDATE december_2026_door_makeups \
+            SET paid_at = $3, paid_user_id = $4, paid_alt_uuid = $5, paid_character_id = $6, \
+                note = COALESCE($7, note) \
+          WHERE account_id = $1 AND day = $2 AND paid_at IS NULL",
+    )
+    .bind::<SqlUuid, _>(live.account)
+    .bind::<Int2, _>(i16::try_from(day).unwrap_or(i16::MAX))
+    .bind::<Int8, _>(now)
+    .bind::<SqlUuid, _>(live.user_id)
+    .bind::<SqlUuid, _>(live.alt)
+    .bind::<SqlUuid, _>(character_id)
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(note)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// The banner of a make-up door: gift-bearing like a door's, alive for a day
+/// from now (the feed re-issues it until it is claimed).
+pub fn makeup_announcement(day: u32, now: i64) -> Announcement {
+    let id = december_2026::makeup_gift_id(day);
+    Announcement {
+        id: id.to_string(),
+        r#type: "BASIC".into(),
+        start_time: now - 60,
+        ttl: now + 86_400,
+        asset_url: format!("https://announcements.blades.bgs.services/gift/{id}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +705,40 @@ mod tests {
         );
     }
 
+    /// One bind attempt per user per day; a failed one is retried; a new
+    /// day starts afresh.
+    #[test]
+    fn the_request_bind_is_tried_once_per_user_per_day() {
+        let mut d = BindDedupe::default();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(d.first_today(a, 26));
+        assert!(!d.first_today(a, 26));
+        assert!(d.first_today(b, 26));
+        d.forget(a, 26);
+        assert!(d.first_today(a, 26), "retried after a failure");
+        d.forget(a, 25);
+        assert!(
+            !d.first_today(a, 26),
+            "forgetting another day changes nothing"
+        );
+        assert!(d.first_today(a, 31), "a new day");
+        assert!(d.first_today(b, 31));
+    }
+
+    /// The make-up banner arms its own gift, live now.
+    #[test]
+    fn a_makeup_banner_arms_the_makeup_gift() {
+        let now = at(26, 10);
+        let a = makeup_announcement(24, now);
+        let id = december_2026::makeup_gift_id(24);
+        assert_eq!(a.id, id.to_string());
+        assert_eq!(
+            a.asset_url,
+            format!("https://announcements.blades.bgs.services/gift/{id}")
+        );
+        assert!(a.start_time < now && a.ttl > now);
+    }
+
     /// The one-door-per-account rule against a real Postgres; SKIPS without
     /// TEST_DATABASE_URL (CI provides one).
     mod db {
@@ -438,8 +761,13 @@ mod tests {
                 device_id TEXT PRIMARY KEY,
                 user_id UUID);
         ";
-        const MIGRATION: &str = include_str!(
-            "../../migrations/2026-11-24-000003-0000_december_2026_door_holders/up.sql"
+        const MIGRATION: &str = concat!(
+            include_str!(
+                "../../migrations/2026-11-24-000003-0000_december_2026_door_holders/up.sql"
+            ),
+            include_str!(
+                "../../migrations/2026-12-26-000000-0000_december_2026_door_makeups/up.sql"
+            ),
         );
 
         async fn connect() -> Option<AsyncPgConnection> {
@@ -741,6 +1069,182 @@ mod tests {
                     holds_door(&mut c, row, 1, false, t).await.unwrap(),
                     "{user}"
                 );
+            }
+        }
+
+        async fn owe(conn: &mut AsyncPgConnection, account: Uuid, day: i16) {
+            diesel::sql_query(
+                "INSERT INTO december_2026_door_makeups (account_id, day, reason) \
+                 VALUES ($1, $2, 'unbound') ON CONFLICT DO NOTHING",
+            )
+            .bind::<SqlUuid, _>(account)
+            .bind::<Int2, _>(day)
+            .execute(conn)
+            .await
+            .unwrap();
+        }
+
+        /// ANY REQUEST BINDS (class B, day 24): a player whose first request
+        /// of the day is not `/announcements` still holds the day's door with
+        /// the alt live then; a switch to another alt changes nothing; a user
+        /// with no character row binds nothing (and is retried later).
+        #[tokio::test]
+        async fn the_first_request_of_the_day_binds_the_live_alt() {
+            let mut c = db!();
+            let (row, user, a, b) = ids();
+            put(&mut c, row, user, Some(a)).await;
+            let t = DECEMBER_1_SECS + 30 * DAY + 3_600; // the 31st
+            assert_eq!(
+                bind_for_user(&mut c, user, 31, t).await.unwrap(),
+                Some(true)
+            );
+            put(&mut c, row, user, Some(b)).await;
+            assert_eq!(
+                bind_for_user(&mut c, user, 31, t + 5).await.unwrap(),
+                Some(false),
+                "B is not the holder"
+            );
+            assert!(!holds_door(&mut c, row, 31, false, t + 9).await.unwrap());
+            put(&mut c, row, user, Some(a)).await;
+            assert!(
+                holds_door(&mut c, row, 31, false, t + 20).await.unwrap(),
+                "A's /announcements later that day finds A holding it"
+            );
+            assert_eq!(
+                bind_for_user(&mut c, Uuid::new_v4(), 31, t).await.unwrap(),
+                None
+            );
+        }
+
+        /// OLDEST FIRST, ONE AT A TIME, FOLLOWS THE PLAYER: owed 24 and 6, the
+        /// account's live alt is offered 6; once paid, 24 — to whichever alt
+        /// is live then. A paid day is never offered or taken again, and
+        /// another account is owed nothing.
+        #[tokio::test]
+        async fn makeups_are_offered_oldest_first_and_paid_once() {
+            let mut c = db!();
+            let (row, user, a, b) = ids();
+            put(&mut c, row, user, Some(a)).await;
+            owe(&mut c, user, 24).await;
+            owe(&mut c, user, 6).await;
+            let now = DECEMBER_1_SECS + 25 * DAY;
+            let claims = HashMap::new();
+            assert_eq!(
+                next_makeup_for(&mut c, row, &claims, now, now).await,
+                Some(6)
+            );
+            assert_eq!(
+                next_makeup_for(&mut c, row, &claims, now - 99 * DAY, now).await,
+                None,
+                "a rehearsing test character is offered none"
+            );
+
+            let MakeupTake::Owed(live) = take_makeup(&mut c, row, 6).await.unwrap() else {
+                panic!("6 is owed");
+            };
+            assert_eq!(live.account, user);
+            mark_makeup_paid(&mut c, live, 6, row, now, None)
+                .await
+                .unwrap();
+            assert_eq!(take_makeup(&mut c, row, 6).await.unwrap(), MakeupTake::Paid);
+
+            put(&mut c, row, user, Some(b)).await;
+            assert_eq!(
+                next_makeup_for(&mut c, row, &claims, now, now).await,
+                Some(24),
+                "the next one, on the other alt"
+            );
+            assert!(makeup_owed(&mut c, row, 24).await.unwrap());
+            assert!(!makeup_owed(&mut c, row, 6).await.unwrap());
+
+            let (other_row, other_user, _, _) = ids();
+            put(&mut c, other_row, other_user, None).await;
+            assert_eq!(
+                take_makeup(&mut c, other_row, 24).await.unwrap(),
+                MakeupTake::NotOwed
+            );
+            assert_eq!(
+                next_makeup_for(&mut c, other_row, &claims, now, now).await,
+                None
+            );
+        }
+
+        /// A make-up owed to a website account is offered to its device-only
+        /// arena user too (the same account rule as the doors).
+        #[tokio::test]
+        async fn a_makeup_follows_the_website_account() {
+            let mut c = db!();
+            let web = website_user("333");
+            let device_only = Uuid::new_v4();
+            device_user(&mut c, device_only, &["phone-x"]).await;
+            bind_device(&mut c, "phone-x", web).await;
+            let row = Uuid::new_v4();
+            put(&mut c, row, device_only, Some(Uuid::new_v4())).await;
+            owe(&mut c, web, 24).await;
+            let now = DECEMBER_1_SECS + 25 * DAY;
+            assert_eq!(
+                next_makeup_for(&mut c, row, &HashMap::new(), now, now).await,
+                Some(24)
+            );
+        }
+
+        /// TWO PHONES, ONE MAKE-UP: two claims of the same owed row racing on
+        /// their own connections; exactly one takes it, the other finds it paid.
+        #[tokio::test]
+        async fn two_claims_racing_never_both_take_a_makeup() {
+            use diesel_async::scoped_futures::ScopedFutureExt;
+            let (Some(mut setup), Some(mut c1), Some(mut c2)) =
+                (connect().await, connect().await, connect().await)
+            else {
+                eprintln!("SKIP: TEST_DATABASE_URL unset — make-up race NOT verified");
+                return;
+            };
+            let schema = format!("t{}", Uuid::new_v4().simple());
+            setup
+                .batch_execute(&format!(
+                    "CREATE SCHEMA {schema}; SET search_path TO {schema}; {SCHEMA} {MIGRATION}"
+                ))
+                .await
+                .unwrap();
+            let (row, user, a, _) = ids();
+            put(&mut setup, row, user, Some(a)).await;
+            for day in 1..=24i16 {
+                owe(&mut setup, user, day).await;
+            }
+            for c in [&mut c1, &mut c2] {
+                c.batch_execute(&format!("SET search_path TO {schema}"))
+                    .await
+                    .unwrap();
+            }
+            async fn claim(conn: &mut AsyncPgConnection, row: Uuid, day: u32) -> bool {
+                conn.transaction(|conn| {
+                    async move {
+                        match take_makeup(conn, row, day).await? {
+                            MakeupTake::Owed(live) => {
+                                // Hold the lock a moment, as a real claim does.
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                mark_makeup_paid(conn, live, day, row, 1, None).await?;
+                                Ok::<_, diesel::result::Error>(true)
+                            }
+                            _ => Ok(false),
+                        }
+                    }
+                    .scope_boxed()
+                })
+                .await
+                .unwrap()
+            }
+            let mut outcomes = Vec::new();
+            for day in 1..=24u32 {
+                let (x, y) = tokio::join!(claim(&mut c1, row, day), claim(&mut c2, row, day));
+                outcomes.push((day, x, y));
+            }
+            setup
+                .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+                .await
+                .unwrap();
+            for (day, x, y) in outcomes {
+                assert!(x ^ y, "make-up {day}: exactly one payer, got {x} {y}");
             }
         }
     }
