@@ -116,6 +116,9 @@ pub struct RoundStart {
 /// One `arena_fairplay_rounds` row. Slots: 0 = a, 1 = b.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FairplayRoundRow {
+    /// The data world the match was played in ([`crate::realm`]): the writer
+    /// records the round there, so new-app fights never land in the real table.
+    pub realm: crate::realm::Realm,
     pub game_session_id: String,
     pub round: i16,
     pub kind: RoundKind,
@@ -181,6 +184,7 @@ pub fn build_row(
     };
     let c = |v: u32| v.min(i32::MAX as u32) as i32;
     Some(FairplayRoundRow {
+        realm: crate::realm::Realm::Real,
         game_session_id: game_session_id.to_owned(),
         round,
         kind: start.kind,
@@ -214,7 +218,7 @@ pub fn install(pool: DbPool) {
     actix_web::rt::spawn(async move {
         info!("fairplay stats: round telemetry writer started");
         while let Some(row) = rx.recv().await {
-            let res = match pool.get().await {
+            let res = match pool.get_in(row.realm).await {
                 Ok(mut conn) => insert(&mut conn, &row).await.map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };

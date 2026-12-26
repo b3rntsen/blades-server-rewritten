@@ -958,6 +958,30 @@ pub(crate) const LOAD_SESSION_SQL: &str = "SELECT s.user_id, s.secret_user_id, s
 /// `sessions` migration). Best-effort: a DB hiccup must NOT fail login — the session
 /// still works in-memory this run; only cross-restart survival is lost.
 pub async fn persist_session(db: &DbPool, session_id: Uuid, session: &Session) {
+    // The new-app world: a session minted by a client6 request (the middleware
+    // ran this handler in the new world) belongs to the new world from its first
+    // moment, not from its first later request. Marked before anything can fail.
+    let new_app = crate::realm::current().is_new_app();
+    if new_app {
+        session.mark_new_app();
+    }
+    persist_session_row(db, session_id, session).await;
+    if new_app {
+        persist_session_realm(db, session_id).await;
+        // Copy the account into the new world at sign-in. Best-effort here: the
+        // middleware runs the same (idempotent) copy before the session's next
+        // request and refuses that request with 503 if it still fails, so a
+        // failure now can never let a handler see a half world.
+        if let Err(e) = crate::realm::ensure_world(db, session.user_id).await {
+            log::error!(
+                "new-app world: copy at sign-in for account {} failed (retried on the next request): {e}",
+                session.user_id
+            );
+        }
+    }
+}
+
+async fn persist_session_row(db: &DbPool, session_id: Uuid, session: &Session) {
     use diesel_async::RunQueryDsl; // scoped here so it doesn't shadow AtomicU64::load in `sync`
     let mut conn = match db.get().await {
         Ok(c) => c,

@@ -111,13 +111,50 @@ where
 
 /// Is the new-app world switched on ([`NEW_APP_ENV`])? Read once.
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_flag(std::env::var(NEW_APP_ENV).ok().as_deref()))
+    mode() == Mode::On
+}
+
+/// Is the new app shut out ([`NEW_APP_ENV`]`=closed`)? Read once.
+pub fn closed() -> bool {
+    mode() == Mode::Closed
+}
+
+/// What [`NEW_APP_ENV`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Unset / `0`: no new world; every request, client6's too, is real.
+    Off,
+    /// `1`: client6 sessions play in the new world.
+    On,
+    /// `closed`: no new world, AND a client6 request (or a session that was a
+    /// new-app session) is refused with 503 instead of being served from the
+    /// real world. The rollback once the app has been handed out: `Off` would
+    /// let testers' play land on their real characters.
+    Closed,
+}
+
+fn mode() -> Mode {
+    static M: OnceLock<Mode> = OnceLock::new();
+    *M.get_or_init(|| env_mode(std::env::var(NEW_APP_ENV).ok().as_deref()))
+}
+
+fn env_mode(v: Option<&str>) -> Mode {
+    match v.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "closed" => Mode::Closed,
+        Some(v) if env_flag(Some(&v)) => Mode::On,
+        _ => Mode::Off,
+    }
 }
 
 fn env_flag(v: Option<&str>) -> bool {
     v.map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
         .unwrap_or(false)
+}
+
+/// Must this request be refused? Only in [`Mode::Closed`], and only for the
+/// new app: its marker on the request, or a session that was a new-app one.
+pub fn refused(closed: bool, request_marked: bool, session_marked: bool) -> bool {
+    closed && (request_marked || session_marked)
 }
 
 /// Does this request carry the new app's marker? Only a `client6...` value
@@ -128,6 +165,20 @@ pub fn request_marks_new_app(headers: &actix_web::http::header::HeaderMap) -> bo
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("client6"))
 }
+
+/// The same marker as a query parameter, `?nb_client=client6%2F<build>`: a
+/// browser WebSocket cannot set headers, so client6's WebGL build puts it on the
+/// socket URL (`ClientMarker.SocketUrl`). Only a `client6...` value counts.
+pub fn query_marks_new_app(query: &str) -> bool {
+    query.split('&').any(|kv| {
+        kv.split_once('=').is_some_and(|(k, v)| {
+            k == NEW_APP_QUERY && v.trim().to_ascii_lowercase().starts_with("client6")
+        })
+    })
+}
+
+/// The query-parameter twin of [`NEW_APP_HEADER`].
+pub const NEW_APP_QUERY: &str = "nb_client";
 
 /// The realm a request runs in. `enabled` is [`enabled`]; with it off the answer
 /// is always [`Realm::Real`], whatever the request says.
@@ -193,6 +244,19 @@ mod tests {
     }
 
     #[test]
+    fn the_socket_query_parameter_is_a_marker_too() {
+        assert!(query_marks_new_app("nb_client=client6%2F1.0"));
+        assert!(query_marks_new_app("a=1&nb_client=client6%2Fdev&t=x"));
+        assert!(query_marks_new_app("nb_client=Client6"));
+        // Controls: another key, another value, an empty value, no query.
+        assert!(!query_marks_new_app("nb_clientx=client6%2F1.0"));
+        assert!(!query_marks_new_app("nb_client=retail"));
+        assert!(!query_marks_new_app("nb_client="));
+        assert!(!query_marks_new_app("client6"));
+        assert!(!query_marks_new_app(""));
+    }
+
+    #[test]
     fn flag_on_needs_the_marker_on_the_request_or_the_session() {
         assert_eq!(
             realm_for(true, false, false),
@@ -223,6 +287,38 @@ mod tests {
         assert!(!request_marks_new_app(&with("")));
         assert!(!request_marks_new_app(&with("retail")));
         assert!(!request_marks_new_app(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn env_mode_values() {
+        assert_eq!(env_mode(None), Mode::Off);
+        assert_eq!(env_mode(Some("0")), Mode::Off);
+        assert_eq!(env_mode(Some("")), Mode::Off);
+        assert_eq!(env_mode(Some("1")), Mode::On);
+        assert_eq!(env_mode(Some(" on ")), Mode::On);
+        assert_eq!(env_mode(Some("closed")), Mode::Closed);
+        assert_eq!(env_mode(Some(" CLOSED ")), Mode::Closed);
+        // A typo is OFF, never ON: it must not open the new world by accident.
+        assert_eq!(env_mode(Some("close")), Mode::Off);
+    }
+
+    #[test]
+    fn closed_refuses_only_the_new_app() {
+        assert!(refused(true, true, false), "client6 request");
+        assert!(
+            refused(true, false, true),
+            "an old new-app session without the header"
+        );
+        assert!(
+            !refused(true, false, false),
+            "retail keeps playing while closed"
+        );
+        for (h, s) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(
+                !refused(false, h, s),
+                "not closed: nothing refused ({h} {s})"
+            );
+        }
     }
 
     #[test]
@@ -266,6 +362,35 @@ mod tests {
         assert!(!pool.has_new_app());
         assert!(scope(Realm::NewApp, pool.get()).await.is_err());
     }
+
+    /// The session a client6 sign-in mints is a new-app session from its first
+    /// moment (`session::persist_session`), even when the database is down: the
+    /// mark is set before anything can fail. Control: the same sign-in in the
+    /// real world mints a real session.
+    #[tokio::test]
+    async fn a_session_minted_by_a_new_app_request_is_new_app_from_the_start() {
+        let manager = diesel_async::pooled_connection::AsyncDieselConnectionManager::<
+            diesel_async::AsyncPgConnection,
+        >::new("postgres://127.0.0.1:1/none");
+        let pool: crate::DbPool = bb8::Pool::builder()
+            .max_size(1)
+            .connection_timeout(std::time::Duration::from_millis(200))
+            .build_unchecked(manager)
+            .into();
+        for (realm, want) in [(Realm::NewApp, true), (Realm::Real, false)] {
+            let session = crate::session::Session::new(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                std::time::Duration::from_secs(60),
+            );
+            scope(
+                realm,
+                crate::session::persist_session(&pool, Uuid::new_v4(), &session),
+            )
+            .await;
+            assert_eq!(session.is_new_app(), want, "{realm:?}");
+        }
+    }
 }
 
 /// The new world's SQL (migration `2026-12-25-000000-0000_new_app_world`) against
@@ -281,6 +406,8 @@ mod world_sql_tests {
 
     const MIGRATION: &str =
         include_str!("../../migrations/2026-12-25-000000-0000_new_app_world/up.sql");
+    const MIGRATION_FIXES: &str =
+        include_str!("../../migrations/2026-12-26-000000-0000_new_app_world_copy_fixes/up.sql");
 
     #[derive(diesel::QueryableByName)]
     struct N {
@@ -361,6 +488,7 @@ mod world_sql_tests {
         .await
         .unwrap();
         c.batch_execute(MIGRATION).await.unwrap();
+        c.batch_execute(MIGRATION_FIXES).await.unwrap();
         Some(c)
     }
 
@@ -588,6 +716,76 @@ mod world_sql_tests {
             .await,
             "999",
             "the fresh copy is the real character as it is NOW (the control changed it)"
+        );
+    }
+
+    /// The hand-made snapshot tables (`characters_backup_<date>_<why>`, ...) are
+    /// mirrored like any unlisted table, but the first sign-in copies none of
+    /// their rows. The control: a live table with the same columns is copied.
+    #[tokio::test]
+    async fn the_copy_skips_snapshot_tables_but_still_separates_them() {
+        let Some(mut c) = fixture().await else {
+            eprintln!("SKIP: TEST_DATABASE_URL unset — snapshot skip NOT verified");
+            return;
+        };
+        c.batch_execute(
+            "CREATE TABLE public.characters_backup_20261115_names (LIKE public.characters); \
+             CREATE TABLE public.character_versions_bk20261116_vyr (id UUID, character_id UUID); \
+             CREATE TABLE public.repair_503_backup (user_id UUID); \
+             CREATE TABLE public.character_versions (id UUID PRIMARY KEY, character_id UUID NOT NULL);",
+        )
+        .await
+        .unwrap();
+        let (alice, alice_ch) = seed(&mut c, "Alice").await;
+        c.batch_execute(&format!(
+            "INSERT INTO public.characters_backup_20261115_names SELECT * FROM public.characters; \
+             INSERT INTO public.character_versions_bk20261116_vyr VALUES (gen_random_uuid(), '{alice_ch}'); \
+             INSERT INTO public.repair_503_backup VALUES ('{alice}'); \
+             INSERT INTO public.character_versions VALUES (gen_random_uuid(), '{alice_ch}');"
+        ))
+        .await
+        .unwrap();
+        diesel::sql_query("SELECT public.newapp_ensure_schema() AS i")
+            .get_result::<I>(&mut c)
+            .await
+            .unwrap();
+        assert!(
+            diesel::sql_query("SELECT public.newapp_copy_user($1) AS b")
+                .bind::<SqlUuid, _>(alice)
+                .get_result::<B>(&mut c)
+                .await
+                .unwrap()
+                .b
+        );
+        for snap in [
+            "characters_backup_20261115_names",
+            "character_versions_bk20261116_vyr",
+            "repair_503_backup",
+        ] {
+            assert_eq!(
+                count(&mut c, &format!("SELECT count(*) AS n FROM newapp.{snap}")).await,
+                0,
+                "{snap}: mirrored, not copied"
+            );
+            assert_eq!(
+                count(&mut c, &format!("SELECT count(*) AS n FROM public.{snap}")).await,
+                1,
+                "{snap}: the real snapshot keeps its row"
+            );
+        }
+        assert_eq!(
+            count(
+                &mut c,
+                "SELECT count(*) AS n FROM newapp.character_versions"
+            )
+            .await,
+            1,
+            "control: a live per-character table is copied"
+        );
+        assert_eq!(
+            count(&mut c, "SELECT count(*) AS n FROM newapp.characters").await,
+            1,
+            "control: the character itself is copied"
         );
     }
 }

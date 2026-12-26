@@ -509,12 +509,18 @@ const REMEMBER_DEVICE_SQL: &str = "UPDATE users AS u \
 /// account has no arena credential and no captured/real character. This covers
 /// the shared server-made Adventurer accounts without stealing a device from an
 /// account that can still be logged into directly.
+///
+/// `public.characters`, named with its schema: `device_bindings` is shared by
+/// both data worlds ([`crate::realm`]), so whether an account is worth
+/// protecting is decided by what it holds in the REAL world, also when a
+/// new-app sign-in runs this with the new world's search path (where the
+/// account may not have been copied yet and would look empty).
 const MOVE_THROWAWAY_DEVICE_CLAIM_SQL: &str = "WITH throwaway AS ( \
          SELECT $1::uuid AS user_id \
           WHERE $1 <> $2 \
             AND NOT EXISTS (SELECT 1 FROM arena_credentials ac WHERE ac.user_id = $1) \
             AND NOT EXISTS ( \
-                SELECT 1 FROM characters c \
+                SELECT 1 FROM public.characters c \
                  WHERE c.user_id = $1 \
                    AND (c.source_alt_uuid IS NOT NULL \
                         OR COALESCE(c.character->>'name', '') <> $4)) \
@@ -627,10 +633,11 @@ enum DeviceReclaim {
 /// `holder_is_throwaway` uses the same definition as
 /// `MOVE_THROWAWAY_DEVICE_CLAIM_SQL`: no login of its own and no captured or
 /// renamed character. It only labels the audit row — it decides nothing.
+/// Reads `public.characters` for the same reason as that constant.
 const LOCK_DEVICE_BINDING_SQL: &str = "SELECT d.user_id, \
          (d.user_id IS NOT NULL \
           AND NOT EXISTS (SELECT 1 FROM arena_credentials ac WHERE ac.user_id = d.user_id) \
-          AND NOT EXISTS (SELECT 1 FROM characters c \
+          AND NOT EXISTS (SELECT 1 FROM public.characters c \
                            WHERE c.user_id = d.user_id \
                              AND (c.source_alt_uuid IS NOT NULL \
                                   OR COALESCE(c.character->>'name', '') <> $2))) \

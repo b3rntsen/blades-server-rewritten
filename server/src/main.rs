@@ -792,8 +792,10 @@ async fn main() -> Result<()> {
                         // The new-app world (`realm`): the marker is read off the
                         // request here, the session's sticky mark below.
                         let new_app_on = realm::enabled();
-                        let new_app_marked =
-                            new_app_on && realm::request_marks_new_app(req.headers());
+                        let new_app_closed = realm::closed();
+                        let new_app_marked = (new_app_on || new_app_closed)
+                            && (realm::request_marks_new_app(req.headers())
+                                || realm::query_marks_new_app(req.query_string()));
                         let realm_global = new_app_on
                             .then(|| {
                                 req.app_data::<actix_web::web::Data<Arc<ServerGlobal>>>()
@@ -818,6 +820,17 @@ async fn main() -> Result<()> {
                                 }
                                 _ => false,
                             };
+                            // NEW_APP_WORLD=closed (the rollback): the new app
+                            // is turned away rather than served real data.
+                            let closed_session = new_app_closed
+                                && maybe_session
+                                    .get_session_or_error()
+                                    .is_ok_and(|s| s.session.is_new_app());
+                            if realm::refused(new_app_closed, new_app_marked, closed_session) {
+                                return Err(actix_web::error::ErrorServiceUnavailable(
+                                    "the new app is closed on this server",
+                                ));
+                            }
                             let request_realm =
                                 realm::realm_for(new_app_on, new_app_marked, session_marked);
                             if request_realm.is_new_app() {

@@ -53,12 +53,27 @@ share exists only in `public`, so the same SQL resolves to it from either world.
     matchmaking from an older client6, or a browser WebSocket, which can't send
     headers.
 
+- The world is decided at sign-in. A session minted by a marked request
+  (`auth/bnet/login`, `auth/anon`, `link/force`, `refresh`) is a new-app session
+  from its first moment: `session::persist_session` marks it and writes
+  `sessions.realm` before the response goes out.
+- A browser WebSocket cannot send headers, so `?nb_client=client6%2F<build>` on
+  the URL counts as the marker too (client6's `ClientMarker.SocketUrl`).
+
 **Copy on first sign-in.**
-- The first new-app request of an account calls `newapp_copy_user` before the
-  handler runs. It copies the following, as they are at that moment:
+- The sign-in that mints the first new-app session of an account copies it
+  (`newapp_copy_user`). If that copy fails, the session's next request runs the
+  same idempotent copy before its handler and gets 503 if it fails again. It
+  copies the following, as they are at that moment:
   - the account's `characters`,
   - every table that has a `user_id` column,
   - every table that has a `character_id` column, for that account's characters.
+- Hand-made snapshot tables (`*backup*`, `*_bk<date>*`, `*_before_<date>*`:
+  `newapp_is_snapshot()`) are mirrored but their rows are not copied. Production
+  has ~150 of them next to ~70 live tables.
+- An IDENTITY column of a mirrored table draws from the real table's sequence,
+  like a serial column's copied default does, so ids stay unique across both
+  worlds and a later copy can never collide with a row the new world made.
 - The copy is idempotent (`newapp.world_copies`, plus an advisory lock), so two
   racing requests copy once.
 - If the copy fails, the request gets 503. A handler never sees a half world.
@@ -71,12 +86,37 @@ share exists only in `public`, so the same SQL resolves to it from either world.
 - The leaderboard and the guild recompute are cached and debounced per world.
 - AI opponents are copies drawn from the shared roster and are never written to.
 
+**What the new world does not get.** Server-wide background jobs run in the
+real world only. In the new world nothing runs them:
+- the h2h reconcile (`ranking::spawn_h2h_reconcile_task`),
+- Free-for-All finalisation and prizes (`arena_event_prizes::spawn_tick_task`),
+- the guild trophy recompute at start-up,
+- the supporter slow-sell queue worker (a slow-sell queued in the new world is
+  never sold).
+None of them writes new-app play into the real world; they only leave the new
+world without that upkeep. Arena fairplay telemetry (`arena_fairplay_rounds`)
+is written to the match's own world.
+
+**One live session per account, across both worlds.** A sign-in makes its
+session the account's only live one (`claim_account_for_this_device_keeping`).
+So signing in to client6 signs the same account out of the retail app, and
+the other way round; each app signs in again when it is next used.
+
 ## Owner points
 
 1. **Turning it on.** Set `NEW_APP_WORLD=1` in `arena.env`. That file is the
    root-owned copy on the box. Then recreate arena-server.
    `docker-compose.arena.yml` now passes the variable through, with default `0`.
    The migration must be applied first; the container's migrate step does that.
+   The whole go-live (backup, env, compose line, recreate, edge, content,
+   verification) is one script in the capture repository:
+   `scripts/newapp-golive.sh` (dethele-com/newblades-project,
+   docs/newapp-golive.md).
+1a. **Rolling back.** `NEW_APP_WORLD=closed`, then recreate. `0` is not a
+   rollback once the app is handed out: with the world off, a client6 session
+   is served from the real world and its play lands on real characters.
+   `closed` answers every client6 request, and every session that was a new-app
+   session, with 503. Retail is not affected. The new world's data is kept.
 2. **What is shared.** These tables exist once for both worlds:
    - accounts and sign-in: `users`, `sessions`, `device_bindings`, `arena_credentials`
    - migration ledgers
@@ -109,8 +149,14 @@ share exists only in `public`, so the same SQL resolves to it from either world.
 
 ## Tests
 
-- `realm::tests`: the flag, the header, task scoping, and fail closed without a
-  pool.
+- `realm::tests`: the flag (`0`/`1`/`closed`), the header and the socket query
+  marker, task scoping, fail closed without a pool, and a session minted by a
+  new-app request being new-app from the start.
+- `tools/newapp_world_e2e.sh`: the whole path against a local arena-server and
+  a disposable Postgres, in all three modes (web credential, client6 sign-in
+  copies once, new-world write leaves the real world byte-identical, sticky
+  session, second sign-in reuses the copy, no header is real, `closed` refuses
+  only client6, `0` is all real).
 - `realm::world_sql_tests`: the migration against a real Postgres. It checks the
   copy on first sign-in, that the realm's writes land in the copy, that the real
   tables keep the same digest, and that a wipe empties only `newapp`. It needs

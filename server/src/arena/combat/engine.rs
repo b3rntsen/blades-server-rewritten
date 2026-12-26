@@ -1470,6 +1470,11 @@ impl MatchInstance {
             ) else {
                 continue;
             };
+            // Recorded in the match's own data world (`crate::realm`).
+            let row = crate::arena::fairplay_stats::FairplayRoundRow {
+                realm: self.ranking.realm,
+                ..row
+            };
             #[cfg(test)]
             self.fairplay_rows.push(row.clone());
             crate::arena::fairplay_stats::record(row);
@@ -9406,6 +9411,20 @@ pub(in crate::arena::combat) mod tests {
             // The match goes on to its end walk without another row.
             m.on_tick(2, t0 + ms(2000));
             assert_eq!(m.fairplay_rows().len(), 1);
+        }
+
+        /// The new-app world: a round of a new-world match is queued for the new
+        /// world's table, never the real one. Control: a real match stays real.
+        #[test]
+        fn a_round_is_recorded_in_the_matchs_own_world() {
+            for realm in [crate::realm::Realm::NewApp, crate::realm::Realm::Real] {
+                let (mut m, t0) = live_pvp(20, 150, true);
+                m.ranking.realm = realm;
+                m.concede_by_departure(0, t0 + ms(10));
+                let rows = m.fairplay_rows();
+                assert_eq!(rows.len(), 1, "{realm:?}");
+                assert_eq!(rows[0].realm, realm);
+            }
         }
 
         #[test]
