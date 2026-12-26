@@ -170,6 +170,7 @@ fn cap_claimed_gear(
     reward: &mut RewardGrant,
     gift_id: Uuid,
     entry: &mut CharacterDbEntryEconomy,
+    now: i64,
 ) -> u64 {
     let Some(rule) = gift_capacity::rule_for(gift_id) else {
         return 0;
@@ -181,6 +182,7 @@ fn cap_claimed_gear(
         &entry.character.0,
         &entry.inventory.0,
         &mut entry.server_state.0.deferred_gift_gear,
+        now,
     )
 }
 
@@ -192,6 +194,7 @@ fn cap_event_gear(
     reward: &mut RewardGrant,
     gift: &arena_fight_gift::FightGiftRow,
     entry: &mut CharacterDbEntryEconomy,
+    now: i64,
 ) -> u64 {
     let Some(rule) = event_gear_rule(gift) else {
         return 0;
@@ -203,6 +206,7 @@ fn cap_event_gear(
         &entry.character.0,
         &entry.inventory.0,
         &mut entry.server_state.0.deferred_gift_gear,
+        now,
     )
 }
 
@@ -262,6 +266,7 @@ fn view_under_rule(
     rule: gift_capacity::GearCapRule,
     entry: &CharacterDbEntryEconomy,
     globals: &ServerGlobal,
+    now: i64,
 ) -> Option<GiftDef> {
     view_under_rule_with(
         def,
@@ -269,6 +274,7 @@ fn view_under_rule(
         entry,
         &globals.game_data.items_template,
         &globals.repair_data,
+        now,
     )
 }
 
@@ -278,6 +284,7 @@ fn view_under_rule_with(
     entry: &CharacterDbEntryEconomy,
     items: &std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem>,
     repair_data: &blades_lib::features::repair::RepairData,
+    now: i64,
 ) -> Option<GiftDef> {
     let view = gift_capacity::claimable_view(
         def,
@@ -286,6 +293,7 @@ fn view_under_rule_with(
         &entry.inventory.0,
         items,
         repair_data,
+        now,
     );
     gift_capacity::lists_anything(&view).then_some(view)
 }
@@ -307,12 +315,14 @@ fn arena_gift_view(
     gift: &arena_fight_gift::FightGiftRow,
     economy: Option<&CharacterDbEntryEconomy>,
     globals: &ServerGlobal,
+    now: i64,
 ) -> Option<GiftDef> {
     arena_gift_view_with(
         gift,
         economy,
         &globals.game_data.items_template,
         &globals.repair_data,
+        now,
     )
 }
 
@@ -321,11 +331,12 @@ fn arena_gift_view_with(
     economy: Option<&CharacterDbEntryEconomy>,
     items: &std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem>,
     repair_data: &blades_lib::features::repair::RepairData,
+    now: i64,
 ) -> Option<GiftDef> {
     let def = gift.gift_def()?;
     match (event_gear_rule(gift), economy) {
         (Some(rule), Some(entry)) if gift.granted_at.is_none() => {
-            view_under_rule_with(&def, rule, entry, items, repair_data)
+            view_under_rule_with(&def, rule, entry, items, repair_data, now)
         }
         _ => Some(def),
     }
@@ -363,6 +374,7 @@ pub(crate) async fn arena_bundle_preview(
         &entry,
         &globals.game_data.items_template,
         &globals.repair_data,
+        now_secs(),
     ))
 }
 
@@ -450,6 +462,7 @@ async fn claim_arena_bundle(
         repair_data,
         Uuid::new_v4,
         &mut tracker,
+        now,
     );
     if walk.rows.len() < 2 || arena_gift_bundle::bundle_id(&walk.row_ids()) != gift_id {
         // Not (or no longer) this bundle. The walk only touched the row in
@@ -795,7 +808,7 @@ async fn global_gift_view(
         }
         let economy =
             economy_for_arena_gifts(&mut conn, character_id, std::slice::from_ref(&gift)).await;
-        let def = arena_gift_view(&gift, economy.as_ref(), &app_state)
+        let def = arena_gift_view(&gift, economy.as_ref(), &app_state, now_secs())
             .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
         return Ok(Json(GiftViewResponse {
             global_gift: GiftView {
@@ -888,7 +901,7 @@ async fn global_gift_view(
     let def = match gift_capacity::rule_for(gift_id) {
         Some(rule) if claim_count < def.claim_count_limit => {
             match economy_entry(&mut conn, character_id).await {
-                Some(entry) => view_under_rule(&def, rule, &entry, &app_state).unwrap_or(def),
+                Some(entry) => view_under_rule(&def, rule, &entry, &app_state, now_secs()).unwrap_or(def),
                 None => def,
             }
         }
@@ -1245,7 +1258,7 @@ pub async fn claim_global_gift(
                     // An arena event's gift (tracker #526) carries the event's
                     // backpack rule: gear fills at most 95 % of the backpack and
                     // the rest is paid from the end of the event, as room allows.
-                    let held_back = cap_event_gear(&mut reward, &gift, &mut entry);
+                    let held_back = cap_event_gear(&mut reward, &gift, &mut entry, now);
                     if held_back > 0 {
                         log::info!(
                             "arena event gift: {gift_id} held back {held_back} piece(s) of gear for \
@@ -1467,7 +1480,7 @@ pub async fn claim_global_gift(
             strip_artifacts_logged(&mut reward, &entry.inventory.0, &entry.server_state.0, character_id, "global gift")?;
             // A gift with a backpack rule grants only the gear that fits and
             // files the rest on the character (tracker #499).
-            let held = cap_claimed_gear(&mut reward, gift_id, &mut entry);
+            let held = cap_claimed_gear(&mut reward, gift_id, &mut entry, now);
             if held > 0 {
                 log::info!(
                     "[gifts] {gift_id}: {held} gear piece(s) held back for character {character_id} (backpack limit)"
@@ -1683,6 +1696,11 @@ mod season_chest_tests {
 #[cfg(test)]
 mod deferred_gear_tests {
     use super::*;
+
+    /// A clock outside the New Year backpack window: stock capacities.
+    #[allow(dead_code)]
+    const NOT_NEW_YEAR: i64 =
+        blades_lib::features::new_year_backpack::WINDOW_FROM_SECS - 1;
     use crate::json_db::JsonDbWrapper;
     use blades_lib::features::gift_capacity::DeferredGiftGear;
     use blades_lib::features::repair::RepairData;
@@ -1813,7 +1831,7 @@ mod deferred_gear_tests {
         assert_eq!(reward.items.len(), 12);
         let stackables = reward.stackable_items.clone();
 
-        let held = cap_claimed_gear(&mut reward, gift_id, &mut e);
+        let held = cap_claimed_gear(&mut reward, gift_id, &mut e, NOT_NEW_YEAR);
         assert_eq!(held, 5);
         assert_eq!(reward.items.len(), 7);
         assert_eq!(reward.currencies[&blades_lib::economy::GEMS], 1_200);
@@ -1902,7 +1920,7 @@ mod deferred_gear_tests {
         let mut reward = claimed(&def);
         assert_eq!(reward.items.len(), 8);
         let mut e = entry(109, 0);
-        let held = cap_event_gear(&mut reward, &row, &mut e);
+        let held = cap_event_gear(&mut reward, &row, &mut e, NOT_NEW_YEAR);
         assert_eq!(held, 3);
         assert_eq!(reward.items.len(), 5);
         let kept: std::collections::BTreeSet<Uuid> = reward.items[..4]
@@ -1928,7 +1946,7 @@ mod deferred_gear_tests {
         }));
         // Room for everything: nothing held back.
         let mut reward = claimed(&def);
-        assert_eq!(cap_event_gear(&mut reward, &row, &mut entry(0, 0)), 0);
+        assert_eq!(cap_event_gear(&mut reward, &row, &mut entry(0, 0), NOT_NEW_YEAR), 0);
         assert_eq!(reward.items.len(), 8);
     }
 
@@ -1941,14 +1959,14 @@ mod deferred_gear_tests {
         let event_row = fight_gift_row(E.milestone(1), serde_json::to_value(&line).unwrap());
         let mut reward = claimed(&event_row.gift_def().unwrap());
         assert_eq!(
-            cap_event_gear(&mut reward, &event_row, &mut entry(114, 0)),
+            cap_event_gear(&mut reward, &event_row, &mut entry(114, 0), NOT_NEW_YEAR),
             1
         );
         assert!(reward.items.is_empty());
 
         let monthly = fight_gift_row(25, serde_json::to_value(&line).unwrap());
         let mut reward = claimed(&monthly.gift_def().unwrap());
-        assert_eq!(cap_event_gear(&mut reward, &monthly, &mut entry(400, 0)), 0);
+        assert_eq!(cap_event_gear(&mut reward, &monthly, &mut entry(400, 0), NOT_NEW_YEAR), 0);
         assert_eq!(reward.items.len(), 1);
     }
 
@@ -1972,7 +1990,7 @@ mod deferred_gear_tests {
             piece.id = Uuid::from_u128(0x8000 + n);
             reward.items.push(piece);
         }
-        let held = cap_claimed_gear(&mut reward, Uuid::from_u128(0x6f7c99c5), &mut e);
+        let held = cap_claimed_gear(&mut reward, Uuid::from_u128(0x6f7c99c5), &mut e, NOT_NEW_YEAR);
         assert_eq!(held, 0);
         assert_eq!(reward.items.len(), 3);
         assert!(e.server_state.0.deferred_gift_gear.is_empty());
@@ -2024,10 +2042,10 @@ mod deferred_gear_tests {
         let types = item_types(&def);
         for used in [0, 100, 106, 109, 113, 114, 200] {
             let e = entry(used, 0);
-            let view = arena_gift_view_with(&row, Some(&e), &types, &repair())
+            let view = arena_gift_view_with(&row, Some(&e), &types, &repair(), NOT_NEW_YEAR)
                 .expect("the Beacons always arrive, so it is always shown");
             let mut reward = claimed(&def);
-            cap_event_gear(&mut reward, &row, &mut entry(used, 0));
+            cap_event_gear(&mut reward, &row, &mut entry(used, 0), NOT_NEW_YEAR);
             assert_eq!(
                 gear_count(&view),
                 reward.items.len() as u64,
@@ -2042,7 +2060,7 @@ mod deferred_gear_tests {
             );
         }
         // Without the economy row it is shown whole, as before.
-        let whole = arena_gift_view_with(&row, None, &types, &repair()).unwrap();
+        let whole = arena_gift_view_with(&row, None, &types, &repair(), NOT_NEW_YEAR).unwrap();
         assert_eq!(gear_count(&whole), 8);
     }
 
@@ -2055,19 +2073,19 @@ mod deferred_gear_tests {
         let line = E.weapon_gift(Uuid::from_u128(2), 1);
         let row = fight_gift_row(E.milestone(1), serde_json::to_value(&line).unwrap());
         let types = item_types(&row.gift_def().unwrap());
-        assert!(arena_gift_view_with(&row, Some(&entry(114, 0)), &types, &repair()).is_none());
+        assert!(arena_gift_view_with(&row, Some(&entry(114, 0)), &types, &repair(), NOT_NEW_YEAR).is_none());
         // CONTROL: one free slot, and it is offered with its weapon.
-        let view = arena_gift_view_with(&row, Some(&entry(113, 0)), &types, &repair()).unwrap();
+        let view = arena_gift_view_with(&row, Some(&entry(113, 0)), &types, &repair(), NOT_NEW_YEAR).unwrap();
         assert_eq!(gear_count(&view), 1);
 
         let mut claimed_row = fight_gift_row(E.milestone(1), serde_json::to_value(&line).unwrap());
         claimed_row.granted_at = Some(1);
         assert!(
-            arena_gift_view_with(&claimed_row, Some(&entry(114, 0)), &types, &repair()).is_some()
+            arena_gift_view_with(&claimed_row, Some(&entry(114, 0)), &types, &repair(), NOT_NEW_YEAR).is_some()
         );
 
         let monthly = fight_gift_row(25, serde_json::to_value(&line).unwrap());
-        let view = arena_gift_view_with(&monthly, Some(&entry(400, 0)), &types, &repair()).unwrap();
+        let view = arena_gift_view_with(&monthly, Some(&entry(400, 0)), &types, &repair(), NOT_NEW_YEAR).unwrap();
         assert_eq!(gear_count(&view), 1);
     }
 
@@ -2127,7 +2145,7 @@ mod deferred_gear_tests {
         let rows = happy_hour_rows();
         let types = types_of(&rows);
         let e = entry(0, 0);
-        let walk = arena_gift_bundle::preview(rows.clone(), &e, &types, &repair());
+        let walk = arena_gift_bundle::preview(rows.clone(), &e, &types, &repair(), NOT_NEW_YEAR);
         assert_eq!(
             walk.row_ids(),
             vec![
@@ -2160,6 +2178,7 @@ mod deferred_gear_tests {
             &repair(),
             counter(),
             &mut InventoryChangeTracker::default(),
+            NOT_NEW_YEAR,
         );
         assert_eq!(paid.reward.items.len() as u64, gear_count(&def));
         assert_eq!(real.inventory.0.backpack.items.0.len(), 10);
@@ -2177,7 +2196,7 @@ mod deferred_gear_tests {
     fn the_backpack_rule_holds_for_the_whole_bundle() {
         let rows = happy_hour_rows();
         let types = types_of(&rows);
-        let walk = arena_gift_bundle::preview(rows.clone(), &entry(112, 0), &types, &repair());
+        let walk = arena_gift_bundle::preview(rows.clone(), &entry(112, 0), &types, &repair(), NOT_NEW_YEAR);
         assert_eq!(walk.rows.len(), 3);
         assert_eq!(gear_count(&walk.gift_def(Uuid::nil())), 2);
 
@@ -2189,6 +2208,7 @@ mod deferred_gear_tests {
             &repair(),
             counter(),
             &mut InventoryChangeTracker::default(),
+            NOT_NEW_YEAR,
         );
         assert_eq!(paid.reward.items.len(), 2);
         assert_eq!(paid.held_back, 8);
@@ -2207,6 +2227,7 @@ mod deferred_gear_tests {
             &repair(),
             counter(),
             &mut InventoryChangeTracker::default(),
+            NOT_NEW_YEAR,
         );
         assert_eq!(
             paid.row_ids(),
@@ -2222,7 +2243,7 @@ mod deferred_gear_tests {
 
         // No room at all: only the participation gift (its Beacons), under
         // its own id — a lone gift keeps the banner it always had.
-        let walk = arena_gift_bundle::preview(rows, &entry(200, 0), &types, &repair());
+        let walk = arena_gift_bundle::preview(rows, &entry(200, 0), &types, &repair(), NOT_NEW_YEAR);
         assert_eq!(walk.row_ids(), vec![Uuid::from_u128(0xa)]);
         assert_eq!(walk.advertised_id(), Some(Uuid::from_u128(0xa)));
         assert_eq!(gear_count(&walk.gift_def(Uuid::nil())), 0);
@@ -2237,7 +2258,7 @@ mod deferred_gear_tests {
         let mut rows = happy_hour_rows();
         rows.push(row_with_id(0xd, 25, line));
         let types = types_of(&rows);
-        let walk = arena_gift_bundle::preview(rows, &entry(400, 0), &types, &repair());
+        let walk = arena_gift_bundle::preview(rows, &entry(400, 0), &types, &repair(), NOT_NEW_YEAR);
         assert_eq!(
             walk.row_ids(),
             vec![Uuid::from_u128(0xa), Uuid::from_u128(0xd)]
@@ -2257,7 +2278,7 @@ mod deferred_gear_tests {
             .filter(|r| r.id != Uuid::from_u128(0xa))
             .collect();
         let types = types_of(&rows);
-        let walk = arena_gift_bundle::preview(rows, &entry(114, 0), &types, &repair());
+        let walk = arena_gift_bundle::preview(rows, &entry(114, 0), &types, &repair(), NOT_NEW_YEAR);
         assert!(walk.rows.is_empty());
         assert_eq!(walk.advertised_id(), None);
     }
@@ -2269,6 +2290,11 @@ mod deferred_gear_tests {
 #[cfg(test)]
 mod arena_bundle_db_tests {
     use super::*;
+
+    /// A clock outside the New Year backpack window: stock capacities.
+    #[allow(dead_code)]
+    const NOT_NEW_YEAR: i64 =
+        blades_lib::features::new_year_backpack::WINDOW_FROM_SECS - 1;
     use crate::arena::arena_event::{BEACON_DECORATION, HAPPY_HOUR_2026_11_28 as E};
     use actix_web::ResponseError;
     use blades_lib::server_state::ServerState;
@@ -2449,7 +2475,7 @@ mod arena_bundle_db_tests {
             .await
             .unwrap();
         let entry = economy(conn).await;
-        arena_gift_bundle::preview(pending, &entry, &types(), &repair()).advertised_id()
+        arena_gift_bundle::preview(pending, &entry, &types(), &repair(), NOT_NEW_YEAR).advertised_id()
     }
 
     async fn claim(

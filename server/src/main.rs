@@ -81,6 +81,7 @@ mod jewelry_roll;
 mod json_db;
 mod log_redact;
 mod neutral_prefix;
+mod new_year_backpack;
 pub mod models;
 mod player_activity;
 mod quest;
@@ -768,6 +769,20 @@ async fn main() -> Result<()> {
                             .limit(DEFAULT_JSON_LIMIT)
                             .error_handler(log_rejected_json_body),
                     )
+                    // The New Year backpack (2027-01-01 .. end of season 5):
+                    // every game response shows inventoryLevel 12, the 500-slot
+                    // row of the New Year pack. On the response bytes only, so
+                    // it is never stored; outside the window a no-op.
+                    .wrap_fn(|req, srv| {
+                        let fut = srv.call(req);
+                        async move {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            new_year_backpack::overlay(fut.await?, now).await
+                        }
+                    })
                     .wrap_fn(|mut req, srv| {
                         let start_timestamp = SystemTime::now();
                         let is_from_blades_api =

@@ -126,6 +126,7 @@ pub fn walk(
     repair_data: &blades_lib::features::repair::RepairData,
     mut new_id: impl FnMut() -> Uuid,
     tracker: &mut InventoryChangeTracker,
+    now: i64,
 ) -> Walk {
     let mut out = Walk::default();
     for row in pending {
@@ -147,6 +148,7 @@ pub fn walk(
                 &entry.inventory.0,
                 items,
                 repair_data,
+                now,
             ),
             None => def.clone(),
         };
@@ -165,6 +167,7 @@ pub fn walk(
                 &entry.character.0,
                 &entry.inventory.0,
                 &mut entry.server_state.0.deferred_gift_gear,
+                now,
             );
         }
         apply_reward(
@@ -190,6 +193,7 @@ pub fn preview(
     entry: &CharacterDbEntryEconomy,
     items: &HashMap<Uuid, GameDataItem>,
     repair_data: &blades_lib::features::repair::RepairData,
+    now: i64,
 ) -> Walk {
     let mut copy = CharacterDbEntryEconomy {
         id: entry.id,
@@ -206,6 +210,7 @@ pub fn preview(
         repair_data,
         Uuid::new_v4,
         &mut InventoryChangeTracker::default(),
+        now,
     )
 }
 

@@ -285,6 +285,9 @@ pub fn gear_cap_rule(gift_id: Uuid) -> Option<GearCapRule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clock outside the New Year backpack window: stock capacities.
+    const NOT_NEW_YEAR: i64 = crate::features::new_year_backpack::WINDOW_FROM_SECS - 1;
     use crate::economy::{self, ItemBucket, RewardGrant};
     use crate::features::gift_capacity;
     use crate::features::gifts::{self, GiftError};
@@ -1127,6 +1130,7 @@ mod tests {
             &ch,
             &inv,
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!(held, 5);
         assert_eq!(reward.items.len(), 7);
@@ -1227,6 +1231,7 @@ mod tests {
             &character(8),
             &backpack_with(60),
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!((held, reward.items.len()), (0, 4));
         assert!(deferred.is_empty());
@@ -1239,6 +1244,7 @@ mod tests {
             &character(0),
             &backpack_with(300),
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!((held, reward.items.len()), (4, 0));
         assert_eq!(reward.currencies[&GEMS], 600);
@@ -1270,6 +1276,7 @@ mod tests {
             &ch,
             &backpack_with(40),
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!((held, reward.items.len()), (4, 0), "the whole set is held");
         assert_eq!(gift_capacity::owed(&deferred), 4);
@@ -1324,6 +1331,7 @@ mod tests {
             &ch,
             &backpack_with(300),
             &mut legacy,
+            NOT_NEW_YEAR,
         );
         assert_eq!(gift_capacity::owed(&legacy), 4);
         let roomy = backpack_with(10);

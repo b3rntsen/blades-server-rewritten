@@ -27,7 +27,9 @@
 //! ```
 //!
 //! Tiers 1-8 are retail's (40 + 80 = 120 at the top); tiers 9-11 are the three
-//! +10 tiers of tracker #469, which the shipped asset pack adds. Checked against
+//! +10 tiers of tracker #469, which the shipped asset pack adds. Level 12 is
+//! the New Year row (`_capacity` 460, 500 in all), which every character is
+//! served during the New Year window ([`crate::features::new_year_backpack`]). Checked against
 //! a live character: inventory level 8 with Load Bearer rank 3 is 140, the
 //! number that player's client shows.
 //!
@@ -49,6 +51,7 @@ use std::collections::HashMap;
 
 use crate::economy::{RewardGrant, RewardItem};
 use crate::features::gifts;
+use crate::features::new_year_backpack;
 use crate::features::repair::RepairData;
 use crate::game_data::GameDataItem;
 use crate::static_data::{GiftDef, GiftItem};
@@ -84,13 +87,15 @@ fn load_bearer_rank(abilities: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// How many gear items this character's backpack holds, as their client counts it.
-pub fn backpack_capacity(character: &CompleteCharacter) -> u64 {
-    let tier = u64::from(character.inventory_level).min(u64::from(
-        crate::features::character_ops::MAX_INVENTORY_LEVEL,
-    ));
+/// How many gear items this character's backpack holds at `now`, as their
+/// client counts it: from the inventory level the client is SERVED, which in
+/// the New Year window is the New Year level
+/// ([`crate::features::new_year_backpack`]), so a gift measures against the
+/// same 500 the player sees.
+pub fn backpack_capacity(character: &CompleteCharacter, now: i64) -> u64 {
+    let served = new_year_backpack::served_inventory_level(character.inventory_level, now);
     BASE_BACKPACK_SLOTS
-        + SLOTS_PER_BACKPACK_TIER * tier
+        + new_year_backpack::level_capacity(served)
         + load_bearer_slots(load_bearer_rank(&character.abilities))
 }
 
@@ -145,9 +150,10 @@ pub fn gear_room(
     character: &CompleteCharacter,
     inventory: &CompleteInventory,
     limit: GearLimit,
+    now: i64,
 ) -> u64 {
     limit
-        .slots(backpack_capacity(character))
+        .slots(backpack_capacity(character, now))
         .saturating_sub(backpack_used(inventory))
 }
 
@@ -248,9 +254,10 @@ pub fn cap_gift_gear(
     character: &CompleteCharacter,
     inventory: &CompleteInventory,
     deferred: &mut Vec<DeferredGiftGear>,
+    now: i64,
 ) -> u64 {
     order_set_by_set(&mut reward.items);
-    let room = gear_room(character, inventory, rule.limit);
+    let room = gear_room(character, inventory, rule.limit, now);
     withhold_gear(reward, room, gift_id, rule.payable_from_secs, deferred)
 }
 
@@ -279,6 +286,7 @@ pub fn claimable_view(
     inventory: &CompleteInventory,
     items: &HashMap<Uuid, GameDataItem>,
     repair_data: &RepairData,
+    now: i64,
 ) -> GiftDef {
     let mut reward = gifts::build_gift_reward(def, items, repair_data);
     let mut scratch = Vec::new();
@@ -289,6 +297,7 @@ pub fn claimable_view(
         character,
         inventory,
         &mut scratch,
+        now,
     );
     // What the claim keeps, as a multiset of identical pieces.
     let mut kept: Vec<(GiftItem, u64)> = Vec::new();
@@ -395,7 +404,7 @@ pub fn payable_now(
     payout_plan(
         deferred,
         now,
-        backpack_capacity(character),
+        backpack_capacity(character, now),
         backpack_used(inventory),
     )
     .into_iter()
@@ -457,7 +466,7 @@ pub fn pay_deferred(
     let plan = payout_plan(
         deferred,
         now,
-        backpack_capacity(character),
+        backpack_capacity(character, now),
         backpack_used(inventory),
     );
     let mut reward = RewardGrant::default();
@@ -484,6 +493,9 @@ pub fn pay_deferred(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clock outside the New Year backpack window: stock capacities.
+    const NOT_NEW_YEAR: i64 = crate::features::new_year_backpack::WINDOW_FROM_SECS - 1;
     use crate::user_data::{Backpack, Item, ItemPropertiesAll, Loadout, Treasury};
     use serde_json::json;
 
@@ -567,15 +579,25 @@ mod tests {
     /// tier 8 with Load Bearer rank 3 shows 140 in game.
     #[test]
     fn capacity_is_base_plus_tiers_plus_load_bearer() {
-        assert_eq!(backpack_capacity(&character(0, 0)), 40);
-        assert_eq!(backpack_capacity(&character(8, 0)), 120, "retail's top");
-        assert_eq!(backpack_capacity(&character(11, 0)), 150, "tiers 9-11");
-        assert_eq!(backpack_capacity(&character(8, 3)), 140);
-        assert_eq!(backpack_capacity(&character(11, 9)), 200);
+        assert_eq!(backpack_capacity(&character(0, 0), NOT_NEW_YEAR), 40);
+        assert_eq!(
+            backpack_capacity(&character(8, 0), NOT_NEW_YEAR),
+            120,
+            "retail's top"
+        );
+        assert_eq!(
+            backpack_capacity(&character(11, 0), NOT_NEW_YEAR),
+            150,
+            "tiers 9-11"
+        );
+        assert_eq!(backpack_capacity(&character(8, 3), NOT_NEW_YEAR), 140);
+        assert_eq!(backpack_capacity(&character(11, 9), NOT_NEW_YEAR), 200);
         // A level or rank past the table clamps to the top row, as the client's
-        // `GetInventoryCapacity` does.
-        assert_eq!(backpack_capacity(&character(40, 0)), 150);
-        assert_eq!(backpack_capacity(&character(0, 99)), 90);
+        // `GetInventoryCapacity` does — and the top row is now the New Year
+        // one (level 12, 460), which the pack keeps installed after the window.
+        // No character can buy past 11, so none is stored there.
+        assert_eq!(backpack_capacity(&character(40, 0), NOT_NEW_YEAR), 500);
+        assert_eq!(backpack_capacity(&character(0, 99), NOT_NEW_YEAR), 90);
         assert_eq!(
             (1..=9).map(load_bearer_slots).collect::<Vec<_>>(),
             vec![10, 15, 20, 25, 30, 35, 40, 45, 50]
@@ -595,29 +617,54 @@ mod tests {
     fn room_is_what_keeps_the_backpack_at_95_percent() {
         let ch = character(8, 0);
         assert_eq!(
-            gear_room(&ch, &inventory(0), GearLimit::FillPercent(95)),
+            gear_room(&ch, &inventory(0), GearLimit::FillPercent(95), NOT_NEW_YEAR),
             114
         );
         assert_eq!(
-            gear_room(&ch, &inventory(110), GearLimit::FillPercent(95)),
+            gear_room(
+                &ch,
+                &inventory(110),
+                GearLimit::FillPercent(95),
+                NOT_NEW_YEAR
+            ),
             4
         );
         assert_eq!(
-            gear_room(&ch, &inventory(111), GearLimit::FillPercent(95)),
+            gear_room(
+                &ch,
+                &inventory(111),
+                GearLimit::FillPercent(95),
+                NOT_NEW_YEAR
+            ),
             3
         );
         assert_eq!(
-            gear_room(&ch, &inventory(114), GearLimit::FillPercent(95)),
+            gear_room(
+                &ch,
+                &inventory(114),
+                GearLimit::FillPercent(95),
+                NOT_NEW_YEAR
+            ),
             0
         );
         assert_eq!(
-            gear_room(&ch, &inventory(400), GearLimit::FillPercent(95)),
+            gear_room(
+                &ch,
+                &inventory(400),
+                GearLimit::FillPercent(95),
+                NOT_NEW_YEAR
+            ),
             0,
             "never negative"
         );
         // The limit rounds DOWN: 95 % of 150 is 142.5, so 142.
         assert_eq!(
-            gear_room(&character(11, 0), &inventory(0), GearLimit::FillPercent(95)),
+            gear_room(
+                &character(11, 0),
+                &inventory(0),
+                GearLimit::FillPercent(95),
+                NOT_NEW_YEAR
+            ),
             142
         );
     }
@@ -638,6 +685,7 @@ mod tests {
             &character(8, 0),
             &inventory(110),
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!(held, 0);
         assert_eq!(reward, before);
@@ -662,6 +710,7 @@ mod tests {
             &character(8, 0),
             &inventory(111),
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!(held, 1);
         assert_eq!(
@@ -707,6 +756,7 @@ mod tests {
             &character(8, 0),
             &inventory(111),
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!(held, 3);
         assert_eq!(
@@ -958,7 +1008,15 @@ mod tests {
         inv: &CompleteInventory,
     ) -> Vec<(Uuid, u64)> {
         let mut reward = gifts::build_gift_reward(def, &game_items(), &repair());
-        cap_gift_gear(&mut reward, RULE, GIFT, ch, inv, &mut Vec::new());
+        cap_gift_gear(
+            &mut reward,
+            RULE,
+            GIFT,
+            ch,
+            inv,
+            &mut Vec::new(),
+            NOT_NEW_YEAR,
+        );
         let mut paid: Vec<(Uuid, u64)> = Vec::new();
         for piece in &reward.items {
             match paid
@@ -991,7 +1049,15 @@ mod tests {
         let ch = character(8, 0);
         for used in [0, 100, 108, 109, 110, 111, 112, 113, 114, 130] {
             let inv = inventory(used);
-            let view = claimable_view(&sets_gift(), RULE, &ch, &inv, &game_items(), &repair());
+            let view = claimable_view(
+                &sets_gift(),
+                RULE,
+                &ch,
+                &inv,
+                &game_items(),
+                &repair(),
+                NOT_NEW_YEAR,
+            );
             assert_eq!(
                 viewed_gear(&view),
                 claim_pays(&sets_gift(), &ch, &inv),
@@ -1006,6 +1072,7 @@ mod tests {
             &inventory(111),
             &game_items(),
             &repair(),
+            NOT_NEW_YEAR,
         );
         assert_eq!(viewed_gear(&view), vec![(ARMOR, 2), (BOOTS, 1)]);
     }
@@ -1024,6 +1091,7 @@ mod tests {
             &inventory(114),
             &game_items(),
             &repair(),
+            NOT_NEW_YEAR,
         );
         assert_eq!(
             view.items
@@ -1042,6 +1110,7 @@ mod tests {
             &inventory(0),
             &game_items(),
             &repair(),
+            NOT_NEW_YEAR,
         );
         let lines = |d: &GiftDef| -> Vec<(Uuid, u64)> {
             d.items
@@ -1066,6 +1135,7 @@ mod tests {
             &inventory(114),
             &game_items(),
             &repair(),
+            NOT_NEW_YEAR,
         );
         assert!(view.items.is_empty());
         assert!(!lists_anything(&view));
@@ -1077,6 +1147,7 @@ mod tests {
             &inventory(113),
             &game_items(),
             &repair(),
+            NOT_NEW_YEAR,
         );
         assert!(lists_anything(&one));
         assert_eq!(viewed_gear(&one), vec![(ARMOR, 1)]);
@@ -1107,6 +1178,7 @@ mod tests {
             &inventory(113),
             &game_items(),
             &repair(),
+            NOT_NEW_YEAR,
         );
         assert_eq!(view.items.len(), 1);
         assert!(
@@ -1127,6 +1199,80 @@ mod tests {
         );
     }
 
+    // --- the New Year backpack (owner 2026-12-26) --------------------------
+
+    /// During the window every character's backpack is 500 (plus Load Bearer),
+    /// whatever tier it bought; on either side it is its own.
+    #[test]
+    fn the_new_year_window_makes_every_backpack_five_hundred() {
+        use crate::features::new_year_backpack::{WINDOW_FROM_SECS, WINDOW_UNTIL_SECS};
+        for now in [
+            WINDOW_FROM_SECS,
+            WINDOW_FROM_SECS + 15 * 86_400,
+            WINDOW_UNTIL_SECS - 1,
+        ] {
+            for tier in [0, 1, 8, 11] {
+                assert_eq!(
+                    backpack_capacity(&character(tier, 0), now),
+                    500,
+                    "tier {tier}"
+                );
+            }
+            assert_eq!(
+                backpack_capacity(&character(8, 3), now),
+                520,
+                "Load Bearer on top"
+            );
+            assert_eq!(backpack_capacity(&character(11, 9), now), 550);
+        }
+        for now in [WINDOW_FROM_SECS - 1, WINDOW_UNTIL_SECS] {
+            assert_eq!(backpack_capacity(&character(8, 0), now), 120);
+            assert_eq!(backpack_capacity(&character(11, 0), now), 150);
+            assert_eq!(backpack_capacity(&character(8, 3), now), 140);
+        }
+    }
+
+    /// A held-back gift is measured against the 500 the player sees: a backpack
+    /// of 300 has room in the window ("keep 3 free" = 497) and none outside it.
+    #[test]
+    fn gift_gear_fits_the_new_year_backpack() {
+        use crate::features::new_year_backpack::WINDOW_FROM_SECS;
+        let ch = character(8, 0);
+        let keep3 = GearLimit::KeepFree(3);
+        assert_eq!(
+            gear_room(&ch, &inventory(300), keep3, WINDOW_FROM_SECS),
+            197
+        );
+        assert_eq!(gear_room(&ch, &inventory(300), keep3, NOT_NEW_YEAR), 0);
+        let mut deferred = Vec::new();
+        let mut reward = gear_reward(&[ARMOR, BOOTS, ARMOR, BOOTS]);
+        let held = cap_gift_gear(
+            &mut reward,
+            december_rule().1,
+            GIFT,
+            &ch,
+            &inventory(300),
+            &mut deferred,
+            WINDOW_FROM_SECS,
+        );
+        assert_eq!(
+            (held, reward.items.len()),
+            (0, 4),
+            "paid whole in the window"
+        );
+        let mut reward = gear_reward(&[ARMOR, BOOTS, ARMOR, BOOTS]);
+        let held = cap_gift_gear(
+            &mut reward,
+            december_rule().1,
+            GIFT,
+            &ch,
+            &inventory(300),
+            &mut deferred,
+            NOT_NEW_YEAR,
+        );
+        assert_eq!((held, reward.items.len()), (4, 0), "all held outside it");
+    }
+
     // --- "keep 3 slots free" (tracker #499, HauDrauf 2026-11-29) ----------
 
     /// The December armour door's own rule, as the claim looks it up.
@@ -1142,10 +1288,14 @@ mod tests {
     fn keep_free_room_is_capacity_minus_the_reserve() {
         let ch = character(8, 0); // capacity 120
         let keep3 = GearLimit::KeepFree(3);
-        assert_eq!(gear_room(&ch, &inventory(0), keep3), 117);
-        assert_eq!(gear_room(&ch, &inventory(115), keep3), 2);
-        assert_eq!(gear_room(&ch, &inventory(117), keep3), 0);
-        assert_eq!(gear_room(&ch, &inventory(400), keep3), 0, "never negative");
+        assert_eq!(gear_room(&ch, &inventory(0), keep3, NOT_NEW_YEAR), 117);
+        assert_eq!(gear_room(&ch, &inventory(115), keep3, NOT_NEW_YEAR), 2);
+        assert_eq!(gear_room(&ch, &inventory(117), keep3, NOT_NEW_YEAR), 0);
+        assert_eq!(
+            gear_room(&ch, &inventory(400), keep3, NOT_NEW_YEAR),
+            0,
+            "never negative"
+        );
         assert_eq!(
             GearLimit::KeepFree(3).slots(2),
             0,
@@ -1171,6 +1321,7 @@ mod tests {
             &ch,
             &inventory(115),
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!(held, 2);
         assert_eq!(reward.items.len(), 2);
@@ -1196,6 +1347,7 @@ mod tests {
             &ch,
             &inventory(117),
             &mut deferred,
+            NOT_NEW_YEAR,
         );
         assert_eq!(held, 4);
         assert!(reward.items.is_empty());
@@ -1302,9 +1454,25 @@ mod tests {
         gift.global_gift_id = gift_id;
         for used in [0, 100, 111, 112, 113, 114, 115, 116, 117, 118, 130] {
             let inv = inventory(used);
-            let view = claimable_view(&gift, rule, &ch, &inv, &game_items(), &repair());
+            let view = claimable_view(
+                &gift,
+                rule,
+                &ch,
+                &inv,
+                &game_items(),
+                &repair(),
+                NOT_NEW_YEAR,
+            );
             let mut reward = gifts::build_gift_reward(&gift, &game_items(), &repair());
-            cap_gift_gear(&mut reward, rule, gift_id, &ch, &inv, &mut Vec::new());
+            cap_gift_gear(
+                &mut reward,
+                rule,
+                gift_id,
+                &ch,
+                &inv,
+                &mut Vec::new(),
+                NOT_NEW_YEAR,
+            );
             let mut paid: Vec<(Uuid, u64)> = Vec::new();
             for piece in &reward.items {
                 match paid
