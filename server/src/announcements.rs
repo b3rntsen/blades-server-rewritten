@@ -156,7 +156,14 @@ pub async fn get_announcements(
     // today's door is on offer — two calendar banners at once is exactly the
     // "several open gifts" shape that wedges the client. The next appears once
     // this one is claimed.
-    if !door_banner {
+    //
+    // Not on the session's first visit to the hub (ticket #935): see
+    // `crate::december::MAKEUP_SETTLE_SECS`.
+    let settled = crate::december::makeup_settled(
+        session.session.authenticated_at_unix,
+        u64::try_from(now).unwrap_or(0),
+    );
+    if !door_banner && settled {
         if let Some(day) = crate::december::next_makeup_for(
             &mut conn,
             character_id,
@@ -166,7 +173,7 @@ pub async fn get_announcements(
         )
         .await
         {
-            announcements.push(crate::december::makeup_announcement(day, now));
+            announcements.push(crate::december::makeup_announcement(day));
         }
     }
 

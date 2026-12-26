@@ -1668,6 +1668,10 @@ async fn claim_makeup(
 ) -> Result<Json<GiftClaimResponse>, BladeApiError> {
     use crate::december::{MakeupTake, mark_makeup_paid, take_makeup};
     let gift_id = december_2026::makeup_gift_id(day);
+    // The make-up's window closes for good (its view and banner say so).
+    if now > december_2026::MAKEUP_OFFER_END_SECS {
+        return Err(map_gift_err(GiftError::NotActive));
+    }
     let mut entry = {
         use crate::schema::characters;
         characters::table
@@ -3068,6 +3072,56 @@ mod makeup_door_tests {
             .sum();
         let paid_stack: u64 = reward.stackable_items.values().sum();
         assert_eq!(listed_stack, paid_stack);
+    }
+
+    /// TICKET #935, the claim half of the regression pin: for every door
+    /// without armour, the make-up's claim pays exactly what the door's own
+    /// claim paid (same currencies, same stackables, no gear, no chests), so
+    /// the `reward` of the claim response is the door's, line for line. With
+    /// armour, it is the door's less the armour.
+    #[test]
+    fn a_makeup_claim_pays_what_its_door_paid() {
+        let items: HashMap<Uuid, blades_lib::game_data::GameDataItem> =
+            serde_json::from_value(static_json("parsed.json")["items_template"].clone()).unwrap();
+        let repair = RepairData::from_json(
+            &static_json("item_durability.json"),
+            &static_json("repair_costs.json"),
+        );
+        for d in december_2026::doors() {
+            let door = &d.gift;
+            let door_paid = gifts::build_gift_reward(door, &items, &repair);
+            let mut state = ServerState::default();
+            let (makeup_paid, filed) = makeup_reward(
+                d.day,
+                door,
+                &items,
+                &repair,
+                &inventory(),
+                &mut state,
+                Uuid::nil(),
+            )
+            .unwrap();
+            assert_eq!(
+                makeup_paid.currencies, door_paid.currencies,
+                "door {}",
+                d.day
+            );
+            assert_eq!(
+                makeup_paid.stackable_items, door_paid.stackable_items,
+                "door {}",
+                d.day
+            );
+            assert!(makeup_paid.items.is_empty() && makeup_paid.chests.is_empty());
+            assert_eq!(filed, door_paid.items.len() as u64, "door {}", d.day);
+            if door_paid.items.is_empty() {
+                assert_eq!(
+                    serde_json::to_value(&makeup_paid).unwrap(),
+                    serde_json::to_value(&door_paid).unwrap(),
+                    "door {}: the claim's reward is the door's",
+                    d.day
+                );
+            }
+        }
     }
 
     /// A door without armour is made up whole and files nothing.
