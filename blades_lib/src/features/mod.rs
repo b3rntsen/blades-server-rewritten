@@ -21,6 +21,7 @@ pub mod event_materials;
 pub mod free_for_all;
 pub mod game_events;
 pub mod gift_capacity;
+pub mod new_year_backpack;
 pub mod gifts;
 pub mod global_shop;
 pub mod high_level_materials;
