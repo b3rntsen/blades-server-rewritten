@@ -543,17 +543,44 @@ pub async fn mark_makeup_paid(
     .map(|_| ())
 }
 
-/// The banner of a make-up door: gift-bearing like a door's, alive for a day
-/// from now (the feed re-issues it until it is claimed).
-pub fn makeup_announcement(day: u32, now: i64) -> Announcement {
+/// The banner of a make-up door: gift-bearing like a door's, and dated like
+/// one — FIXED dates (the make-up window: from the door's close to
+/// [`december_2026::MAKEUP_OFFER_END_SECS`]), never re-dated per request.
+///
+/// Ticket #935: the first version was dated `now - 60` .. `now + 1 day` on
+/// every refresh, the one banner in the feed whose dates moved without its id
+/// changing as well, and the client froze right after claiming it for some
+/// players. Not proven to be the cause; a door's banner, which never froze
+/// the client, has fixed dates, so this one now does too.
+pub fn makeup_announcement(day: u32) -> Announcement {
     let id = december_2026::makeup_gift_id(day);
+    let (start_time, ttl) = december_2026::makeup_window(day).unwrap_or((
+        december_2026::DECEMBER_1_SECS,
+        december_2026::MAKEUP_OFFER_END_SECS,
+    ));
     Announcement {
         id: id.to_string(),
         r#type: "BASIC".into(),
-        start_time: now - 60,
-        ttl: now + 86_400,
+        start_time,
+        ttl,
         asset_url: format!("https://announcements.blades.bgs.services/gift/{id}"),
     }
+}
+
+/// How long into a game session before a make-up banner is offered. Ticket
+/// #935: every make-up claim that froze the client was made on the banner of
+/// the first hub visit after the game started; none of those claimed on a
+/// later visit did. The banner is therefore held
+/// back from the first `/announcements` of a session and shown at the next
+/// refresh (the client refetches the feed on every return to the hub).
+///
+/// REVERT: `0`.
+pub const MAKEUP_SETTLE_SECS: u64 = 90;
+
+/// Whether a session signed in at `authenticated_at` may be offered a
+/// make-up banner at `now` ([`MAKEUP_SETTLE_SECS`]).
+pub fn makeup_settled(authenticated_at: u64, now: u64) -> bool {
+    now.saturating_sub(authenticated_at) >= MAKEUP_SETTLE_SECS
 }
 
 #[cfg(test)]
@@ -725,11 +752,12 @@ mod tests {
         assert!(d.first_today(b, 31));
     }
 
-    /// The make-up banner arms its own gift, live now.
+    /// The make-up banner arms its own gift, live now, and is dated like a
+    /// door's banner: fixed dates, the same at every refresh (ticket #935).
     #[test]
     fn a_makeup_banner_arms_the_makeup_gift() {
         let now = at(26, 10);
-        let a = makeup_announcement(24, now);
+        let a = makeup_announcement(24);
         let id = december_2026::makeup_gift_id(24);
         assert_eq!(a.id, id.to_string());
         assert_eq!(
@@ -737,6 +765,39 @@ mod tests {
             format!("https://announcements.blades.bgs.services/gift/{id}")
         );
         assert!(a.start_time < now && a.ttl > now);
+        assert_eq!(a.start_time, at(25, 0), "opens when its door closed");
+        assert_eq!(a.ttl, december_2026::MAKEUP_OFFER_END_SECS);
+        // Same banner whenever it is asked for.
+        let again = makeup_announcement(24);
+        assert_eq!((again.start_time, again.ttl), (a.start_time, a.ttl));
+        // Same fields as a door's banner.
+        let door = door_announcements(&HashMap::new(), &HashSet::new(), at(24, 1), at(24, 1), true);
+        let keys = |v: &Announcement| {
+            let mut k: Vec<String> = serde_json::to_value(v)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&a), keys(&door[0]));
+        assert_eq!(a.r#type, door[0].r#type);
+    }
+
+    /// The make-up banner is held back for the first minute and a half of a
+    /// game session (ticket #935), then offered.
+    #[test]
+    fn a_makeup_waits_for_the_session_to_settle() {
+        assert!(!makeup_settled(1_000, 1_000));
+        assert!(!makeup_settled(1_000, 1_000 + MAKEUP_SETTLE_SECS - 1));
+        assert!(makeup_settled(1_000, 1_000 + MAKEUP_SETTLE_SECS));
+        assert!(
+            !makeup_settled(2_000, 1_000),
+            "a clock step back offers nothing"
+        );
     }
 
     /// The one-door-per-account rule against a real Postgres; SKIPS without

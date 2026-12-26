@@ -311,28 +311,42 @@ pub fn makeup_day(gift_id: Uuid) -> Option<u32> {
         .find(|day| makeup_gift_id(*day) == gift_id)
 }
 
-/// The label of a make-up gift, German first as the doors are.
-pub fn makeup_label(day: u32) -> String {
-    let what = if day <= 24 {
-        format!("Türchen Nr. {day} / door no. {day}")
-    } else {
-        "Silvester-Geschenk / New Year's Eve gift".to_string()
-    };
-    format!(
-        "Nachgereicht: {what} — Rüstung kommt mit der Rucksack-Auszahlung / \
-         Make-up: {what} — armour arrives with the backpack payout"
-    )
+/// Until when a make-up is offered: 2027-12-31 23:59:59 UTC. Its gift window
+/// and its banner close here, both FIXED — see [`makeup_def`]. A make-up still
+/// owed after this is not offered any more.
+pub const MAKEUP_OFFER_END_SECS: i64 = 1_830_297_599;
+
+/// The make-up window of the door of `day`: from the moment its door closed to
+/// [`MAKEUP_OFFER_END_SECS`]. `None` for a day without a door.
+pub fn makeup_window(day: u32) -> Option<(i64, i64)> {
+    doors()
+        .iter()
+        .find(|d| d.day == day)
+        .map(|d| (d.closes_at_secs, MAKEUP_OFFER_END_SECS))
 }
 
 /// The make-up gift for a door, built from the door's gift as in force (an
-/// authored override of the door included): every line but the gear, no window
-/// (a make-up is owed until paid; the owed row is the gate), claimable once.
-/// The gear is not lost: the claim files it in `deferredGiftGear`.
+/// authored override of the door included): every line but the gear, claimable
+/// once. The gear is not lost: the claim files it in `deferredGiftGear`.
+///
+/// # Shaped like its door (ticket #935)
+///
+/// Every make-up client-visible field but the id and the gear lines is the
+/// door's own: the door's label, and a real window (door close to
+/// [`MAKEUP_OFFER_END_SECS`]) rather than the `0`/`0` "no bound" of the first
+/// version. The door, with exactly the same contents, was claimed hundreds of
+/// times in December without the client freezing; the first make-ups (window
+/// `0`/`0`, a long label of their own, a banner re-dated on every refresh)
+/// froze the client right after the claim for some players. The cause was not
+/// isolated (`server::december::makeup_announcement`), so the
+/// make-up takes the door's shape wherever it can. The owed row stays the gate
+/// for the claim, not the window.
 pub fn makeup_def(
     day: u32,
     door_gift: &GiftDef,
     items: &std::collections::HashMap<Uuid, crate::game_data::GameDataItem>,
 ) -> GiftDef {
+    let (start_time, end_time) = makeup_window(day).unwrap_or((0, MAKEUP_OFFER_END_SECS));
     GiftDef {
         global_gift_id: makeup_gift_id(day),
         items: door_gift
@@ -342,10 +356,10 @@ pub fn makeup_def(
             .cloned()
             .collect(),
         chests: door_gift.chests.clone(),
-        start_time: 0,
-        end_time: 0,
+        start_time,
+        end_time,
         claim_count_limit: 1,
-        description: Some(makeup_label(day)),
+        description: door_gift.description.clone(),
     }
 }
 
@@ -366,6 +380,9 @@ pub fn next_makeup(
     claims: &std::collections::HashMap<Uuid, u64>,
     now: i64,
 ) -> Option<u32> {
+    if now > MAKEUP_OFFER_END_SECS {
+        return None;
+    }
     let mut days: Vec<u32> = owed_days.to_vec();
     days.sort_unstable();
     days.into_iter().find(|day| {
@@ -466,12 +483,89 @@ mod makeup_tests {
                     .all(|l| !crate::features::gifts::is_gear_line(l.item_template_id, items))
             );
             assert!(m.items.iter().any(|l| l.item_template_id == GEMS));
-            assert_eq!((m.start_time, m.end_time, m.claim_count_limit), (0, 0, 1));
+            assert_eq!(
+                (m.start_time, m.end_time, m.claim_count_limit),
+                (at(day + 1), MAKEUP_OFFER_END_SECS, 1)
+            );
             assert!(crate::features::gifts::is_open(&m, at(26)));
         }
         // A door without armour is made up whole.
         let door = &doors()[0].gift;
         assert_eq!(makeup_def(1, door, items).items.len(), door.items.len());
+    }
+
+    /// TICKET #935, the regression pin: what the client is shown of a make-up
+    /// is its door's gift as the client was shown it on the door's day — the
+    /// same keys, the same label, the same lines in the same order (less the
+    /// gear), the same claim limit — and a real window that is open now. Only
+    /// the id and the window's dates differ. The first make-ups sent `0`/`0`
+    /// and a label of their own, and froze the client after the claim.
+    #[test]
+    fn a_makeup_is_shaped_like_its_door_on_the_wire() {
+        let parsed: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../deploy/static/parsed.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let items: HashMap<Uuid, crate::game_data::GameDataItem> =
+            serde_json::from_value(parsed["items_template"].clone()).unwrap();
+        for d in doors() {
+            let door = serde_json::to_value(d.gift.for_client()).unwrap();
+            let makeup =
+                serde_json::to_value(makeup_def(d.day, &d.gift, &items).for_client()).unwrap();
+            let keys = |v: &serde_json::Value| {
+                let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+                k.sort();
+                k
+            };
+            assert_eq!(keys(&makeup), keys(&door), "door {}", d.day);
+            assert_eq!(makeup["description"], door["description"], "door {}", d.day);
+            assert_eq!(makeup["claimCountLimit"], door["claimCountLimit"]);
+            assert_eq!(makeup.get("chests"), door.get("chests"));
+            let no_gear: Vec<&serde_json::Value> = door["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|l| {
+                    let id: Uuid = l["itemTemplateId"].as_str().unwrap().parse().unwrap();
+                    !crate::features::gifts::is_gear_line(id, &items)
+                })
+                .collect();
+            let listed: Vec<&serde_json::Value> =
+                makeup["items"].as_array().unwrap().iter().collect();
+            assert_eq!(
+                listed, no_gear,
+                "door {}: the door's lines less the gear",
+                d.day
+            );
+            assert_eq!(makeup["globalGiftId"], makeup_gift_id(d.day).to_string());
+
+            // A real window, never the "no bound" 0/0, opening when the door
+            // closed and open from then on.
+            let (start, end) = (
+                makeup["startTime"].as_i64().unwrap(),
+                makeup["endTime"].as_i64().unwrap(),
+            );
+            assert_eq!(start, d.closes_at_secs, "door {}", d.day);
+            assert_eq!(end, MAKEUP_OFFER_END_SECS);
+            assert!(0 < start && start < end);
+            let m = makeup_def(d.day, &d.gift, &items);
+            assert!(crate::features::gifts::is_open(
+                &m,
+                d.closes_at_secs + 86_400
+            ));
+        }
+    }
+
+    /// Nothing is offered once the make-up window has closed for good.
+    #[test]
+    fn no_makeup_is_offered_after_the_offer_ends() {
+        let none = HashMap::new();
+        assert_eq!(next_makeup(&[6], &none, MAKEUP_OFFER_END_SECS), Some(6));
+        assert_eq!(next_makeup(&[6], &none, MAKEUP_OFFER_END_SECS + 1), None);
     }
 }
 
