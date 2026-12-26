@@ -116,6 +116,11 @@ pub struct MatchEconomyOutcome {
     /// reward, as retail's backend did from the game server's
     /// `MatchDetails…ConsumablesUsed`. Empty when nothing was drunk.
     pub consumables_used: Vec<(Uuid, u64)>,
+    /// The data world this match was fought in ([`crate::realm`]). A new-app
+    /// match is persisted in the new world, onto the player's COPY: its
+    /// trophies, rank, season and guild score, h2h rating and rewards all land
+    /// in schema `newapp` and never in the real tables.
+    pub realm: crate::realm::Realm,
 }
 
 /// The queue endpoint. `None` until [`install`] runs — which is the normal state
@@ -137,7 +142,10 @@ pub fn install(pool: DbPool) {
     actix_web::rt::spawn(async move {
         info!("arena economy: match-end persistence writer started");
         while let Some(outcome) = rx.recv().await {
-            if let Err(e) = persist(&pool, &outcome).await {
+            // Every query of this outcome — the reward, the audit row, the h2h
+            // rating, the guild recompute it schedules — in the match's world.
+            let realm = outcome.realm;
+            if let Err(e) = crate::realm::scope(realm, persist(&pool, &outcome)).await {
                 error!(
                     "arena economy: FAILED to persist match result for character {} \
                      (gold {}, xp {}, trophies {:+}): {e}",
@@ -152,10 +160,20 @@ pub fn install(pool: DbPool) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Every outcome [`record`] was handed on this thread (tests only), so an
+    /// engine test can see what a match would persist, and in which world.
+    pub(crate) static TEST_RECORDED: std::cell::RefCell<Vec<MatchEconomyOutcome>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Queue a finished match for persistence. Non-blocking and infallible from the
 /// caller's point of view: if the queue was never installed (tests, offline
 /// harness) the outcome is dropped after a debug log.
 pub fn record(outcome: MatchEconomyOutcome) {
+    #[cfg(test)]
+    TEST_RECORDED.with(|r| r.borrow_mut().push(outcome.clone()));
     match SINK.get() {
         Some(tx) => {
             // Marked BEFORE the send, and `record` runs before the engine flushes
@@ -1415,6 +1433,7 @@ mod tests {
             h2h: false,
             hide_helmet: None,
             consumables_used: Vec::new(),
+            realm: crate::realm::Realm::Real,
         });
     }
 
@@ -1702,6 +1721,7 @@ mod tests {
             h2h: false,
             hide_helmet: None,
             consumables_used: Vec::new(),
+            realm: crate::realm::Realm::Real,
         }
     }
 
@@ -1938,6 +1958,7 @@ mod tests {
             h2h: true,
             hide_helmet: None,
             consumables_used: Vec::new(),
+            realm: crate::realm::Realm::Real,
         }
     }
 

@@ -24,6 +24,9 @@
 #   logs [svc]      follow logs (optionally one service: arena-server / arena-db)
 #   migrate         re-run the idempotent DB migration (safe; no-op if applied)
 #   verify          quick reachability probe (REST port) + container state
+#   newapp-wipe --yes  empty the new-app world (schema newapp: every client6
+#                   copy, match and new character), then restart arena-server.
+#                   The real world (schema public) is not touched.
 #
 # Config (env overrides): ARENA_ENV (default deploy/arena.env), ARENA_BOX,
 # ARENA_BOX_DIR, ARENA_SSH_KEY. Secrets (ARENA_DB_PASSWORD, ARENA_IMPORT_TOKEN,
@@ -138,6 +141,17 @@ case "$cmd" in
   status)       dc ps ;;
   logs)         dc logs -f --tail=100 "$@" ;;
   migrate)      dc up -d arena-db && dc run --rm arena-migrate ;;
+  newapp-wipe)
+    if [ "${1:-}" != "--yes" ]; then
+      echo "newapp-wipe empties the new-app world (schema newapp) for every tester;" >&2
+      echo "the real world is not touched. Re-run as: arena.sh newapp-wipe --yes" >&2
+      exit 2
+    fi
+    dc exec -T arena-db psql -U blades -d blades -v ON_ERROR_STOP=1 \
+      -c "SELECT public.newapp_wipe() AS tables_emptied"
+    # arena-server caches which accounts it has copied: restart so the next
+    # new-app sign-in copies afresh.
+    dc restart arena-server ;;
   verify)
     printf 'REST + PostgreSQL :8087 '
     curl -fsS -m 5 -o /dev/null -w '→ HTTP %{http_code}\n' \

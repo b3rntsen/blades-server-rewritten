@@ -1238,6 +1238,10 @@ pub const GUILD_RECOMPUTE_DELAY: std::time::Duration = std::time::Duration::from
 
 static GUILD_RECOMPUTE_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// The same debounce for the new-app world ([`crate::realm`]): its recompute
+/// runs on its own copy of the tables and must not swallow the real one's.
+static GUILD_RECOMPUTE_PENDING_NEW_APP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Bring `guilds.trophies` up to date after a match changed someone's trophies.
 ///
@@ -1249,13 +1253,19 @@ static GUILD_RECOMPUTE_PENDING: std::sync::atomic::AtomicBool =
 /// real computation instead, debounced by [`GUILD_RECOMPUTE_DELAY`].
 pub fn schedule_guild_trophy_recompute(pool: crate::DbPool) {
     use std::sync::atomic::Ordering;
-    if GUILD_RECOMPUTE_PENDING.swap(true, Ordering::SeqCst) {
+    let pending = if crate::realm::current().is_new_app() {
+        &GUILD_RECOMPUTE_PENDING_NEW_APP
+    } else {
+        &GUILD_RECOMPUTE_PENDING
+    };
+    if pending.swap(true, Ordering::SeqCst) {
         return; // one is already queued; it will see this match too
     }
-    actix_web::rt::spawn(async move {
+    // In the caller's realm: a new-app match recomputes the new world's board.
+    crate::realm::spawn_local(async move {
         actix_web::rt::time::sleep(GUILD_RECOMPUTE_DELAY).await;
         // Cleared BEFORE the scan, so a match landing during it queues another.
-        GUILD_RECOMPUTE_PENDING.store(false, Ordering::SeqCst);
+        pending.store(false, Ordering::SeqCst);
         recompute_guild_trophies_for_active_season(&pool).await;
     });
 }

@@ -396,6 +396,16 @@ impl BoardCache {
 }
 
 static BOARD: BoardCache = BoardCache::new(BOARD_TTL);
+/// The new-app world's board ([`crate::realm`]): ranked from its own tables,
+/// cached apart so neither world is ever served the other's ranking.
+static BOARD_NEW_APP: BoardCache = BoardCache::new(BOARD_TTL);
+
+fn board_cache(realm: crate::realm::Realm) -> &'static BoardCache {
+    match realm {
+        crate::realm::Realm::Real => &BOARD,
+        crate::realm::Realm::NewApp => &BOARD_NEW_APP,
+    }
+}
 
 async fn build(
     app_state: &ServerGlobal,
@@ -403,7 +413,7 @@ async fn build(
     page: i64,
     include_player: bool,
 ) -> Result<LeaderboardResult, anyhow::Error> {
-    let board = BOARD
+    let board = board_cache(crate::realm::current())
         .get_or_load(|| async {
             let mut conn = app_state.db_pool.get().await?;
             // The whole board in one pass of the SAME function the website's top

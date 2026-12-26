@@ -253,6 +253,10 @@ services:
       # — an RFC1918 address they cannot route to, with no error anywhere.
       ARENA_ADVERTISE_HOST_PUBLIC: ${ARENA_ADVERTISE_HOST_PUBLIC:-}
       ARENA_UDP_PORT: ${ARENA_UDP_PORT:-7777}
+      # The new-app world (docs/new-app-world.md): OFF unless arena.env sets
+      # NEW_APP_WORLD=1. Listed here because compose passes only what this block
+      # names; recreate arena-server to apply.
+      NEW_APP_WORLD: ${NEW_APP_WORLD:-0}
       ARENA_MAX_MATCHES: ${ARENA_MAX_MATCHES:-64}
       # Seconds a lone matchmaking ticket waits for a human opponent before falling
       # back to a solo match vs a bot. Tunable without a rebuild (recreate to apply).

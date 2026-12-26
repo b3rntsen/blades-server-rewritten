@@ -28,6 +28,10 @@ use log::debug;
 /// under it.
 const DB_POOL_MAX: u32 = 10;
 
+/// Connections in the new-app world's pool (testers only). Counted against the
+/// same `max_connections = 20` as [`DB_POOL_MAX`]: 10 + 4 leaves headroom.
+const DB_POOL_NEW_APP_MAX: u32 = 4;
+
 mod abyss;
 mod admin;
 mod ai_mimic_alt;
@@ -80,6 +84,7 @@ mod neutral_prefix;
 pub mod models;
 mod player_activity;
 mod quest;
+mod realm;
 mod repair;
 mod route_registration;
 mod salvage;
@@ -161,7 +166,84 @@ enum Commands {
     },
 }
 
-pub type DbPool = Pool<AsyncDieselConnectionManager<AsyncPgConnection>>;
+type PgManager = AsyncDieselConnectionManager<AsyncPgConnection>;
+
+/// The database, split by [`realm`]: the real world's pool and, when the
+/// new-app world is switched on ([`realm::NEW_APP_ENV`]), a second pool whose
+/// connections use `search_path = newapp, public`. [`DbPool::get`] picks by the
+/// current task's realm, so handler code is the same for both worlds.
+#[derive(Clone)]
+pub struct DbPool {
+    real: Pool<PgManager>,
+    new_app: Option<Pool<PgManager>>,
+}
+
+pub type DbConn<'a> = bb8::PooledConnection<'a, PgManager>;
+pub type DbPoolError = bb8::RunError<diesel_async::pooled_connection::PoolError>;
+
+impl From<Pool<PgManager>> for DbPool {
+    fn from(real: Pool<PgManager>) -> Self {
+        DbPool {
+            real,
+            new_app: None,
+        }
+    }
+}
+
+impl DbPool {
+    /// A connection of the current task's realm ([`realm::current`]).
+    pub async fn get(&self) -> Result<DbConn<'_>, DbPoolError> {
+        self.get_in(realm::current()).await
+    }
+
+    /// A connection of `realm`. A new-app request with no new-app pool FAILS
+    /// rather than falling back to the real world: fail closed, never write a
+    /// new-app session's play into the real data.
+    pub async fn get_in(&self, realm: realm::Realm) -> Result<DbConn<'_>, DbPoolError> {
+        match realm {
+            realm::Realm::Real => self.real.get().await,
+            realm::Realm::NewApp => match &self.new_app {
+                Some(p) => p.get().await,
+                None => {
+                    log::error!("new-app world: request in the new world but no new-app pool");
+                    Err(bb8::RunError::TimedOut)
+                }
+            },
+        }
+    }
+
+    /// Add the new world's pool (startup, when [`realm::enabled`]).
+    pub fn with_new_app(mut self, pool: Pool<PgManager>) -> Self {
+        self.new_app = Some(pool);
+        self
+    }
+
+    pub fn has_new_app(&self) -> bool {
+        self.new_app.is_some()
+    }
+}
+
+/// A connection manager whose connections use the new world's schema first.
+fn new_app_manager(url: &str) -> PgManager {
+    use diesel_async::AsyncConnection;
+    use diesel_async::pooled_connection::ManagerConfig;
+    use futures_util::FutureExt;
+    let mut config = ManagerConfig::<AsyncPgConnection>::default();
+    config.custom_setup = Box::new(|url| {
+        async move {
+            let mut conn = AsyncPgConnection::establish(url).await?;
+            diesel_async::SimpleAsyncConnection::batch_execute(
+                &mut conn,
+                "SET search_path TO newapp, public",
+            )
+            .await
+            .map_err(diesel::ConnectionError::CouldntSetupConfiguration)?;
+            Ok(conn)
+        }
+        .boxed()
+    });
+    AsyncDieselConnectionManager::new_with_config(url, config)
+}
 
 pub struct ServerGlobal {
     pub db_pool: DbPool,
@@ -318,13 +400,14 @@ async fn main() -> Result<()> {
             // Handlers acquire one connection and pass `&mut conn` down, so a
             // request never holds two; 10 is concurrency, not a per-request
             // cost.
-            let db_pool = Pool::builder()
+            let db_pool: DbPool = Pool::builder()
                 .max_size(DB_POOL_MAX)
                 .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
                     connection_string,
                 ))
                 .await
-                .unwrap();
+                .unwrap()
+                .into();
             // The developer lock table, in case the binary lands before the
             // hand-applied migration: every ranking query names it.
             dev_alt_lock::ensure_table(&db_pool).await;
@@ -355,6 +438,44 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
+
+            // The new-app world (owner decision C): only when NEW_APP_WORLD is
+            // on. Mirrors every per-player table into schema `newapp` (tables
+            // added by migrations since the last start included), then builds the
+            // pool new-app sessions use. Any failure leaves the new world OFF and
+            // new-app requests failing closed — never served from the real data.
+            let db_pool = if realm::enabled() {
+                let ensured = match db_pool.get_in(realm::Realm::Real).await {
+                    Ok(mut conn) => {
+                        use diesel_async::RunQueryDsl;
+                        diesel::sql_query("SELECT public.newapp_ensure_schema()")
+                            .execute(&mut conn)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                match ensured {
+                    Ok(_) => {
+                        let pool = Pool::builder()
+                            .max_size(DB_POOL_NEW_APP_MAX)
+                            .build(new_app_manager(connection_string))
+                            .await
+                            .unwrap();
+                        log::warn!("new-app world: ON — client6 sessions play in schema newapp");
+                        db_pool.with_new_app(pool)
+                    }
+                    Err(e) => {
+                        log::error!(
+                            "new-app world: NEW_APP_WORLD is on but newapp_ensure_schema() failed \
+                             ({e}); new-app requests will fail closed"
+                        );
+                        db_pool
+                    }
+                }
+            } else {
+                db_pool
+            };
 
             let mut game_data: GameData = {
                 let parsed_data_path = static_data.join("parsed.json");
@@ -668,17 +789,71 @@ async fn main() -> Result<()> {
                                     .cloned()
                             })
                             .flatten();
+                        // The new-app world (`realm`): the marker is read off the
+                        // request here, the session's sticky mark below.
+                        let new_app_on = realm::enabled();
+                        let new_app_marked =
+                            new_app_on && realm::request_marks_new_app(req.headers());
+                        let realm_global = new_app_on
+                            .then(|| {
+                                req.app_data::<actix_web::web::Data<Arc<ServerGlobal>>>()
+                                    .cloned()
+                            })
+                            .flatten();
                         let res_fut = srv.call(req);
                         async move {
                             let maybe_session = session_fut.await?;
+                            let session_marked = match maybe_session.get_session_or_error() {
+                                Ok(s) if new_app_on => {
+                                    if new_app_marked && s.session.mark_new_app() {
+                                        if let Some(g) = &realm_global {
+                                            let pool = g.db_pool.clone();
+                                            let sid = s.session_id;
+                                            actix_web::rt::spawn(async move {
+                                                session::persist_session_realm(&pool, sid).await
+                                            });
+                                        }
+                                    }
+                                    s.session.is_new_app()
+                                }
+                                _ => false,
+                            };
+                            let request_realm =
+                                realm::realm_for(new_app_on, new_app_marked, session_marked);
+                            if request_realm.is_new_app() {
+                                // First new-app request of this account: copy its
+                                // real characters into the new world, before the
+                                // handler reads anything. Refused if the copy
+                                // fails — a handler must never see a half world.
+                                if let (Ok(s), Some(g)) =
+                                    (maybe_session.get_session_or_error(), &realm_global)
+                                {
+                                    if let Err(e) =
+                                        realm::ensure_world(&g.db_pool, s.session.user_id).await
+                                    {
+                                        log::error!(
+                                            "new-app world: copy for account {} failed: {e}",
+                                            s.session.user_id
+                                        );
+                                        return Err(actix_web::error::ErrorServiceUnavailable(
+                                            "new-app world unavailable",
+                                        ));
+                                    }
+                                }
+                            }
                             if let (Ok(session), Some(global)) =
                                 (maybe_session.get_session_or_error(), &activity_global)
                             {
-                                player_activity::note(
-                                    &global.db_pool,
-                                    session.session.user_id,
-                                    activity,
-                                );
+                                // In the request's realm: a new-app session's
+                                // activity is recorded in the new world.
+                                realm::scope(request_realm, async {
+                                    player_activity::note(
+                                        &global.db_pool,
+                                        session.session.user_id,
+                                        activity,
+                                    )
+                                })
+                                .await;
                             }
                             if let (Ok(session), Some(ip), Some(registry)) = (
                                 maybe_session.get_session_or_error(),
@@ -695,7 +870,7 @@ async fn main() -> Result<()> {
                                         .request_count
                                         .fetch_add(1, Ordering::Relaxed)
                                 });
-                            let mut res = res_fut.await?;
+                            let mut res = realm::scope(request_realm, res_fut).await?;
                             if is_from_blades_api {
                                 res.headers_mut().insert(
                                     HeaderName::from_static("server-request-timestamp"),
@@ -1008,13 +1183,14 @@ async fn main() -> Result<()> {
             apply,
             live_grant_start_secs,
         } => {
-            let db_pool = Pool::builder()
+            let db_pool: DbPool = Pool::builder()
                 .max_size(2)
                 .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
                     connection_string,
                 ))
                 .await
-                .context("building database pool")?;
+                .context("building database pool")?
+                .into();
             let options = arena::promotion_gem_backfill::BackfillOptions {
                 apply: *apply,
                 live_grant_start_secs: *live_grant_start_secs,
