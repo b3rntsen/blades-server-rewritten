@@ -27,7 +27,10 @@
 //! match-end card is decided when the matchmaker allocates the match (the card
 //! is built synchronously), so a change made during a fight applies from the
 //! next one; a claimable gift is decided when the fight's result is written.
-//! Minted gifts are stored with their weapon and never re-rolled.
+//! Minted every-25th-fight gifts are stored with their weapon and never
+//! re-rolled. Arena-event weapons (tracker #907) follow the choice too, and an
+//! UNCLAIMED one is re-resolved for the current choice whenever it is viewed or
+//! claimed, or the choice changes ([`crate::arena::arena_fight_gift::resolve_event_weapons`]).
 //!
 //! The website writes it through the token-gated dev route below, always for the
 //! signed-in player's own arena account.
@@ -174,6 +177,28 @@ pub async fn set_classes(
         .map(|_| ())
 }
 
+/// [`get_classes`] without a savepoint, for a reader that may run inside a
+/// transaction it does not manage (the gift view and claim, #907): all three
+/// when the table does not exist yet, so its absence never fails the read.
+pub async fn classes_if_migrated(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+) -> Result<WeaponGiftClasses, diesel::result::Error> {
+    #[derive(QueryableByName)]
+    struct Exists {
+        #[diesel(sql_type = Bool)]
+        present: bool,
+    }
+    let Exists { present } =
+        diesel::sql_query("SELECT to_regclass('arena_weapon_gift_classes') IS NOT NULL AS present")
+            .get_result(conn)
+            .await?;
+    if !present {
+        return Ok(WeaponGiftClasses::ALL);
+    }
+    get_classes(conn, user_id).await
+}
+
 /// [`get_classes`] in its own savepoint, for a caller inside the match-reward
 /// transaction: a failed read (the table not yet migrated, say) cannot poison
 /// that transaction; it logs and reads as all three.
@@ -301,6 +326,21 @@ pub async fn set_weapon_gift_classes_route(
         classes.versatile,
         classes.heavy
     );
+    // #907: unclaimed arena-event weapons follow the new choice at once (the
+    // gift view and claim re-resolve them too, so a failure here costs nothing).
+    match crate::arena::arena_fight_gift::resolve_event_weapons_for_user(&mut conn, body.user_id)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => log::info!(
+            "weapon-gift classes: user {} — {n} unclaimed event weapon(s) re-resolved",
+            body.user_id
+        ),
+        Err(e) => log::warn!(
+            "weapon-gift classes: re-resolving user {}'s event weapons failed: {e}",
+            body.user_id
+        ),
+    }
     get_choice(&mut conn, body.user_id)
         .await
         .map(|choice| Json(choice_response(choice)))

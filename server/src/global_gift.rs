@@ -2541,8 +2541,12 @@ mod arena_bundle_db_tests {
     /// Every template the Happy Hour gifts as gear, the Beacon as a decoration.
     fn types() -> std::collections::HashMap<Uuid, blades_lib::game_data::GameDataItem> {
         let mut lines = E.participation_gift();
-        for k in 1..=4 {
-            lines.push(E.weapon_gift(USER, k));
+        // Every weapon type of the set: a class choice (#907) may pay any.
+        for w in &crate::arena::arena_fight_gift::MONTHLY_WEAPON_SETS[E.weapon_set].1 {
+            lines.push(blades_lib::static_data::GiftItem {
+                item_template_id: w.0,
+                ..E.weapon_gift(USER, 1)
+            });
         }
         lines
             .iter()
@@ -2981,6 +2985,187 @@ mod arena_bundle_db_tests {
         assert_eq!(second_result, Err(StatusCode::CONFLICT));
         assert_eq!(paid, 9, "paid once");
         assert_eq!(rows, vec![Some(NOW), Some(NOW)]);
+    }
+
+    /// #907: the website's weapon-class table, and the account's choice.
+    async fn choose(conn: &mut AsyncPgConnection, light: bool, versatile: bool, heavy: bool) {
+        diesel::sql_query(include_str!(
+            "../../migrations/2026-12-11-000001-0000_arena_weapon_gift_classes/up.sql"
+        ))
+        .execute(conn)
+        .await
+        .unwrap();
+        crate::arena::weapon_gift_classes::set_classes(
+            conn,
+            USER,
+            crate::arena::weapon_gift_classes::WeaponGiftClasses {
+                light,
+                versatile,
+                heavy,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    fn template_of(item: &serde_json::Value) -> Uuid {
+        serde_json::from_value::<blades_lib::static_data::GiftItem>(item.clone())
+            .unwrap()
+            .item_template_id
+    }
+
+    fn is_heavy(template: Uuid) -> bool {
+        let set = &crate::arena::arena_fight_gift::MONTHLY_WEAPON_SETS[E.weapon_set].1;
+        let slot = set.iter().position(|w| w.0 == template).unwrap();
+        crate::arena::arena_fight_gift::SET_SLOT_CLASSES[slot]
+            == crate::arena::combat::gamedata::WeaponClass::Heavy
+    }
+
+    /// #907: weapons minted before the player chose Heavy (as HauDrauf's two
+    /// from the 26 Dec Free for All) are viewed AND paid as heavy weapons — the
+    /// same ones — with no manual write; the claimed rows then keep them, even
+    /// after the choice changes again.
+    #[tokio::test]
+    async fn a_pending_event_weapon_follows_the_class_choice() {
+        let Some(mut conn) = fixture(0).await else {
+            return;
+        };
+        let light = crate::arena::weapon_gift_classes::WeaponGiftClasses {
+            light: true,
+            versatile: false,
+            heavy: false,
+        };
+        // Minted as the old shuffled order: make sure at least one is not heavy.
+        let a = mint(&mut conn, 1).await;
+        let b = mint(&mut conn, 2).await;
+        let c = mint(&mut conn, 3).await;
+        let minted: Vec<Uuid> = (1..=3).map(|k| E.weapon_for(USER, k).0).collect();
+        assert!(
+            minted.iter().any(|t| !is_heavy(*t)),
+            "fixture: a non-heavy weapon"
+        );
+        choose(&mut conn, false, false, true).await;
+
+        // The view: the pending rows (feed + bundle view) and the single gift.
+        let pending = arena_fight_gift::pending_for_live_alt(&mut conn, CHAR)
+            .await
+            .unwrap();
+        // Newest weapon first (the feed's milestone order).
+        let viewed: Vec<Uuid> = pending.iter().rev().map(|r| template_of(&r.item)).collect();
+        assert_eq!(pending.iter().map(|r| r.id).collect::<Vec<_>>(), [c, b, a]);
+        let want: Vec<Uuid> = (1..=3)
+            .map(|k| {
+                E.weapon_for_classes(
+                    USER,
+                    k,
+                    crate::arena::weapon_gift_classes::WeaponGiftClasses {
+                        light: false,
+                        versatile: false,
+                        heavy: true,
+                    },
+                )
+                .0
+            })
+            .collect();
+        assert_eq!(viewed, want);
+        assert!(viewed.iter().all(|t| is_heavy(*t)), "all heavy");
+        let single = arena_fight_gift::find(&mut conn, a, CHAR, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            template_of(&single.item),
+            viewed[0],
+            "single view == bundle view"
+        );
+
+        // The claim pays exactly what was viewed.
+        let id = advertised(&mut conn).await.unwrap();
+        let paid = claim(&mut conn, id)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut paid: Vec<Uuid> = paid
+            .reward
+            .items
+            .iter()
+            .map(|i| i.item.item_template_id)
+            .collect();
+        let mut seen = viewed.clone();
+        paid.sort();
+        seen.sort();
+        assert_eq!(paid, seen, "claim == view");
+        assert_eq!(granted_at(&mut conn).await, vec![Some(NOW); 3]);
+
+        // Granted rows stay as paid, whatever the choice says now.
+        choose(&mut conn, light.light, light.versatile, light.heavy).await;
+        for (id, t) in [a, b, c].into_iter().zip(&viewed) {
+            let row = arena_fight_gift::find(&mut conn, id, CHAR, false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(template_of(&row.item), *t, "granted row untouched");
+        }
+        assert_eq!(
+            arena_fight_gift::resolve_event_weapons_for_user(&mut conn, USER)
+                .await
+                .unwrap(),
+            0,
+            "nothing pending to re-resolve"
+        );
+    }
+
+    /// #907: with no choice stored a pending weapon stays as minted, and the
+    /// participation gift is never touched; a later choice re-resolves it,
+    /// and so does changing it back.
+    #[tokio::test]
+    async fn no_choice_leaves_pending_weapons_as_minted() {
+        let Some(mut conn) = fixture(0).await else {
+            return;
+        };
+        let p = mint(&mut conn, 0).await;
+        let w = mint(&mut conn, 1).await;
+        let as_minted = serde_json::to_value(E.participation_gift()).unwrap();
+        let rows = arena_fight_gift::pending_for_live_alt(&mut conn, CHAR)
+            .await
+            .unwrap();
+        // Newest milestone first: the weapon, then the participation gift.
+        assert_eq!((rows[0].id, rows[1].id), (w, p));
+        assert_eq!(rows[1].item, as_minted);
+        assert_eq!(template_of(&rows[0].item), E.weapon_for(USER, 1).0);
+
+        // A choice made on the website rewrites the pending weapon at once.
+        choose(&mut conn, true, false, false).await;
+        let changed = arena_fight_gift::resolve_event_weapons_for_user(&mut conn, USER)
+            .await
+            .unwrap();
+        let light = crate::arena::weapon_gift_classes::WeaponGiftClasses {
+            light: true,
+            versatile: false,
+            heavy: false,
+        };
+        let row = arena_fight_gift::find(&mut conn, w, CHAR, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            template_of(&row.item),
+            E.weapon_for_classes(USER, 1, light).0
+        );
+        assert_eq!(
+            changed,
+            usize::from(E.weapon_for(USER, 1) != E.weapon_for_classes(USER, 1, light))
+        );
+        // All three again = the shuffled order, as minted.
+        choose(&mut conn, true, true, true).await;
+        let row = arena_fight_gift::find(&mut conn, w, CHAR, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(template_of(&row.item), E.weapon_for(USER, 1).0);
+        let rows = arena_fight_gift::pending_for_live_alt(&mut conn, CHAR)
+            .await
+            .unwrap();
+        assert_eq!(rows[1].item, as_minted, "participation gift untouched");
     }
 }
 

@@ -996,7 +996,7 @@ pub async fn find(
     character_id: Uuid,
     lock: bool,
 ) -> Result<Option<FightGiftRow>> {
-    Ok(diesel::sql_query(format!(
+    let row: Option<FightGiftRow> = diesel::sql_query(format!(
         "SELECT id, user_id, character_id, source_alt_uuid, milestone, item, created_at, granted_at \
          FROM arena_fight_gifts WHERE id = $1 AND character_id = $2{}",
         if lock { " FOR UPDATE" } else { "" }
@@ -1005,7 +1005,88 @@ pub async fn find(
     .bind::<diesel::sql_types::Uuid, _>(character_id)
     .get_result(conn)
     .await
-    .optional()?)
+    .optional()?;
+    let mut rows: Vec<FightGiftRow> = row.into_iter().collect();
+    resolve_event_weapons(conn, &mut rows).await?;
+    Ok(rows.pop())
+}
+
+/// Re-resolve the weapon type of every UNCLAIMED arena-event weapon gift in
+/// `rows` for its account's current weapon-class choice on the website
+/// (tracker #907): the stored item is the type minted, which the choice made
+/// since may have changed. A row that changes is written back (only while it is
+/// still unclaimed), so the gift view and the claim — which both read rows
+/// through here — show and pay the same weapon, and the claimed row records the
+/// weapon actually paid. Claimed rows, the participation gift, prizes and the
+/// every-25th-fight weapon are left as stored.
+pub async fn resolve_event_weapons(
+    conn: &mut AsyncPgConnection,
+    rows: &mut [FightGiftRow],
+) -> Result<()> {
+    let mut classes: HashMap<Uuid, WeaponGiftClasses> = HashMap::new();
+    for row in rows.iter_mut() {
+        if row.granted_at.is_some() {
+            continue;
+        }
+        let Some((event, seq)) = row.event() else {
+            continue;
+        };
+        if !event.is_weapon_seq(seq) {
+            continue;
+        }
+        let choice = match classes.get(&row.user_id) {
+            Some(c) => *c,
+            None => {
+                let c = crate::arena::weapon_gift_classes::classes_if_migrated(conn, row.user_id)
+                    .await?;
+                classes.insert(row.user_id, c);
+                c
+            }
+        };
+        let Some(item) = event.resolved_weapon_item(row.user_id, seq, &row.item, choice) else {
+            continue;
+        };
+        let written = diesel::sql_query(
+            "UPDATE arena_fight_gifts SET item = $2 WHERE id = $1 AND granted_at IS NULL",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(row.id)
+        .bind::<diesel::sql_types::Jsonb, _>(&item)
+        .execute(conn)
+        .await?;
+        if written == 1 {
+            log::info!(
+                "arena event gift {}: weapon re-resolved for user {}'s class choice (#907)",
+                row.id,
+                row.user_id
+            );
+            row.item = item;
+        }
+    }
+    Ok(())
+}
+
+/// [`resolve_event_weapons`] for every unclaimed gift of `user_id`, whichever
+/// character holds it — run when the player changes the choice, so the website
+/// and every alt see the new types at once.
+pub async fn resolve_event_weapons_for_user(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+) -> Result<usize> {
+    let mut rows: Vec<FightGiftRow> = diesel::sql_query(
+        "SELECT id, user_id, character_id, source_alt_uuid, milestone, item, created_at, granted_at \
+         FROM arena_fight_gifts WHERE user_id = $1 AND granted_at IS NULL AND milestone < 0 \
+         ORDER BY milestone, id",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(user_id)
+    .load(conn)
+    .await?;
+    let before: Vec<serde_json::Value> = rows.iter().map(|r| r.item.clone()).collect();
+    resolve_event_weapons(conn, &mut rows).await?;
+    Ok(rows
+        .iter()
+        .zip(before)
+        .filter(|(r, b)| r.item != *b)
+        .count())
 }
 
 /// The alt occupying a live character row (`None` for a row from before alts
@@ -1049,7 +1130,7 @@ async fn pending_rows(
     character_id: Uuid,
     lock: bool,
 ) -> Result<Vec<FightGiftRow>> {
-    Ok(diesel::sql_query(format!(
+    let mut rows: Vec<FightGiftRow> = diesel::sql_query(format!(
         "SELECT g.id, g.user_id, g.character_id, g.source_alt_uuid, g.milestone, g.item, \
                 g.created_at, g.granted_at \
          FROM arena_fight_gifts g \
@@ -1063,7 +1144,9 @@ async fn pending_rows(
     ))
     .bind::<diesel::sql_types::Uuid, _>(character_id)
     .load(conn)
-    .await?)
+    .await?;
+    resolve_event_weapons(conn, &mut rows).await?;
+    Ok(rows)
 }
 
 /// This character's claimed gifts that share their `granted_at` with at least
