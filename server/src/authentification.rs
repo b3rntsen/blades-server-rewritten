@@ -277,15 +277,29 @@ async fn bnet_log_in(
             .map_err(|_| BladeApiError::new(StatusCode::UNAUTHORIZED, 3, 111))?
     };
 
-    if let (Some(proof), Some(device)) = (password_proof.as_ref(), session_device.as_ref()) {
-        reclaim_device_logged(&mut conn, proof, device, "bnet/login").await;
+    // The device steps read the REAL world's characters: a new-app sign-in
+    // takes a real-world connection for them ([`device_claim_conn`]).
+    let mut real_conn = if crate::realm::current().is_new_app() {
+        device_claim_conn(&app_state).await
+    } else {
+        None
+    };
+    let mut claim_conn: Option<&mut diesel_async::AsyncPgConnection> = match real_conn.as_mut() {
+        Some(c) => Some(&mut **c),
+        None if crate::realm::current().is_new_app() => None,
+        None => Some(&mut *conn),
+    };
+    if let (Some(proof), Some(device), Some(cc)) =
+        (password_proof.as_ref(), session_device.as_ref(), claim_conn.as_deref_mut())
+    {
+        reclaim_device_logged(cc, proof, device, "bnet/login").await;
     }
 
-    if let (Some((_, source_user_id)), Some(device_id)) =
-        (caller_session, caller_device_id.as_deref())
+    if let (Some((_, source_user_id)), Some(device_id), Some(cc)) =
+        (caller_session, caller_device_id.as_deref(), claim_conn.as_deref_mut())
     {
         if let Err(error) =
-            move_throwaway_device_claim(&mut conn, source_user_id, user.id, device_id).await
+            move_throwaway_device_claim(cc, source_user_id, user.id, device_id).await
         {
             log::warn!(
                 "device claim move failed for {} from {source_user_id} to {} after \
@@ -510,17 +524,18 @@ const REMEMBER_DEVICE_SQL: &str = "UPDATE users AS u \
 /// the shared server-made Adventurer accounts without stealing a device from an
 /// account that can still be logged into directly.
 ///
-/// `public.characters`, named with its schema: `device_bindings` is shared by
-/// both data worlds ([`crate::realm`]), so whether an account is worth
-/// protecting is decided by what it holds in the REAL world, also when a
-/// new-app sign-in runs this with the new world's search path (where the
-/// account may not have been copied yet and would look empty).
+/// Run on a REAL-world connection only ([`device_claim_conn`]):
+/// `device_bindings` is shared by both data worlds ([`crate::realm`]), so
+/// whether an account is worth protecting is decided by what it holds in the
+/// real world, also on a new-app sign-in (where the account may not have been
+/// copied yet and would look empty). It used to say `public.characters`, which
+/// no test could run against a scratch schema.
 const MOVE_THROWAWAY_DEVICE_CLAIM_SQL: &str = "WITH throwaway AS ( \
          SELECT $1::uuid AS user_id \
           WHERE $1 <> $2 \
             AND NOT EXISTS (SELECT 1 FROM arena_credentials ac WHERE ac.user_id = $1) \
             AND NOT EXISTS ( \
-                SELECT 1 FROM public.characters c \
+                SELECT 1 FROM characters c \
                  WHERE c.user_id = $1 \
                    AND (c.source_alt_uuid IS NOT NULL \
                         OR COALESCE(c.character->>'name', '') <> $4)) \
@@ -633,11 +648,11 @@ enum DeviceReclaim {
 /// `holder_is_throwaway` uses the same definition as
 /// `MOVE_THROWAWAY_DEVICE_CLAIM_SQL`: no login of its own and no captured or
 /// renamed character. It only labels the audit row — it decides nothing.
-/// Reads `public.characters` for the same reason as that constant.
+/// Run on a real-world connection for the same reason as that constant.
 const LOCK_DEVICE_BINDING_SQL: &str = "SELECT d.user_id, \
          (d.user_id IS NOT NULL \
           AND NOT EXISTS (SELECT 1 FROM arena_credentials ac WHERE ac.user_id = d.user_id) \
-          AND NOT EXISTS (SELECT 1 FROM public.characters c \
+          AND NOT EXISTS (SELECT 1 FROM characters c \
                            WHERE c.user_id = d.user_id \
                              AND (c.source_alt_uuid IS NOT NULL \
                                   OR COALESCE(c.character->>'name', '') <> $2))) \
@@ -1036,13 +1051,48 @@ fn caller_device_identity(
     route: &str,
     device_id: Option<&str>,
 ) -> Option<String> {
-    client_device_id(route, device_id).or_else(|| request_source_wg_ip(req))
+    world_client_device_id(route, device_id).or_else(|| world_source_wg_ip(req))
+}
+
+/// [`client_device_id`] as the key of the CURRENT world's binding
+/// ([`crate::realm::world_device_key`]): a client6 sign-in binds and looks up
+/// `client6-<id>`, never the key the retail app on the same phone opens with.
+fn world_client_device_id(route: &str, device_id: Option<&str>) -> Option<String> {
+    client_device_id(route, device_id)
+        .map(|d| crate::realm::world_device_key(crate::realm::current(), d))
+}
+
+/// [`request_source_wg_ip`], in the real world only. A WireGuard peer address
+/// is the retail VPN client's identity; a client6 request never borrows it, or
+/// it would resolve to (and could move) the retail binding of that phone.
+fn world_source_wg_ip(req: &HttpRequest) -> Option<String> {
+    if crate::realm::current().is_new_app() {
+        return None;
+    }
+    request_source_wg_ip(req)
 }
 
 #[derive(diesel::QueryableByName)]
 struct MovedDeviceClaim {
     #[diesel(sql_type = diesel::sql_types::Text)]
     device_id: String,
+}
+
+/// The connection a device-claim step runs on: the handler's own in the real
+/// world, a real-world one for a new-app sign-in (the claim rules read the
+/// REAL `characters`, see [`MOVE_THROWAWAY_DEVICE_CLAIM_SQL`]). `None` when no
+/// real-world connection can be had: the step is skipped rather than decided
+/// on the new world's rows. Every caller treats the step as best-effort.
+async fn device_claim_conn<'a>(
+    app_state: &'a ServerGlobal,
+) -> Option<crate::DbConn<'a>> {
+    match app_state.db_pool.get_in(crate::realm::Realm::Real).await {
+        Ok(c) => Some(c),
+        Err(e) => {
+            log::warn!("device claim: no real-world connection, step skipped: {e}");
+            None
+        }
+    }
 }
 
 async fn move_throwaway_device_claim(
@@ -1189,8 +1239,9 @@ async fn bnet_link(
     // password has been verified: this is the same proof as the other two
     // doors, so it settles the device the same way. The conflict branch above
     // returned before this on purpose — nothing moves until the player answers.
-    if let Some(device) = session_device.as_ref() {
-        let mut conn = app_state.db_pool.get().await.unwrap();
+    if let Some(device) = session_device.as_ref()
+        && let Some(mut conn) = device_claim_conn(&app_state).await
+    {
         reclaim_device_logged(&mut conn, &proof, device, "bnet/link").await;
     }
 
@@ -1614,12 +1665,25 @@ async fn bnet_link_force(
                 LINK_FROM_LOCK_CHILD,
             ));
         }
-        if let Some(device) = session_device.as_ref() {
-            reclaim_device_logged(&mut conn, &proof, device, "bnet/link/force").await;
+        // The device steps read the REAL world's characters
+        // ([`device_claim_conn`]); the link itself stays in this world.
+        let mut real_conn = if crate::realm::current().is_new_app() {
+            device_claim_conn(&app_state).await
+        } else {
+            None
+        };
+        let mut claim_conn: Option<&mut diesel_async::AsyncPgConnection> = match real_conn.as_mut()
+        {
+            Some(c) => Some(&mut **c),
+            None if crate::realm::current().is_new_app() => None,
+            None => Some(&mut *conn),
+        };
+        if let (Some(device), Some(cc)) = (session_device.as_ref(), claim_conn.as_deref_mut()) {
+            reclaim_device_logged(cc, &proof, device, "bnet/link/force").await;
         }
-        if let Some(device_id) = caller_device_id.as_deref()
+        if let (Some(device_id), Some(cc)) = (caller_device_id.as_deref(), claim_conn.as_deref_mut())
             && let Err(error) =
-                move_throwaway_device_claim(&mut conn, source_user_id, user_id, device_id).await
+                move_throwaway_device_claim(cc, source_user_id, user_id, device_id).await
         {
             log::warn!(
                 "device claim move failed for {} from {source_user_id} to {user_id} \
@@ -1798,7 +1862,7 @@ async fn anon_login_inner(
     // thing a client that sent no id would.
     let info = {
         let mut info = info.into_inner();
-        info.device_id = client_device_id("anon login", info.device_id.as_deref());
+        info.device_id = world_client_device_id("anon login", info.device_id.as_deref());
         web::Json(info)
     };
 
@@ -1821,7 +1885,7 @@ async fn anon_login_inner(
     // Fix 1 / migration 2026-06-21-000000-0000_device_bindings_wg_ip. This
     // bridges the gap when a device was bound under its stable deviceId hash but
     // later connects with deviceId: null (e.g. after reinstalling the rigged APK).
-    let source_wg_ip: Option<String> = request_source_wg_ip(&req);
+    let source_wg_ip: Option<String> = world_source_wg_ip(&req);
     let effective_device_id: Option<String> =
         info.0.device_id.clone().or_else(|| source_wg_ip.clone());
     // What the sessions minted below remember as "the device I was opened
@@ -4727,12 +4791,22 @@ mod device_identity_tests {
             .filter(|path| path.join("up.sql").is_file())
             .collect();
         dirs.sort();
+        // One fixture migrates at a time. Each gets its own schema, but some
+        // migrations write objects every schema shares (the new-app world's
+        // `newapp` schema and its functions in `public`), and two concurrent
+        // runs failed with "tuple concurrently updated".
+        conn.batch_execute("SELECT pg_advisory_lock(744201)")
+            .await
+            .unwrap();
         for dir in dirs {
             let sql = std::fs::read_to_string(dir.join("up.sql")).unwrap();
             conn.batch_execute(&sql)
                 .await
                 .unwrap_or_else(|e| panic!("migration {dir:?} failed: {e}"));
         }
+        conn.batch_execute("SELECT pg_advisory_unlock(744201)")
+            .await
+            .unwrap();
 
         let db_pool = Pool::builder()
             .max_size(4)
@@ -5387,5 +5461,48 @@ mod device_identity_tests {
         assert_eq!(body["error"]["serviceId"], 3, "{body}");
         assert_eq!(body["error"]["errorCode"], 110, "{body}");
         fx.finish().await;
+    }
+}
+
+/// The two apps keep separate device bindings (owner, 2026-12-26: the worlds
+/// and alts are separate). A client6 sign-in keys its binding as
+/// `client6-<id>`, so an alt signed in on client6 can never move the binding
+/// the retail app on the same phone opens with.
+#[cfg(test)]
+mod world_device_keys {
+    use super::*;
+    use crate::realm::{Realm, scope};
+
+    const ID: &str = "a1b2c3d4e5f60718293a4b5c";
+
+    #[tokio::test]
+    async fn a_client6_request_binds_its_own_key() {
+        let real = scope(Realm::Real, async { world_client_device_id("t", Some(ID)) }).await;
+        let new = scope(Realm::NewApp, async { world_client_device_id("t", Some(ID)) }).await;
+        // Control: the real world keeps the id as the client sent it.
+        assert_eq!(real.as_deref(), Some(ID));
+        assert_eq!(new.as_deref(), Some(format!("client6-{ID}").as_str()));
+        assert_ne!(new, real, "never the retail key");
+        // A session made with it can still re-bind it (d124): still a usable id.
+        assert_eq!(usable_device_id(new.as_deref()), new);
+        // An id that is no device id stays none in both worlds.
+        assert_eq!(
+            scope(Realm::NewApp, async { world_client_device_id("t", Some("0000")) }).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client6_request_never_borrows_the_vpn_address() {
+        let req = actix_web::test::TestRequest::default()
+            .insert_header(("x-newblades-device-ip", "10.13.13.7"))
+            .peer_addr("127.0.0.1:5000".parse().unwrap())
+            .to_http_request();
+        assert_eq!(scope(Realm::NewApp, async { world_source_wg_ip(&req) }).await, None);
+        // Control: the real world reads the header exactly as before.
+        assert_eq!(
+            scope(Realm::Real, async { world_source_wg_ip(&req) }).await,
+            request_source_wg_ip(&req)
+        );
     }
 }

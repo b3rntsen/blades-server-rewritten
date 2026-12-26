@@ -190,6 +190,83 @@ pub fn realm_for(enabled: bool, request_marked: bool, session_marked: bool) -> R
     }
 }
 
+/// The world a live session counts in for the one-session rule
+/// ([`crate::session::claim_account_for_this_device`]), or `None` when the rule
+/// spans every session of the account.
+///
+/// Owner, 2026-12-26: *"The two worlds and alts are separate, so they can be
+/// signed into both apps at the same time, even active at the same time."* So
+/// while the new world is ON (`enabled`), a sign-in only displaces the account's
+/// other sessions of ITS world: client6 and the retail app each keep one live
+/// session. While it is off (or `closed`) every session plays the real world,
+/// so two of them would be two clients writing the same characters, and the
+/// rule spans all of them, as it did before.
+pub fn session_scope(enabled: bool, session_new_app: bool) -> Option<Realm> {
+    enabled.then_some(if session_new_app {
+        Realm::NewApp
+    } else {
+        Realm::Real
+    })
+}
+
+/// [`session_scope`] with the process's own switch.
+pub fn current_session_scope(session_new_app: bool) -> Option<Realm> {
+    session_scope(enabled(), session_new_app)
+}
+
+/// Does a session (its sticky new-app mark) fall inside `scope`?
+pub fn session_in_scope(scope: Option<Realm>, session_new_app: bool) -> bool {
+    match scope {
+        None => true,
+        Some(r) => r.is_new_app() == session_new_app,
+    }
+}
+
+/// The key one account's arena state is held under IN ONE WORLD: its queued
+/// ticket and pre-fight cooldown (`ActiveTickets`), the fighter slot a match
+/// reserved for it, the IPs it was seen at and the arena socket cap.
+///
+/// With both apps active at once, one account can search, or fight, in both
+/// worlds at the same moment. Keyed by the bare account id, the second search
+/// was handed the first world's ticket, and a client6 arena socket could resume
+/// the retail match's slot. The real world keeps the account id itself, so
+/// nothing retail sees changes; the new world uses a derived id. It is a
+/// version-8 UUID, so it can never equal an account id (those are v4/v7). The
+/// derivation only overwrites the version and variant bits, which every v4 id
+/// shares, so two v4 accounts never derive the same one.
+pub fn world_account(user_id: Uuid, realm: Realm) -> Uuid {
+    match realm {
+        Realm::Real => user_id,
+        Realm::NewApp => {
+            let mut b = *user_id.as_bytes();
+            for (x, m) in b.iter_mut().zip(WORLD_ACCOUNT_MASK) {
+                *x ^= m;
+            }
+            Uuid::new_v8(b)
+        }
+    }
+}
+
+const WORLD_ACCOUNT_MASK: [u8; 16] = *b"newapp-world-key";
+
+/// The device key a sign-in in `realm` binds and looks up (`device_bindings`).
+///
+/// The bindings table is shared by both worlds, but a binding means "this
+/// device opens as this account", and the two apps are separate clients: a
+/// client6 sign-in with an alt must not move the binding the retail app on the
+/// same phone opens with, and the other way round. So a new-world key carries a
+/// prefix and never equals a retail key, whatever id the two apps report.
+pub fn world_device_key(realm: Realm, device_id: String) -> String {
+    match realm {
+        Realm::Real => device_id,
+        Realm::NewApp => format!("{NEW_APP_DEVICE_PREFIX}{device_id}"),
+    }
+}
+
+/// The prefix of a new-world device key ([`world_device_key`]). Passes the
+/// device-id character rules (`[A-Za-z0-9_-]`).
+pub const NEW_APP_DEVICE_PREFIX: &str = "client6-";
+
 /// Accounts whose real data has already been copied into the new world in this
 /// process, so the copy check is one hash lookup per request after the first.
 /// A wipe of the new world (`newapp_wipe()`) must be followed by a restart of
@@ -231,6 +308,49 @@ pub async fn ensure_world(pool: &crate::DbPool, user_id: Uuid) -> Result<(), any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_rule_is_per_world_only_while_the_world_is_on() {
+        assert_eq!(session_scope(true, true), Some(Realm::NewApp));
+        assert_eq!(session_scope(true, false), Some(Realm::Real));
+        // Off / closed: every session plays the real world, one rule for all.
+        assert_eq!(session_scope(false, true), None);
+        assert_eq!(session_scope(false, false), None);
+        assert!(session_in_scope(None, true) && session_in_scope(None, false));
+        assert!(session_in_scope(Some(Realm::NewApp), true));
+        assert!(!session_in_scope(Some(Realm::NewApp), false));
+        assert!(!session_in_scope(Some(Realm::Real), true));
+    }
+
+    #[test]
+    fn a_world_account_is_the_account_itself_in_the_real_world_only() {
+        let u = Uuid::new_v4();
+        assert_eq!(world_account(u, Realm::Real), u, "retail keys are unchanged");
+        let n = world_account(u, Realm::NewApp);
+        assert_ne!(n, u);
+        assert_eq!(n, world_account(u, Realm::NewApp), "stable");
+        assert_eq!(n.get_version_num(), 8, "never a v4/v7 account id");
+        let v = Uuid::now_v7();
+        assert_ne!(world_account(v, Realm::NewApp), v);
+        // Two accounts never share a new-world key.
+        let keys: HashSet<Uuid> = (0..2000)
+            .map(|_| world_account(Uuid::new_v4(), Realm::NewApp))
+            .collect();
+        assert_eq!(keys.len(), 2000);
+    }
+
+    #[test]
+    fn a_new_world_device_key_never_equals_a_retail_one() {
+        let id = "0123456789abcdef0123".to_string();
+        assert_eq!(world_device_key(Realm::Real, id.clone()), id);
+        let k = world_device_key(Realm::NewApp, id.clone());
+        assert_ne!(k, id);
+        assert!(k.starts_with(NEW_APP_DEVICE_PREFIX) && k.ends_with(&id));
+        assert!(
+            k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "still a plausible device id"
+        );
+    }
 
     #[test]
     fn flag_off_never_places_a_request_in_the_new_world() {

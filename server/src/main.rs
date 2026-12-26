@@ -873,7 +873,12 @@ async fn main() -> Result<()> {
                                 client_ip,
                                 arena_registry,
                             ) {
-                                registry.note_account_ip(session.session.user_id, ip);
+                                // Keyed per world: one account may fight in both
+                                // at once (`realm::world_account`).
+                                registry.note_account_ip(
+                                    realm::world_account(session.session.user_id, request_realm),
+                                    ip,
+                                );
                             }
                             let request_index =
                                 maybe_session.get_session_or_error().ok().map(|session| {

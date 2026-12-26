@@ -78,13 +78,34 @@ share exists only in `public`, so the same SQL resolves to it from either world.
   racing requests copy once.
 - If the copy fails, the request gets 503. A handler never sees a half world.
 
-**Arena.**
+**Arena.** Owner, 2026-12-26: *"new app players should only meet each other in
+arena."*
 - Tickets of different worlds are never paired. `pair_humans` runs one round per
   world, and last call stays inside the lone ticket's world.
 - A match reads loadouts from its tickets' world. Its results are written back to
   that world: trophies, rank, season and guild score, h2h, rewards.
 - The leaderboard and the guild recompute are cached and debounced per world.
-- AI opponents are copies drawn from the shared roster and are never written to.
+- **AI opponents come from the match's own world.** The bot draw
+  (`pick_bot_loadout`, and the debug ghost) runs in the match's realm. A
+  new-world match never uses the managed roster (`arena_ai_mimics`) or the
+  legacy `ARENA_BOT_USER_IDS`, because both name real characters
+  (`roster_source_in`). It draws from `newapp.characters`, under the bot
+  policy: a copy, never a character someone is playing, marked "(AI)". With
+  nobody presentable in the new world, it gets the starter bot, which is not a
+  character at all. A real-world match draws exactly as before.
+- **A new-world ticket does not wait for real-world humans.** The fallback
+  tiers and the humans-first gate count only the humans of the ticket's world
+  (`others_activity_in`, `world_live_humans`). Otherwise a tester would sit on
+  the search screen whenever a retail player fights, for a partner who can
+  never come. Real tickets read the same signals as before, the registry-wide
+  ones included.
+- **Arena state is per (account, world).** One account may search, or fight,
+  in both worlds at once. Its queued ticket and pre-fight cooldown
+  (`ActiveTickets`, keyed by `TicketOwner`), its match slot, the IPs it was
+  seen at, and the arena-socket cap are keyed by `realm::world_account`. That
+  is the account id itself in the real world, so nothing changes for retail. In
+  the new world it is a derived v8 id, so a client6 search is never handed the
+  retail ticket, and a client6 arena socket never resumes the retail match.
 
 **What the new world does not get.** Server-wide background jobs run in the
 real world only. In the new world nothing runs them:
@@ -97,10 +118,46 @@ None of them writes new-app play into the real world; they only leave the new
 world without that upkeep. Arena fairplay telemetry (`arena_fairplay_rounds`)
 is written to the match's own world.
 
-**One live session per account, across both worlds.** A sign-in makes its
-session the account's only live one (`claim_account_for_this_device_keeping`).
-So signing in to client6 signs the same account out of the retail app, and
-the other way round; each app signs in again when it is next used.
+**One live session per (account, world).** Owner, 2026-12-26: *"The two worlds
+and alts are separate, so they can be signed into both apps at the same time,
+even active at the same time."*
+- While the world is ON, a sign-in displaces only the account's other sessions
+  of its own world (`claim_account_for_this_device_keeping` reads the world off
+  the session it keeps; `realm::session_scope`). A retail session and a client6
+  session of one account stay valid side by side and can both make calls at once.
+- Inside one world the old rule holds: a second phone, or a second client6
+  install, displaces the first.
+- With the world OFF (or `closed`), both apps play the real characters, so one
+  session spans both again. Two live sessions would be two clients writing the
+  same rows.
+- What is unchanged:
+  - token refresh: a refresh mints a new session and spares the one it
+    refreshed. It stays in its world, because the mark is copied.
+  - the 30-day ceiling on a refresh chain.
+  - the developer alt lock (`dev_alt_lock::end_sessions`), which ends the
+    account's sessions in BOTH worlds.
+- An alt switch (`switch-alt`, the web's import-token route, runs in the real
+  world) rewrites only that world's character row, so it now drops only that
+  world's sessions. A client6 game holding the new world's copy keeps playing.
+- The supporter agents' "is the game open?" check counts only the sessions of
+  the caller's world, because a client6 game never holds the real character.
+- The bot pool's "never a logged-in player's own row" filter (#577) also reads
+  the sessions of the match's world.
+- There is no logout route, and setting a password on the web does not end any
+  session, in either world. Nothing about that changed.
+- Alts stay separate accounts: each has its own sessions in each world.
+
+**Device bindings are per world.** `device_bindings` is shared, but a
+new-world sign-in keys its device as `client6-<deviceId>`
+(`realm::world_device_key`). It never borrows the WireGuard peer address the
+retail VPN client is known by. So an alt signed in on client6 can never move the
+binding that the retail app on the same phone opens with, and the other way
+round. The first client6 launch on a device signs in with the web login; it is
+never resolved through the retail app's binding. Whether an account's binding
+may be taken (a "throwaway" account) is still decided by what the account holds
+in the REAL world. On a new-app sign-in, those steps run on a real-world
+connection (`device_claim_conn`), not on SQL that names `public.characters`.
+That SQL was why the device-claim tests failed in CI on this branch.
 
 ## Owner points
 
@@ -139,8 +196,10 @@ the other way round; each app signs in again when it is next used.
    `deploy/arena.sh newapp-wipe --yes`. It empties every `newapp` table and the
    copy ledger, then restarts arena-server, which caches the accounts it has
    copied. The real world is not touched.
-6. **Matchmaking pools split.** New-app players only meet new-app players or AI.
-   With few testers, expect mostly AI matches.
+6. **Matchmaking pools split.** New-app players only meet new-app players, or
+   AI copies of new-world characters. With few testers, expect mostly AI
+   matches, against copies of other testers' new-world characters, or the
+   starter bot while the new world has nobody presentable.
 7. **Fail closed.** If `newapp_ensure_schema()` fails at start-up, the server
    logs it and runs without the new world. A client6 request then gets an error
    instead of being served from real data.
@@ -163,3 +222,21 @@ the other way round; each app signs in again when it is next used.
   `TEST_DATABASE_URL` pointing at an **empty** database and skips otherwise.
 - The matchmaker and engine tests check that worlds are never paired and that a
   match records into its own world.
+- `matchmaker::realm_separation_tests` (owner, 2026-12-26): one account searches
+  in both worlds at once, and per-world ticket state is independent. Slots carry
+  world accounts. The new world never uses the real rosters, and a new-world
+  ticket does not wait for real-world humans. A Postgres test,
+  `the_new_world_draws_its_ai_only_from_new_world_characters`, needs
+  `NEWAPP_FULL_DB_URL`: a disposable database with every migration applied. CI
+  does not set it, so there it skips. Every test has a control that fails on the
+  old behaviour.
+- `session::one_session_per_world`: a client6 sign-in keeps the retail session
+  and the other way round. Inside one world the newest sign-in still wins, and
+  with the world off one session spans both. Also covered: alts, the alt switch,
+  and concurrent calls.
+- `authentification::world_device_keys`: a client6 binding key never equals the
+  retail one, and a client6 request never borrows the VPN address.
+- `tools/newapp_world_e2e.sh` also signs one account in to both apps and makes 24
+  interleaved calls from the two sessions: each call reads its own world. It
+  checks that a second sign-in in the same world displaces the first (the
+  control), and that with the world off one session spans both.

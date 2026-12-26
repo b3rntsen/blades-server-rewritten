@@ -3,12 +3,16 @@
 
 Drives a LOCAL arena-server and a disposable Postgres (tools/newapp_world_e2e.sh):
   real account + web credential -> client6 bnet/login copies once -> new-world write
-  leaves the real world untouched -> second login reuses the copy -> no header = real.
+  leaves the real world untouched -> second login reuses the copy -> no header = real
+  -> one live session per (account, world): the retail and client6 sessions of one
+  account stay valid side by side and both make calls at the same time, while a
+  second sign-in in the SAME world still displaces the first (the control).
 Phase "closed" (NEW_APP_WORLD=closed): client6 is refused, retail is served.
 Phase "off" (NEW_APP_WORLD=0): a client6 login is real.
 Never prints the password or tokens.
 """
 import json, subprocess, sys, urllib.request, uuid, secrets
+from concurrent.futures import ThreadPoolExecutor
 
 import os
 
@@ -94,22 +98,52 @@ def phase_on():
     # 5. Second client6 login reuses the copy.
     st, r = login(user, pw, True)
     check("second client6 login", st == 200, st)
+    tok6b = r["session"]["token"]
+    # Control for the per-world rule: inside ONE world the newest sign-in still wins.
+    st, _ = call("GET", "/api/game/v1/public/characters", None, MARK, tok6)
+    check("control: a second client6 sign-in displaces the first client6 session", 400 <= st < 500, st)
     check("no second copy", sql(f"SELECT count(*) FROM newapp.world_copies WHERE user_id = '{uid}'") == "1")
     st, c = call("GET", f"/api/game/v1/public/characters/{char_id}/towns/current", None, MARK, r["session"]["token"])
     check("second login sees new-world rename", st == 200 and "Newapptown" in json.dumps(c), st)
     # 6. No header = real world.
     st, r = login(user, pw, False)
     check("retail-style login (no header)", st == 200, st)
-    st, c = call("GET", f"/api/game/v1/public/characters/{char_id}/towns/current", auth=r["session"]["token"])
+    tok_r = r["session"]["token"]
+    # 6a. Owner 2026-12-26: both apps signed in AND active at the same time.
+    st, _ = call("GET", "/api/game/v1/public/characters", None, MARK, tok6b)
+    check("the retail sign-in leaves the client6 session live", st == 200, st)
+    check("both sessions persisted, one per world",
+          sql(f"SELECT string_agg(COALESCE(realm, 'real'), ',' ORDER BY COALESCE(realm, 'real')) FROM sessions "
+              f"WHERE user_id = '{uid}' AND expires_at > now()") == "new_app,real",
+          sql(f"SELECT string_agg(COALESCE(realm, 'real'), ',') FROM sessions WHERE user_id = '{uid}' AND expires_at > now()"))
+
+    def town_of(tok, marked):
+        st, c = call("GET", f"/api/game/v1/public/characters/{char_id}/towns/current", None, MARK if marked else None, tok)
+        return st, json.dumps(c)
+
+    jobs = [(tok6b, True)] * 12 + [(tok_r, False)] * 12
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(lambda a: (a[1],) + town_of(*a), jobs))
+    six = [r for r in results if r[0]]
+    ret = [r for r in results if not r[0]]
+    check("24 interleaved calls from both sessions all answered 200",
+          all(r[1] == 200 for r in results), [r[1] for r in results])
+    check("every concurrent client6 call read the NEW world", all("Newapptown" in r[2] for r in six))
+    check("every concurrent retail call read the REAL world", all("Newapptown" not in r[2] for r in ret))
+    st, c = call("GET", f"/api/game/v1/public/characters/{char_id}/towns/current", auth=tok_r)
     check("no header reads the real world", st == 200 and "Newapptown" not in json.dumps(c), st)
     st, _ = call("POST", f"/api/game/v1/public/characters/{char_id}/towns/current/name", {"name": "Realtown"}, None, r["session"]["token"])
     check("real-world rename", st == 200, st)
     check("real rename landed in public", sql(f"SELECT town->>'name' FROM public.characters WHERE id = '{char_id}'") == "Realtown")
     check("new world kept its own name", sql(f"SELECT town->>'name' FROM newapp.characters WHERE id = '{char_id}'") == "Newapptown")
-    # The account's live session at the end: a client6 one (each login evicts the last).
+    # A fresh client6 sign-in: it displaces client6's older session, never retail's.
     st, r = login(user, pw, True)
     st2, _ = call("GET", "/api/game/v1/public/characters", None, MARK, r["session"]["token"])
     check("final client6 session is live", st == 200 and st2 == 200, f"{st} {st2}")
+    st, _ = call("GET", "/api/game/v1/public/characters", auth=tok_r)
+    check("the retail session survives the next client6 sign-in", st == 200, st)
+    st, _ = call("GET", "/api/game/v1/public/characters", None, MARK, tok6b)
+    check("control: the older client6 session did not", 400 <= st < 500, st)
     json.dump({"user": user, "pw": pw, "uid": uid, "char": char_id, "tok6": r["session"]["token"]}, open(STATE, "w"))
 
 
@@ -117,8 +151,14 @@ def phase_off():
     s = json.load(open(STATE))
     copies = sql("SELECT count(*) FROM newapp.world_copies")
     newname = sql(f"SELECT town->>'name' FROM newapp.characters WHERE id = '{s['char']}'")
+    st, rr = login(s["user"], s["pw"], False)
+    check("flag off: retail login works", st == 200, st)
     st, r = login(s["user"], s["pw"], True)
     check("flag off: client6 login works", st == 200, st)
+    # With the world off both apps play the SAME real characters, so the
+    # one-session rule spans both again (two live sessions = two writers).
+    st, _ = call("GET", "/api/game/v1/public/characters", auth=rr["session"]["token"])
+    check("flag off: a client6 sign-in displaces the retail session (one world, one session)", 400 <= st < 500, st)
     st, c = call("GET", f"/api/game/v1/public/characters/{s['char']}/towns/current", None, MARK, r["session"]["token"])
     check("flag off: client6 reads the REAL world", st == 200 and "Realtown" in json.dumps(c) and "Newapptown" not in json.dumps(c), st)
     st, _ = call("POST", f"/api/game/v1/public/characters/{s['char']}/towns/current/name", {"name": "Offtown"}, MARK, r["session"]["token"])

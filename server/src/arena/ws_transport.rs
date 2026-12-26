@@ -372,7 +372,11 @@ pub async fn arena_match_ws(
     let Ok(session) = looked_up.get_session_or_error() else {
         return Ok(HttpResponse::Unauthorized().body("unknown session"));
     };
-    let user = session.session.user_id;
+    // The account's key in this session's world: the same account may hold a
+    // retail match and a client6 match at once, and this socket must only ever
+    // resume the slot of its own world (`realm::world_account`). The middleware
+    // ran this route in the session's world.
+    let user = crate::realm::world_account(session.session.user_id, crate::realm::current());
     // The match this user was handed by matchmaking names their playerSessionId.
     // Once that match is under way the remembered `Succeeded` may be gone (a
     // reconnected matchmaking socket forgets a match that no longer awaits the
