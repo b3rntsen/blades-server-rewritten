@@ -494,8 +494,20 @@ async fn start_craft(
 
     let (results, crafting_type_id, duration_ms) = if let Some(item_id) = item_id {
         // ── temper / enchant: modify an existing backpack item ──
-        let existing = remove_backpack_item(&mut entry.inventory.0, item_id, &mut tracker)
+        let mut existing = remove_backpack_item(&mut entry.inventory.0, item_id, &mut tracker)
             .map_err(BladeApiError::from_economy)?;
+        // A Hero's item is Arcane II by authoring; one that lost the tier (a pre-#890
+        // promotion, tracker #728) gets it back BEFORE the roll, so the roll, the
+        // pity class, the log and the stored item all see the tier that guarantees
+        // two bonus enchantments.
+        if blades_lib::game_data::newblades_content::happy_hour_trophies::ensure_arcane_tier(
+            &mut existing,
+        ) {
+            log::info!(
+                "[craft] {character_id}: Hero's item {item_id} had no arcane tier; \
+                 restored Arcane II before the roll (#728)"
+            );
+        }
         // A temper is PAID here, as retail charged it when the temper started: the
         // TemperingRecipe's inputs for the target level (gold + materials), all or
         // nothing. An unaffordable temper is refused with the economy 400 and nothing
@@ -2344,6 +2356,65 @@ mod tests {
                 e,
             ),
             None
+        );
+    }
+
+    /// Tracker #728 (Arwald, 2026-12-27: "the helmet was not dual assured"). Dagmar's
+    /// Hero's Helm reached the enchant as an instance WITHOUT `arcaneTier` (a pre-#890
+    /// promotion), so Fortify Health T10 rolled the plain helmet odds and drew no
+    /// secondary. The start path now restores Arcane II first: every roll then has
+    /// exactly two secondaries. CONTROL: the same tierless helm without the step
+    /// rolls fewer than two in some seeds, so the 200 rolls can tell the two apart.
+    #[test]
+    fn report_728_a_tierless_heros_helm_still_rolls_two_secondaries() {
+        use blades_lib::game_data::newblades_content::happy_hour_trophies::{
+            ARCANE_TIER, HEROS_HELM, ensure_arcane_tier,
+        };
+        crate::arena::combat::clone_registry_fixture::install();
+        const FORTIFY_HEALTH_T10: &str = "5d89180f-b4fc-4e57-b440-c9d018a4f55f";
+        let e = deploy_enchanting();
+        // The helm resolves its base's (Dragonplate Helmet) secondary table.
+        assert!(e.table_for(&uuid(HEROS_HELM)).is_some());
+        let tierless = Item {
+            item_template_id: uuid(HEROS_HELM),
+            tempering_level: 0,
+            durability: 325.0,
+            grade: None,
+            arcane_tier: None,
+            properties: ItemPropertiesAll::default(),
+        };
+        let roll = |item: &Item, seed: u64| {
+            apply_item_mod(
+                item,
+                0,
+                uuid(FORTIFY_HEALTH_T10),
+                None,
+                e,
+                no_game_items(),
+                &mut seeded(seed),
+            )
+        };
+        let mut healed = tierless.clone();
+        assert!(ensure_arcane_tier(&mut healed));
+        let mut short_without = 0;
+        for seed in 0..200 {
+            let out = roll(&healed, seed);
+            assert_eq!(out.arcane_tier, Some(ARCANE_TIER), "seed {seed}");
+            let ench = &out.properties.enchanting;
+            assert_eq!(ench.len(), 3, "seed {seed}: primary + two secondaries");
+            assert_eq!(ench[0].id, uuid("b4de8d1b-d8a1-4575-8517-c1e5800a7525"));
+            assert!(ench.iter().all(|p| p.tier == 10));
+            assert_ne!(
+                ench[1].id, ench[2].id,
+                "seed {seed}: two different secondaries"
+            );
+            if roll(&tierless, seed).properties.enchanting.len() < 3 {
+                short_without += 1;
+            }
+        }
+        assert!(
+            short_without > 0,
+            "control: a tierless helm must sometimes roll < 2 secondaries"
         );
     }
 
