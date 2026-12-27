@@ -1319,6 +1319,41 @@ mod tests {
         }
     }
 
+    /// #938: script/regrant_ffa_weapons_938.py ports the weapon order and the
+    /// class filter to Python; these golden vectors are asserted on both sides
+    /// (script/regrant_ffa_weapons_938_test.py), so a change here that the
+    /// script does not follow fails a test.
+    #[test]
+    fn the_regrant_script_mirrors_the_weapon_order() {
+        let e = event_by_id("free-for-all-2026-12-26").unwrap();
+        for (user, order, heavy, light_versatile) in [
+            (
+                Uuid::nil(),
+                [4, 6, 2, 5, 7, 0, 3, 8, 1],
+                vec![2, 0, 8],
+                vec![4, 6, 5, 7, 3, 1],
+            ),
+            (
+                Uuid::from_u128(0x2a6a_506c_9978_51c8_a91a_13c6_4a9e_eea9),
+                [7, 1, 6, 3, 2, 0, 8, 5, 4],
+                vec![2, 0, 8],
+                vec![7, 1, 6, 3, 5, 4],
+            ),
+        ] {
+            assert_eq!(e.weapon_order(user), order, "{user}");
+            assert_eq!(
+                e.weapon_slots(user, classes(false, false, true)),
+                heavy,
+                "{user}"
+            );
+            assert_eq!(
+                e.weapon_slots(user, classes(true, true, false)),
+                light_versatile,
+                "{user}"
+            );
+        }
+    }
+
     /// #907: a class choice is honoured — only the ticked classes' types, each
     /// once before the first repeat, in an order fixed per account.
     #[test]
