@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use actix_web::{HttpRequest, http::StatusCode, post, web};
+use actix_web::{HttpRequest, get, http::StatusCode, post, web};
 use diesel::sql_types::{Array, BigInt, Text, Uuid as SqlUuid};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,45 @@ pub(crate) async fn lookup_names(
     .bind::<Array<SqlUuid>, _>(alts)
     .load(conn)
     .await
+}
+
+/// Every registry row, for the website's admin user search: it matches a
+/// typed name against each player's characters, and the website's own alt
+/// table stopped growing when capture retired, so it never saw characters made
+/// since. One row per (account, alt); AI-copy accounts are included and the
+/// caller drops the ones it cannot map to a website user.
+pub(crate) async fn all_names(conn: &mut AsyncPgConnection) -> diesel::QueryResult<Vec<NameEntry>> {
+    let present: Present =
+        diesel::sql_query("SELECT to_regclass('character_names') IS NOT NULL AS present")
+            .get_result(conn)
+            .await?;
+    if !present.present {
+        return Ok(Vec::new());
+    }
+    diesel::sql_query(
+        "SELECT user_id, alt_key, name, updated_at FROM character_names ORDER BY user_id, alt_key",
+    )
+    .load(conn)
+    .await
+}
+
+/// `GET /…/dev/v1/character-names/all` — every name in the registry.
+/// Read-only, behind the import token.
+#[get("/blades.bgs.services/api/dev/v1/character-names/all")]
+pub async fn all_character_names(
+    req: HttpRequest,
+    app_state: web::Data<Arc<ServerGlobal>>,
+) -> Result<web::Json<LookupResponse>, BladeApiError> {
+    crate::admin::check_import_token(&app_state, &req)?;
+    let mut conn =
+        app_state.db_pool.get().await.map_err(|_| {
+            BladeApiError::new(StatusCode::SERVICE_UNAVAILABLE, IMPORT_SERVICE_ID, 5)
+        })?;
+    let names = all_names(&mut conn).await.map_err(|e| {
+        log::warn!("character-name list failed: {e}");
+        BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 121)
+    })?;
+    Ok(web::Json(LookupResponse { names }))
 }
 
 #[post("/blades.bgs.services/api/dev/v1/character-names/lookup")]
@@ -211,6 +250,33 @@ mod tests {
                 updated_at: 1_794_784_421,
             }]
         );
+    }
+
+    /// The admin search lists every registry row, AI copies included.
+    #[tokio::test]
+    async fn all_names_lists_every_row_and_nothing_without_a_registry() {
+        let Some(mut c) = fixture().await else {
+            return eprintln!("SKIP: TEST_DATABASE_URL unset — name list NOT verified");
+        };
+        assert!(all_names(&mut c).await.unwrap().is_empty());
+        create_registry(&mut c).await;
+        let (a, b, alt1, alt2) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        put(&mut c, a, alt1, "Fluggegecheimen", 10).await;
+        put(&mut c, a, alt2, "Second", 11).await;
+        put(&mut c, b, alt1, "Copy (AI)", 12).await;
+        let mut got: Vec<String> = all_names(&mut c)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        got.sort();
+        assert_eq!(got, vec!["Copy (AI)", "Fluggegecheimen", "Second"]);
     }
 
     #[tokio::test]
