@@ -137,6 +137,32 @@ pub mod happy_hour_trophies {
     ];
     /// The Arcane tier a Happy Hour gift line stamps on each of them.
     pub const ARCANE_TIER: u64 = 2;
+
+    /// Whether `template` is one of the five.
+    pub fn is_trophy(template: uuid::Uuid) -> bool {
+        ALL.iter()
+            .any(|id| uuid::Uuid::parse_str(id).is_ok_and(|t| t == template))
+    }
+
+    /// Whether this process loaded all five from `newblades_content.json`.
+    ///
+    /// Without the registry the server does not know the templates at all: a
+    /// gift line of one becomes a counted STACKABLE (the #194 shape: no
+    /// instance id, no durability, no arcane tier), which the client draws
+    /// with the right name and look but cannot enchant, repair or fight with.
+    /// An enchant of such a "stack" reaches `POST /crafts` with no `itemId`
+    /// and minted the captured retail result of the recipe instead — an Iron
+    /// Helmet or a Dragonbone Dagger (tracker #940/#941, 2026-12-27). So
+    /// nothing may mint or pay these while this is false.
+    pub fn registered() -> bool {
+        ALL.iter()
+            .all(|id| uuid::Uuid::parse_str(id).is_ok_and(|t| super::is_registered_clone(t)))
+    }
+}
+
+/// Whether `template` is an item clone this process loaded from the registry.
+pub fn is_registered_clone(template: Uuid) -> bool {
+    base_template(template) != template
 }
 
 static CLONE_BASES: OnceLock<HashMap<Uuid, Uuid>> = OnceLock::new();

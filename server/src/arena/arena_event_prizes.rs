@@ -284,13 +284,36 @@ pub fn default_weapon(counts: [i64; 3]) -> HeroWeapon {
 /// Whether the Hero's items may go out: `HAPPY_HOUR_HERO_ITEMS_LIVE`
 /// (`1`/`true`/`on`/`yes`), read once. Off until the client asset pack with the
 /// items ships (#835); until then the prizes are held.
+///
+/// Also off while the server has not loaded the five clone templates from
+/// `newblades_content.json` ([`hh::registered`]): a Hero's item minted then is
+/// paid as a stackable the client cannot enchant, repair or fight with
+/// (#940/#941). The flag alone is not enough — the registry is game data on the
+/// box, shipped by `arena.sh static`, not by a merge.
 pub fn hero_items_live() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let flag = *ON.get_or_init(|| {
         std::env::var("HAPPY_HOUR_HERO_ITEMS_LIVE")
             .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
             .unwrap_or(false)
-    })
+    });
+    hero_items_live_with(flag, hh::registered())
+}
+
+/// [`hero_items_live`] from its two inputs. Warns (once) when the flag is on
+/// but the registry is missing, so the hold shows up in the journal.
+pub fn hero_items_live_with(flag: bool, registered: bool) -> bool {
+    if flag && !registered {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::error!(
+                "[free-for-all] HAPPY_HOUR_HERO_ITEMS_LIVE is on but the Hero's-item clones \
+                 are not in the loaded newblades_content.json; holding the prizes \
+                 (run arena.sh static, then restart)"
+            )
+        });
+    }
+    flag && registered
 }
 
 /// Whether a prize's Hero's items are due at `now`: the flag is on, a day has
@@ -1226,6 +1249,35 @@ pub async fn happy_hour_results_posted(
 mod tests {
     use super::*;
     use crate::arena::arena_event::{CountedFight, record_event_fight};
+
+    /// #940/#941: the flag alone never mints; the clone registry must be loaded.
+    #[test]
+    fn report_940_hero_items_need_the_flag_and_the_registry() {
+        assert!(hero_items_live_with(true, true));
+        assert!(!hero_items_live_with(true, false));
+        assert!(!hero_items_live_with(false, true));
+        assert!(!hero_items_live_with(false, false));
+        // With the committed registry loaded (as the server loads it), all five
+        // are registered, so prizes pay as real gear.
+        crate::arena::combat::clone_registry_fixture::install();
+        assert!(hh::registered());
+    }
+
+    /// #940: a pending row holding a Hero's item is held, not paid as a stack,
+    /// while the registry is missing; every other gift is unaffected.
+    #[test]
+    fn report_940_hero_lines_are_held_without_the_registry() {
+        use crate::arena::arena_fight_gift::lines_payable;
+        for w in HeroWeapon::ALL {
+            for p in &PRIZES {
+                let lines = hero_lines(p, w);
+                assert!(!lines_payable(&lines, false), "{w:?} {}", p.place);
+                assert!(lines_payable(&lines, true));
+            }
+        }
+        let sigils = sigil_lines(prize(1).unwrap());
+        assert!(lines_payable(&sigils, false));
+    }
 
     fn s(name: &str, fights: i64, wins: i64) -> Standing {
         Standing {
