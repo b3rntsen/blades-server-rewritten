@@ -1151,6 +1151,7 @@ async fn main() -> Result<()> {
                     .service(character_names::undo_character_name_backfill)
                     .service(character_names::fix_ai_names)
                     .service(character_name_lookup::lookup_character_names)
+                    .service(character_name_lookup::all_character_names)
                     .service(admin::set_current_town_name)
                     .service(admin::recent_matches)
                     .service(admin::bind_device)
