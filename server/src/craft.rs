@@ -604,6 +604,26 @@ async fn start_craft(
             .unwrap_or(0);
         (results, crafting_type_id, duration_ms)
     } else {
+        // An enchant or temper names the item it modifies. Without `itemId` there
+        // is no item, and the plain path below would mint `recipes.json`'s entry
+        // for the recipe — a CAPTURED retail job, i.e. one particular player's
+        // enchanted item (Fortify Health T10 is an Iron Helmet, Frost Damage T10 a
+        // Dragonbone Dagger with two secondaries) — for free, again on every try.
+        // That is tracker #940: the client sends no `itemId` for gear it holds as
+        // a stackable (a Hero's item paid before the clone registry was loaded).
+        // Refuse with the shape the client is known to handle; nothing is charged.
+        if is_item_mod_recipe(
+            recipe_id,
+            plain_recipe.as_ref(),
+            mod_recipe.as_ref(),
+            static_data,
+        ) {
+            log::warn!(
+                "[craft] refusing item-mod recipe {recipe_id} with no itemId for character \
+                 {character_id}: an enchant/temper needs the item it modifies (#940)"
+            );
+            return Err(BladeApiError::new(StatusCode::BAD_REQUEST, 20001, 3));
+        }
         // ── plain craft: mint from the recipe; unknown recipe → derive a valid
         //    crafting_type_id + a well-formed result (never 404, never echo
         //    recipe_id — both crash/freeze the client mid-craft) ──
@@ -1601,6 +1621,23 @@ fn item_mod_crafting_type(tempering_level: u64) -> Uuid {
         // enchant
         Uuid::parse_str("aaef180b-8ee7-474a-a7eb-0156aa5529ba").expect("valid enchant craft type")
     }
+}
+
+/// Whether `recipe_id` is an enchant or a temper — a recipe that modifies an item
+/// rather than making one — by any table that knows it: the APK's enchant recipes,
+/// the captured mod recipes, the APK's recipe → CraftingType map, or a captured
+/// `recipes.json` job filed under the enchant/temper CraftingType.
+fn is_item_mod_recipe(
+    recipe_id: Uuid,
+    plain_recipe: Option<&blades_lib::static_data::Recipe>,
+    mod_recipe: Option<&ItemModRecipe>,
+    static_data: &blades_lib::static_data::StaticData,
+) -> bool {
+    let mod_types = [item_mod_crafting_type(0), item_mod_crafting_type(1)];
+    static_data.enchanting.recipes.contains_key(&recipe_id)
+        || mod_recipe.is_some()
+        || apk_crafting_type(&recipe_id, static_data).is_some_and(|t| mod_types.contains(&t))
+        || plain_recipe.is_some_and(|r| mod_types.contains(&r.crafting_type_id))
 }
 
 /// A temper or enchant job: it holds an item the player already owned.
@@ -6147,6 +6184,123 @@ mod tests {
                 "only {} distinct GRADING sets in {n} crafts: the roll repeats",
                 sets.len()
             );
+        }
+
+        /// Tracker #940 (Dagmar, 2026-12-27): "enchanting the Hero's Helm makes it
+        /// show as an Iron Helm with the same enchant, over and over; the Blade turns
+        /// into a Dragonbone dagger with shock and fire secondaries." Those are
+        /// exactly the captured retail jobs `recipes.json` files under the two
+        /// enchant recipes, which the plain-craft path minted for an enchant that
+        /// arrived without `itemId`. That path is closed for every item-mod recipe.
+        const FORTIFY_HEALTH_T10: &str = "5d89180f-b4fc-4e57-b440-c9d018a4f55f";
+        const FROST_DAMAGE_T10: &str = "441ac895-b30f-46c0-9346-bd77bd267f6d";
+
+        #[test]
+        fn report_940_the_captured_jobs_are_the_reported_items() {
+            let sd = static_data_from_deploy();
+            let item = |recipe: &str| {
+                let r = &sd.recipes[&uuid(recipe)].results["items"][0];
+                (
+                    r["itemTemplateId"].as_str().unwrap().to_string(),
+                    r["properties"]["ENCHANTING"].as_array().unwrap().len(),
+                )
+            };
+            // Iron Helmet, Fortify Health + one secondary.
+            assert_eq!(
+                item(FORTIFY_HEALTH_T10),
+                ("167ce4ec-a043-48ae-bd9c-037ad90f15b4".to_string(), 2)
+            );
+            // Dragonbone Dagger, Frost Damage + two secondaries.
+            assert_eq!(
+                item(FROST_DAMAGE_T10),
+                ("03b1e366-3d2a-48b8-99f2-f06be005e207".to_string(), 3)
+            );
+        }
+
+        #[test]
+        fn every_enchant_and_temper_recipe_is_an_item_mod_recipe() {
+            let sd = static_data_from_deploy();
+            let is_mod = |id: Uuid| {
+                is_item_mod_recipe(id, sd.recipes.get(&id), sd.item_mod_recipes.get(&id), &sd)
+            };
+            for id in sd.enchanting.recipes.keys() {
+                assert!(is_mod(*id), "enchant recipe {id}");
+            }
+            for id in sd.item_mod_recipes.keys() {
+                assert!(is_mod(*id), "captured mod recipe {id}");
+            }
+            let mod_types = [item_mod_crafting_type(0), item_mod_crafting_type(1)];
+            let mut captured_mod_jobs = 0;
+            for (id, r) in &sd.recipes {
+                if mod_types.contains(&r.crafting_type_id) {
+                    captured_mod_jobs += 1;
+                    assert!(is_mod(*id), "captured enchant/temper job {id}");
+                } else {
+                    assert!(!is_mod(*id), "plain recipe {id} must stay craftable");
+                }
+            }
+            assert!(captured_mod_jobs >= 20, "{captured_mod_jobs}");
+            // A forge craft is not one.
+            assert!(!is_mod(uuid("f678c878-ca9e-41b0-83b2-5dc9cab7d1be")));
+        }
+
+        #[tokio::test]
+        async fn report_940_an_enchant_without_item_id_mints_nothing() {
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, 10_000_000).await;
+            let before = stored(&mut conn, &s).await;
+            for recipe in [FORTIFY_HEALTH_T10, FROST_DAMAGE_T10, MAGICKA_DAMAGE_T10] {
+                // The client's body when its selected item has no instance id:
+                // `itemId` is left out (CraftRecipeRequest.Setup adds it only when
+                // non-empty).
+                let req: CreateCraftRequest = serde_json::from_value(serde_json::json!({
+                    "recipeId": recipe,
+                    "buildingId": "561e3e1f-d941-40e2-899d-d11f125cd9ef",
+                    "temperingLevel": 0,
+                    "gemsPayment": false,
+                    "batchSize": 1
+                }))
+                .unwrap();
+                let err = start_craft(
+                    &mut conn,
+                    &sd,
+                    rd,
+                    deploy_items(),
+                    s.user_id,
+                    s.character_id,
+                    req,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{recipe}: an enchant with no item was accepted"));
+                assert_eq!(
+                    actix_web::ResponseError::status_code(&err),
+                    StatusCode::BAD_REQUEST,
+                    "{recipe}"
+                );
+            }
+            let after = stored(&mut conn, &s).await;
+            assert!(
+                after.server_state.0.craft_jobs.is_empty(),
+                "no job was filed"
+            );
+            assert_eq!(gold_of(&after), gold_of(&before), "nothing was charged");
+            let held = |e: &CharacterDbEntryEconomy| {
+                let b = &e.inventory.0.backpack;
+                let mut items: Vec<String> = b
+                    .items
+                    .0
+                    .iter()
+                    .map(|(id, i)| format!("{id} {}", serde_json::to_string(i).unwrap()))
+                    .collect();
+                items.sort();
+                let stacks: std::collections::BTreeMap<Uuid, u64> =
+                    b.stackable_items.counts().collect();
+                (items, stacks)
+            };
+            assert_eq!(held(&after), held(&before), "the backpack is untouched");
         }
 
         async fn stored(conn: &mut AsyncPgConnection, s: &Seeded) -> CharacterDbEntryEconomy {

@@ -224,7 +224,17 @@ pub fn promote_legacy_gift_gear(
                     tempering_level: 0,
                     durability,
                     properties: ItemPropertiesAll::default(),
-                    arcane_tier: None,
+                    // A Free-for-All Hero's item paid as a stack before the clone
+                    // registry was loaded (#940) was authored at Arcane II (the two
+                    // guaranteed bonus enchantments): give it back what the gift
+                    // line carried. Every other legacy stack had no arcane tier.
+                    arcane_tier:
+                        crate::game_data::newblades_content::happy_hour_trophies::is_trophy(
+                            template,
+                        )
+                        .then_some(
+                            crate::game_data::newblades_content::happy_hour_trophies::ARCANE_TIER,
+                        ),
                 },
             );
         }
@@ -725,6 +735,83 @@ mod report194_legacy_promotion_tests {
             backpack_version: 1,
             treasury_version: 0,
         }
+    }
+
+    fn heros_helm() -> Uuid {
+        Uuid::parse_str(crate::game_data::newblades_content::happy_hour_trophies::HEROS_HELM)
+            .unwrap()
+    }
+
+    /// Tracker #940: a server that has NOT loaded the clone registry does not know
+    /// a Hero's item, so its gift line is paid as a counted stackable — no
+    /// instance id (the client then enchants it with no `itemId`), no durability,
+    /// no Arcane II.
+    #[test]
+    fn report_940_an_unregistered_heros_item_is_paid_as_a_stack() {
+        let line = crate::static_data::GiftItem {
+            item_template_id: heros_helm(),
+            quantity: 1,
+            arcane_tier: Some(2),
+            enchanting: vec![],
+            jewel_grade: None,
+        };
+        let def = crate::static_data::GiftDef {
+            global_gift_id: Uuid::from_u128(1),
+            items: vec![line],
+            chests: vec![],
+            start_time: 0,
+            end_time: 0,
+            claim_count_limit: 1,
+            description: None,
+        };
+        // Registry not loaded: the template is not in the item table.
+        let reward = build_gift_reward(&def, &game_items(), &repair_data());
+        assert!(reward.items.is_empty());
+        assert_eq!(reward.stackable_items.get(&heros_helm()), Some(&1));
+        // Registry loaded: one Arcane II instance.
+        let mut items = game_items();
+        items.insert(
+            heros_helm(),
+            GameDataItem {
+                name: "The Hero's Helm".into(),
+                r#type: 3,
+            },
+        );
+        let reward = build_gift_reward(&def, &items, &repair_data());
+        assert!(reward.stackable_items.is_empty());
+        assert_eq!(reward.items.len(), 1);
+        assert_eq!(reward.items[0].item.arcane_tier, Some(2));
+    }
+
+    /// ...and once the registry loads, the next full inventory fetch promotes the
+    /// stack to the item the gift meant: an instance at Arcane II.
+    #[test]
+    fn report_940_a_heros_item_stack_is_promoted_at_arcane_two() {
+        let mut items = game_items();
+        items.insert(
+            heros_helm(),
+            GameDataItem {
+                name: "The Hero's Helm".into(),
+                r#type: 3,
+            },
+        );
+        let mut inv = inventory();
+        inv.backpack.stackable_items.add(heros_helm(), 1);
+        inv.backpack.stackable_items.add(EBONY_MAIL, 1);
+        let promoted = promote_legacy_gift_gear(&items, &repair_data(), &mut inv, fresh_id);
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(inv.backpack.stackable_items.count(heros_helm()), 0);
+        let tier = |t: Uuid| {
+            inv.backpack
+                .items
+                .0
+                .values()
+                .find(|i| i.item_template_id == t)
+                .map(|i| i.arcane_tier)
+        };
+        assert_eq!(tier(heros_helm()), Some(Some(2)));
+        // CONTROL: any other legacy stack stays without a tier.
+        assert_eq!(tier(EBONY_MAIL), Some(None));
     }
 
     /// THE REPAIR. Four characters hold an Ebony Mail filed as a stackable; this

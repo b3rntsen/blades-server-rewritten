@@ -847,11 +847,39 @@ pub struct FightGiftRow {
     pub granted_at: Option<i64>,
 }
 
+fn hh_registered() -> bool {
+    blades_lib::game_data::newblades_content::happy_hour_trophies::registered()
+}
+
+/// Whether gift `lines` can be paid: none names a Hero's item, or the clone
+/// registry that makes those real gear is loaded.
+pub fn lines_payable(lines: &[GiftItem], registered: bool) -> bool {
+    registered
+        || !lines.iter().any(|l| {
+            blades_lib::game_data::newblades_content::happy_hour_trophies::is_trophy(
+                l.item_template_id,
+            )
+        })
+}
+
 impl FightGiftRow {
     /// The gift as a `globalGiftOverride`: one weapon (or, for an arena event's
     /// participation gift, its list of lines), claimable once, no window.
+    ///
+    /// `None` (not offered, not claimable, kept pending) while a line names a
+    /// Free-for-All Hero's item this process has not loaded from the clone
+    /// registry: paying it then mints a stackable the client cannot enchant,
+    /// repair or fight with (#940/#941). The row pays once the registry loads.
     pub fn gift_def(&self) -> Option<GiftDef> {
         let items = super::arena_event::gift_lines(&self.item)?;
+        if !lines_payable(&items, hh_registered()) {
+            log::warn!(
+                "arena gift {}: holds a Hero's item but the clone registry is not loaded; \
+                 held until it is",
+                self.id
+            );
+            return None;
+        }
         let description = match self.event() {
             Some((event, seq)) => event.gift_description(seq),
             None if crate::starter_pack::is_starter_milestone(self.milestone) => {
