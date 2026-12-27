@@ -24,7 +24,11 @@
 //!   Verzauberungen", exactly as the monthly arena weapon is gifted
 //!   ([`super::arena_fight_gift`]). Each account walks its own shuffled order of
 //!   the nine weapon types, so its first nine weapons are nine different ones and
-//!   the tenth is the first repeat ([`ArenaEvent::weapon_for`]).
+//!   the tenth is the first repeat ([`ArenaEvent::weapon_for`]). A player who
+//!   unticked weapon classes on the website gets only the ticked classes' types,
+//!   walked the same way (tracker #907, [`ArenaEvent::weapon_for_classes`]); an
+//!   unclaimed weapon follows a later change of the choice
+//!   ([`super::arena_fight_gift::resolve_event_weapons`]).
 //! * **A participation gift** at the 5th fight: 2 × decoration no. 93 of his
 //!   list (Beacon / Leuchtfeuer) and 2 × the Divine Dark Seducer armour set
 //!   (the December set), Arcane II.
@@ -50,7 +54,10 @@ use blades_lib::static_data::GiftItem;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
-use super::arena_fight_gift::{GiftWeapon, MONTHLY_WEAPON_SETS, WEAPON_GIFT_ARCANE_TIER};
+use super::arena_fight_gift::{
+    GiftWeapon, MONTHLY_WEAPON_SETS, SET_SLOT_CLASSES, WEAPON_GIFT_ARCANE_TIER,
+};
+use super::weapon_gift_classes::WeaponGiftClasses;
 
 /// One compiled-in arena event.
 #[derive(Debug, PartialEq, Eq)]
@@ -357,24 +364,94 @@ impl ArenaEvent {
         order
     }
 
-    /// The account's `k`th weapon (1-based): its shuffled order walked in turn,
-    /// so weapons 1–9 are the nine types once each and the 10th is the first
-    /// repeat.
-    pub fn weapon_for(&self, user_id: Uuid, k: i64) -> GiftWeapon {
-        let order = self.weapon_order(user_id);
-        let slot = (k.max(1) - 1) as usize % order.len();
-        MONTHLY_WEAPON_SETS[self.weapon_set].1[order[slot]]
+    /// The account's weapon slots for the website's weapon-class choice
+    /// (`classes`, #660/#907): its shuffled [`Self::weapon_order`] with the
+    /// types of unticked classes left out. With all three ticked (no choice)
+    /// that is the whole shuffled order, unchanged.
+    pub fn weapon_slots(&self, user_id: Uuid, classes: WeaponGiftClasses) -> Vec<usize> {
+        let classes = classes.or_all();
+        self.weapon_order(user_id)
+            .into_iter()
+            .filter(|&slot| classes.allows(SET_SLOT_CLASSES[slot]))
+            .collect()
     }
 
-    /// The gift line for the account's `k`th weapon: blank, Arcane II.
+    /// The account's `k`th weapon (1-based) with no class choice: its shuffled
+    /// order walked in turn, so weapons 1–9 are the nine types once each and
+    /// the 10th is the first repeat.
+    pub fn weapon_for(&self, user_id: Uuid, k: i64) -> GiftWeapon {
+        self.weapon_for_classes(user_id, k, WeaponGiftClasses::ALL)
+    }
+
+    /// The account's `k`th weapon (1-based) for its weapon-class choice
+    /// (tracker #907, promised 2026-12-21): its order within the ticked
+    /// classes walked in turn, so every type of those classes comes once
+    /// before the first repeat (Heavy alone: three types, then again).
+    pub fn weapon_for_classes(
+        &self,
+        user_id: Uuid,
+        k: i64,
+        classes: WeaponGiftClasses,
+    ) -> GiftWeapon {
+        let slots = self.weapon_slots(user_id, classes);
+        let slot = (k.max(1) - 1) as usize % slots.len();
+        MONTHLY_WEAPON_SETS[self.weapon_set].1[slots[slot]]
+    }
+
+    /// The gift line for the account's `k`th weapon with no class choice:
+    /// blank, Arcane II.
     pub fn weapon_gift(&self, user_id: Uuid, k: i64) -> GiftItem {
+        self.weapon_gift_for_classes(user_id, k, WeaponGiftClasses::ALL)
+    }
+
+    /// The gift line for the account's `k`th weapon for its class choice:
+    /// blank, Arcane II.
+    pub fn weapon_gift_for_classes(
+        &self,
+        user_id: Uuid,
+        k: i64,
+        classes: WeaponGiftClasses,
+    ) -> GiftItem {
         GiftItem {
-            item_template_id: self.weapon_for(user_id, k).0,
+            item_template_id: self.weapon_for_classes(user_id, k, classes).0,
             quantity: 1,
             arcane_tier: Some(WEAPON_GIFT_ARCANE_TIER),
             enchanting: Vec::new(),
             jewel_grade: None,
         }
+    }
+
+    /// Whether gift sequence number `seq` is one of the event's weapons (not
+    /// the participation gift, 0, nor a prize, [`PRIZE_SIGIL_SEQ`] and up).
+    ///
+    /// [`PRIZE_SIGIL_SEQ`]: super::arena_event_prizes::PRIZE_SIGIL_SEQ
+    pub fn is_weapon_seq(&self, seq: i64) -> bool {
+        (1..super::arena_event_prizes::PRIZE_SIGIL_SEQ).contains(&seq)
+    }
+
+    /// The stored `item` of an UNCLAIMED weapon gift (`seq`) re-resolved for
+    /// the account's current class choice (#907): `Some(new item)` when it
+    /// should now pay another weapon type, `None` when it stays as stored —
+    /// already right, not one of this event's weapons, or not one weapon line.
+    pub fn resolved_weapon_item(
+        &self,
+        user_id: Uuid,
+        seq: i64,
+        item: &serde_json::Value,
+        classes: WeaponGiftClasses,
+    ) -> Option<serde_json::Value> {
+        if !self.is_weapon_seq(seq) || item.is_array() {
+            return None;
+        }
+        let stored: GiftItem = serde_json::from_value(item.clone()).ok()?;
+        let set = &MONTHLY_WEAPON_SETS[self.weapon_set].1;
+        if !set.iter().any(|w| w.0 == stored.item_template_id) {
+            return None;
+        }
+        let line = self.weapon_gift_for_classes(user_id, seq, classes);
+        (line.item_template_id != stored.item_template_id)
+            .then(|| serde_json::to_value(line).ok())
+            .flatten()
     }
 
     /// The participation gift's lines: the decorations, then the armour set
@@ -595,7 +672,13 @@ pub async fn record_event_fight(
         due.push((0, serde_json::to_value(event.participation_gift())?));
     }
     if let Some(k) = event.weapon_due(fights) {
-        due.push((k, serde_json::to_value(event.weapon_gift(user_id, k))?));
+        // #907: the weapon type follows the account's class choice on the
+        // website, as the every-25th-fight weapon does (#660).
+        let classes = super::weapon_gift_classes::classes_in_savepoint(conn, user_id).await;
+        due.push((
+            k,
+            serde_json::to_value(event.weapon_gift_for_classes(user_id, k, classes))?,
+        ));
     }
     let mut gifts = Vec::new();
     for (seq, item) in due {
@@ -1207,5 +1290,127 @@ mod tests {
                 assert_eq!(event_of_milestone(e.milestone(seq)), Some((e, seq)));
             }
         }
+    }
+
+    fn classes(light: bool, versatile: bool, heavy: bool) -> WeaponGiftClasses {
+        WeaponGiftClasses {
+            light,
+            versatile,
+            heavy,
+        }
+    }
+
+    /// #907: with all three classes ticked (no choice) the weapon is exactly
+    /// the shuffled order walked in turn, as before.
+    #[test]
+    fn no_class_choice_keeps_the_shuffled_order() {
+        for n in 0..100u128 {
+            let user = Uuid::from_u128(0x5eed_0000 + n);
+            let order = E.weapon_order(user);
+            for k in 1..=18i64 {
+                let old = MONTHLY_WEAPON_SETS[E.weapon_set].1[order[(k as usize - 1) % 9]];
+                assert_eq!(E.weapon_for(user, k), old, "user {n} k {k}");
+                assert_eq!(
+                    E.weapon_for_classes(user, k, WeaponGiftClasses::ALL),
+                    old,
+                    "user {n} k {k}"
+                );
+            }
+        }
+    }
+
+    /// #907: a class choice is honoured — only the ticked classes' types, each
+    /// once before the first repeat, in an order fixed per account.
+    #[test]
+    fn the_class_choice_is_honoured() {
+        let set = &MONTHLY_WEAPON_SETS[E.weapon_set].1;
+        let class_of = |t: Uuid| SET_SLOT_CLASSES[set.iter().position(|w| w.0 == t).unwrap()];
+        for choice in [
+            classes(false, false, true),
+            classes(true, false, false),
+            classes(false, true, false),
+            classes(true, false, true),
+        ] {
+            let width = SET_SLOT_CLASSES
+                .iter()
+                .filter(|c| choice.allows(**c))
+                .count();
+            let mut firsts = BTreeSet::new();
+            for n in 0..100u128 {
+                let user = Uuid::from_u128(0x5eed_0000 + n);
+                let walk: Vec<Uuid> = (1..=(2 * width as i64))
+                    .map(|k| E.weapon_for_classes(user, k, choice).0)
+                    .collect();
+                for t in &walk {
+                    assert!(choice.allows(class_of(*t)), "{choice:?}: {t}");
+                }
+                let first: BTreeSet<Uuid> = walk[..width].iter().copied().collect();
+                assert_eq!(first.len(), width, "{choice:?}: no repeat before {width}");
+                assert_eq!(
+                    walk[..width],
+                    walk[width..],
+                    "{choice:?}: then the cycle again"
+                );
+                firsts.insert(walk[0]);
+            }
+            assert_eq!(
+                firsts.len(),
+                width,
+                "{choice:?}: every type comes first for someone"
+            );
+        }
+        // Heavy = Battleaxe, Greatsword, Warhammer.
+        let heavy: BTreeSet<&str> = (1..=3)
+            .map(|k| {
+                E.weapon_for_classes(Uuid::from_u128(7), k, classes(false, false, true))
+                    .2
+            })
+            .collect();
+        assert_eq!(heavy.len(), 3);
+        for name in heavy {
+            assert!(
+                ["Battleaxe", "Greatsword", "Warhammer"]
+                    .iter()
+                    .any(|t| name.ends_with(t)),
+                "{name}"
+            );
+        }
+    }
+
+    /// #907: an unclaimed weapon is re-resolved for the choice; the
+    /// participation gift, prizes and a weapon already right are left alone.
+    #[test]
+    fn a_pending_weapon_is_resolved_for_the_choice() {
+        let heavy = classes(false, false, true);
+        // A user whose first shuffled weapon is not heavy.
+        let user = (0..100u128)
+            .map(|n| Uuid::from_u128(0xa11 + n))
+            .find(|u| !heavy.allows(SET_SLOT_CLASSES[E.weapon_order(*u)[0]]))
+            .unwrap();
+        let minted = serde_json::to_value(E.weapon_gift(user, 1)).unwrap();
+        let resolved = E.resolved_weapon_item(user, 1, &minted, heavy).unwrap();
+        assert_eq!(
+            resolved,
+            serde_json::to_value(E.weapon_gift_for_classes(user, 1, heavy)).unwrap()
+        );
+        assert_eq!(
+            E.resolved_weapon_item(user, 1, &resolved, heavy),
+            None,
+            "already right"
+        );
+        assert_eq!(
+            E.resolved_weapon_item(user, 1, &minted, WeaponGiftClasses::ALL),
+            None,
+            "no choice: as minted"
+        );
+        let participation = serde_json::to_value(E.participation_gift()).unwrap();
+        assert_eq!(E.resolved_weapon_item(user, 0, &participation, heavy), None);
+        let prize = super::super::arena_event_prizes::PRIZE_HERO_SEQ;
+        assert_eq!(E.resolved_weapon_item(user, prize, &minted, heavy), None);
+        // A line that is not one of this event's weapons stays.
+        let mut other = E.weapon_gift(user, 1);
+        other.item_template_id = Uuid::from_u128(1);
+        let other = serde_json::to_value(other).unwrap();
+        assert_eq!(E.resolved_weapon_item(user, 1, &other, heavy), None);
     }
 }
