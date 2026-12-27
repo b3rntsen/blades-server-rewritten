@@ -678,8 +678,8 @@ pub async fn update_abyss(
                 if run.character_level == 0 {
                     run.character_level = character_level;
                 }
-                // Before anything is applied: a replayed kill or loot refuses the
-                // whole body, as retail did (spec F5).
+                // Before anything is applied: a replayed kill refuses the whole
+                // body, as retail did (spec F5). A replayed loot pays nothing (#939).
                 refuse_replayed_actions(run, &body.actions)?;
                 reconcile_client_epl(run, session.session.gear_rating(character_id));
                 let enemy_loot = collect_enemy_loot(&app_state.game_data, run, &body.actions);
@@ -1744,12 +1744,12 @@ const DUNGEON_SERVICE_ID: u64 = 110;
 /// `110_200 ENEMY_SPAWN_GROUP_DOES_NOT_EXIST` — what retail answered to an
 /// `enemy_killed` for an enemy its `/current` already listed as killed.
 const ENEMY_SPAWN_GROUP_DOES_NOT_EXIST: u64 = 200;
-/// `110_300 LOOT_INVALID_CURRENCY_AMOUNT` — what retail answered to an
-/// `enemy_loot_collected` for a corpse it had already paid.
-const LOOT_INVALID_CURRENCY_AMOUNT: u64 = 300;
+// Retail answered a replayed `enemy_loot_collected` with `110_300
+// LOOT_INVALID_CURRENCY_AMOUNT`; we answer 200 and pay nothing (#939).
 
-/// Refuse an `/update` that replays a kill or a corpse loot the run already holds
-/// (spec F5), before anything in the body is applied.
+/// Refuse an `/update` that replays a kill the run already holds (spec F5), before
+/// anything in the body is applied. A replayed corpse loot is NOT refused: it is
+/// answered 200 and pays nothing (#939).
 ///
 /// Retail refused both with HTTP 400: `110/200` on a replayed `enemy_killed` and
 /// `110/300` on a replayed `enemy_loot_collected`, each right after a reboot, for
@@ -1767,8 +1767,18 @@ const LOOT_INVALID_CURRENCY_AMOUNT: u64 = 300;
 /// never resent. The table's dedicated `110_201 ENEMY_ALREADY_KILLED` is never what
 /// retail sent for a replayed Abyss kill, so it is not used; it has the same handling.
 ///
+/// Why loot is different (#939): our client re-sends `enemy_loot_collected` for a
+/// corpse it already looted in the middle of a live run — no reboot, no slow response
+/// — 24 times on 12 characters in the three days after the loot refusal shipped
+/// (often the same floor-1 corpse, `1:c41668b3-…:{0,1}:0`). Each refusal is the "In the
+/// name of the Nine" dialog, and after the resync the client posted the next quest
+/// dungeon's kills to the Abyss (`enemy_killed for unknown generated enemy`): every one
+/// of those warnings in that window follows a refusal. Loot was already idempotent —
+/// [`collect_enemy_loot`] pays a corpse once — so the refusal bought nothing. The kill
+/// refusal stays: a replayed kill would score again, and it was never hit (0 in 7 days).
+///
 /// The whole body is refused, as retail refuses a request: nothing in it scores,
-/// pays, consumes or advances. A duplicate inside one body counts too. Loot of a
+/// pays, consumes or advances. A duplicate kill inside one body counts too. Loot of a
 /// corpse that was never killed is not a replay and is still ignored silently.
 fn refuse_replayed_actions(
     run: &AbyssRun,
@@ -1810,12 +1820,8 @@ fn refuse_replayed_actions(
                     collected.enemy_index,
                 );
                 if run.collected_enemy_loot.contains(&key) || !looted.insert(key.clone()) {
-                    log::info!("abyss: refused replayed enemy_loot_collected {key} (110/300)");
-                    return Err(BladeApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        DUNGEON_SERVICE_ID,
-                        LOOT_INVALID_CURRENCY_AMOUNT,
-                    ));
+                    // Answered 200; `collect_enemy_loot` pays the corpse nothing.
+                    log::info!("abyss: ignored replayed enemy_loot_collected {key} (pays nothing)");
                 }
             }
             AbyssUpdateAction::AbyssSliceCompleted(_) => {
@@ -8272,7 +8278,8 @@ mod retail_shape_tests {
         check_replayed_kill(149, level_100_ipl(), 100);
     }
 
-    /// F5. A replayed `enemy_loot_collected` pays nothing: retail answered `110/300`.
+    /// #939. A replayed `enemy_loot_collected` is answered 200 and pays nothing (retail
+    /// answered `110/300`, which our client shows as "In the name of the Nine" mid-run).
     /// Control: the first loot of the corpse pays, in a body that also carries its kill.
     fn check_replayed_loot(start: u32, ipl: u32, character_level: u32) {
         let gd = game_data();
@@ -8296,29 +8303,59 @@ mod retail_shape_tests {
         let score = run.score;
 
         let snapshot = serde_json::to_value(&run).unwrap();
-        assert_refused(
-            handled(&gd, &mut run, json!([loot_of(g, s, e)])),
-            LOOT_INVALID_CURRENCY_AMOUNT,
-            "a replayed loot",
-        );
-        assert_eq!(serde_json::to_value(&run).unwrap(), snapshot);
+        let again = handled(&gd, &mut run, json!([loot_of(g, s, e)]))
+            .expect("a replayed loot is answered, not refused");
+        assert!(again.is_empty(), "a replayed loot pays nothing");
+        assert_eq!(serde_json::to_value(&run).unwrap(), snapshot, "and changes nothing");
         assert_eq!(run.score, score);
 
-        // Retail's reboot case: kill and loot replayed together; the kill is met first.
+        // The same corpse twice inside ONE body pays once.
+        let mut fresh = started(start, ipl, character_level);
+        fresh.current_floor_index = run.current_floor_index;
+        let once = handled(
+            &gd,
+            &mut fresh,
+            json!([kill_of(g, s, e, 1), loot_of(g, s, e), loot_of(g, s, e)]),
+        )
+        .expect("a duplicate loot inside one body is answered");
+        assert_eq!(once.len(), 1, "the corpse pays once");
+
+        // A replayed loot riding with legitimate actions does not hold them back:
+        // another enemy's kill still scores and the floor still advances.
+        let floor = run.current_floor_index;
+        let other = enemies(&gd, &run)
+            .into_iter()
+            .find(|x| (x.0, x.1, x.2) != (g, s, e));
+        let mut body = vec![loot_of(g, s, e)];
+        if let Some((g1, s1, e1, _)) = other {
+            body.push(kill_of(g1, s1, e1, 5));
+        }
+        body.push(completed());
+        let rest = handled(&gd, &mut run, Value::Array(body)).expect("answered");
+        assert!(rest.is_empty(), "the replayed loot still pays nothing");
+        if other.is_some() {
+            assert!(run.score > score, "control: the new kill scores");
+        }
+        assert_eq!(run.current_floor_index, floor + 1, "the floor advances");
+
+        // Retail's reboot case: kill and loot replayed together; the kill is met
+        // first and still refuses the whole body (`110/200`).
+        let mut replay = fresh;
+        let snapshot = serde_json::to_value(&replay).unwrap();
         assert_refused(
             handled(
                 &gd,
-                &mut run,
+                &mut replay,
                 json!([kill_of(g, s, e, 2), loot_of(g, s, e)]),
             ),
             ENEMY_SPAWN_GROUP_DOES_NOT_EXIST,
             "a replayed kill and loot",
         );
-        assert_eq!(serde_json::to_value(&run).unwrap(), snapshot);
+        assert_eq!(serde_json::to_value(&replay).unwrap(), snapshot);
 
         // Loot of a corpse never killed is not a replay: accepted, pays nothing.
         let mut unearned = started(start, ipl, character_level);
-        unearned.current_floor_index = run.current_floor_index;
+        unearned.current_floor_index = floor;
         assert!(
             handled(&gd, &mut unearned, json!([loot_of(g, s, e)]))
                 .expect("not a replay")
@@ -8327,12 +8364,12 @@ mod retail_shape_tests {
     }
 
     #[test]
-    fn a_replayed_loot_is_refused_and_pays_nothing() {
+    fn a_replayed_loot_is_answered_and_pays_nothing() {
         check_replayed_loot(1, 10, 9);
     }
 
     #[test]
-    fn a_replayed_loot_is_refused_and_pays_nothing_level_100_floor_149() {
+    fn a_replayed_loot_is_answered_and_pays_nothing_level_100_floor_149() {
         check_replayed_loot(149, level_100_ipl(), 100);
     }
 
