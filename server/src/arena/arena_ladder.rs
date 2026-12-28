@@ -976,11 +976,13 @@ pub fn promotion_rewards_in_season(
     character_level: u16,
     season_id: uuid::Uuid,
 ) -> PromotionRewards {
-    promotion_rewards_with_track(
+    let with_track = super::trophy_track::active_for(season_id);
+    promotion_rewards_with_track_opts(
         old_high_water,
         new_high_water,
         character_level,
-        super::trophy_track::active_for(season_id),
+        with_track,
+        with_track && super::trophy_track::milestone_gift_season(season_id),
     )
 }
 
@@ -992,6 +994,25 @@ pub fn promotion_rewards_with_track(
     new_high_water: i64,
     character_level: u16,
     with_track: bool,
+) -> PromotionRewards {
+    promotion_rewards_with_track_opts(
+        old_high_water,
+        new_high_water,
+        character_level,
+        with_track,
+        false,
+    )
+}
+
+/// [`promotion_rewards_with_track`], with `milestones_past_ceiling` (a Season 5
+/// milestone-gift season, board item 34): every 500 cups above the track's
+/// 20000 ceiling still mints a town gift (no chest).
+pub fn promotion_rewards_with_track_opts(
+    old_high_water: i64,
+    new_high_water: i64,
+    character_level: u16,
+    with_track: bool,
+    milestones_past_ceiling: bool,
 ) -> PromotionRewards {
     use super::trophy_track::{self, StepReward};
     use std::collections::BTreeMap;
@@ -1046,7 +1067,9 @@ pub fn promotion_rewards_with_track(
     let mut town_gift_thresholds = Vec::new();
     let ladder_chests = chests.len();
     if with_track {
-        for (threshold, reward) in trophy_track::steps_crossed(old_high_water, new_high_water) {
+        for (threshold, reward) in
+            trophy_track::steps_crossed_in(old_high_water, new_high_water, milestones_past_ceiling)
+        {
             match reward {
                 // The copied rung's chest and fixed loot; never its Blades piece
                 // or a new-arena Gem row (rungs 2050-2400 carry neither).
@@ -1062,6 +1085,7 @@ pub fn promotion_rewards_with_track(
                     chests.push((trophy_track::GIFT_STEP_CHEST_RARITY, character_level));
                     town_gift_thresholds.push(threshold);
                 }
+                StepReward::MilestoneOnly => town_gift_thresholds.push(threshold),
             }
         }
     }
