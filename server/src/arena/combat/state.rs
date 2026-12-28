@@ -1851,6 +1851,9 @@ pub struct BotAiState {
     /// first, so the bot can decide on the state `MatchCombat::bot_fairplay_lag`
     /// ago ([`crate::arena::combat::input_delay`]). Empty when not in use.
     pub seen: std::collections::VecDeque<(Instant, BotOpponentSnapshot)>,
+    /// Strength tier from the human's cups at match start (tracker #842). `None`
+    /// until the bot loop first sees its opponent; read as tier 0 until then.
+    pub strength: Option<super::bot_strength::BotStrength>,
 }
 
 impl Default for BotAiState {
@@ -1863,6 +1866,7 @@ impl Default for BotAiState {
             last_sampled_target_state: None,
             pending_swing_factor: 1.0,
             seen: std::collections::VecDeque::new(),
+            strength: None,
         }
     }
 }
