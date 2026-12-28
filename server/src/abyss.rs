@@ -366,7 +366,6 @@ pub async fn start_abyss(
                 killed_enemies: Default::default(),
                 collected_enemy_loot: Default::default(),
                 granted_future_rewards: Default::default(),
-                artifact_milestones: Default::default(),
                 client_epl_reported,
                 enemy_status: Default::default(),
             };
@@ -710,7 +709,11 @@ pub async fn update_abyss(
                     &mut entry.inventory.0,
                     &mut tracker,
                 )?;
+                let floors_before = floors_from_100_completed(run);
                 apply_actions(&app_state.static_data.abyss, run, &body.actions);
+                // The artifact chance counts floors per character, over all runs.
+                entry.server_state.0.abyss_floors_from_100 +=
+                    floors_from_100_completed(run).saturating_sub(floors_before);
 
                 // Pay every gauge rung the score now reaches, BEFORE the next rung
                 // is advertised below — retail moves `abyssFutureRewards` on in the
@@ -730,7 +733,13 @@ pub async fn update_abyss(
                     &crafting_held,
                     &entry.server_state.0.deferred_gift_gear,
                 );
-                let won = roll_abyss_artifacts(run, u64::from(entry.character.0.level), &held);
+                let won = roll_abyss_artifacts(
+                    generate_seed(character_id),
+                    entry.server_state.0.abyss_floors_from_100,
+                    &mut entry.server_state.0.abyss_artifact_rolls,
+                    u64::from(entry.character.0.level),
+                    &held,
+                );
                 let artifacts = pay_abyss_artifacts(
                     &won,
                     &mut entry.wallet.0,
@@ -2061,12 +2070,11 @@ fn grant_reached_rungs(
 
 // ── HauDrauf's artifact chance (moderator board item 30, from #724) ──────────
 
-/// Floors ABOVE this one count toward the artifact chance: "applies from Abyss
-/// floor 100". Floor 100 itself does not count, so a run that climbs past it rolls
-/// on completing 110, 120, 130, …
-const ARTIFACT_CHANCE_ABOVE_FLOOR: u32 = 100;
-/// One roll per this many completed floors above [`ARTIFACT_CHANCE_ABOVE_FLOOR`].
-const ARTIFACT_CHANCE_EVERY: u32 = 10;
+/// Floors at or above this one count toward the artifact chance: "applies from
+/// Abyss floor 100".
+const ARTIFACT_CHANCE_FROM_FLOOR: u32 = 100;
+/// One roll per this many counted floors.
+const ARTIFACT_CHANCE_EVERY: u64 = 10;
 /// The chance of each roll, in percent.
 const ARTIFACT_CHANCE_PERCENT: u64 = 30;
 /// The pool is "artifacts you can no longer get from level 45": never smaller
@@ -2076,19 +2084,22 @@ const ARTIFACT_CHANCE_POOL_MIN_LEVEL: u64 = 45;
 /// full; [`gift_capacity::DEFERRED_GEAR_GIFT_ID`] pays it out once there is room.
 const ABYSS_ARTIFACT_GIFT_ID: Uuid = Uuid::from_u128(0xab133a47_1fac_4c30_9e1d_000000000030);
 
-/// How many floors above floor 100 this run has completed.
-fn artifact_floors_completed(run: &AbyssRun) -> u32 {
+/// How many of this run's slices at or above floor 100 are completed. The
+/// handler takes it before and after a body's actions: the difference is the
+/// floors that body completed. A slice completes once, so a replayed completion
+/// of a slice that is already completed adds nothing.
+fn floors_from_100_completed(run: &AbyssRun) -> u64 {
     run.slices
         .iter()
-        .filter(|s| s.completed && s.floor_index > ARTIFACT_CHANCE_ABOVE_FLOOR)
-        .count() as u32
+        .filter(|s| s.completed && s.floor_index >= ARTIFACT_CHANCE_FROM_FLOOR)
+        .count() as u64
 }
 
-/// The draw for one milestone of one run: a function of the run seed and the
-/// milestone alone, so a replay or a resumed request draws the same number.
-fn artifact_roll(seed: i64, milestone: u32) -> u64 {
-    let mut z = (seed as u64)
-        ^ u64::from(milestone).wrapping_mul(0xA24B_AED4_963E_E407)
+/// The draw for one milestone of one character: a function of the character's
+/// seed and the milestone alone, so a replay or a retry draws the same number.
+fn artifact_roll(character_seed: i64, milestone: u64) -> u64 {
+    let mut z = (character_seed as u64)
+        ^ milestone.wrapping_mul(0xA24B_AED4_963E_E407)
         ^ 0xA87F_0AC7_0030_0724;
     for _ in 0..2 {
         z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -2099,52 +2110,57 @@ fn artifact_roll(seed: i64, milestone: u32) -> u64 {
     z
 }
 
-/// HauDrauf's rule (board item 30, 21 Dec, from Arwald's #724): after every 10
-/// floors completed above floor 100, a 30 % chance of a random artifact a
-/// character of this level can no longer find in a chest.
+/// HauDrauf's rule (board item 30, 21 Dec, from Arwald's #724; counting
+/// confirmed on the board afterwards): every 10 Abyss floors at or above floor
+/// 100 a character completes, over ALL its runs, give one 30 % roll for a random
+/// artifact a character of this level can no longer find in a chest.
 ///
-/// The milestones are counted within the run (10, 20, … completed floors above
-/// 100), not off the floor number, so a run resumed at 149 rolls first on its
-/// 10th floor (158), not on 150 two floors in — otherwise starting at 149 and
-/// ending after two floors would be a 30 % roll per two floors.
+/// The count is per character, not per run, because the Abyss menu stops at
+/// floor 149: players replay 149 run after run, so ten single-floor runs at 149
+/// are ten floors and one roll (610 completions, 61 rolls).
 ///
-/// Every milestone is recorded in `run.artifact_milestones` before it is rolled,
-/// and the roll is [`artifact_roll`]`(seed, milestone)`, so a replayed `/update`
-/// neither rolls again nor pays twice. The artifact is drawn uniformly from the
-/// pool minus what the character holds (`held`: backpack, loadout, smithy and
-/// deferred gear) — artifacts are unique (#705). When the character already holds
-/// every artifact of the pool, the roll pays nothing.
+/// `floors` is the character's count ([`ServerState::abyss_floors_from_100`]),
+/// `rolled` how many milestones have been rolled; each milestone is counted in
+/// `rolled` before it is drawn with [`artifact_roll`]`(character seed,
+/// milestone)`, so a replayed `/update` neither rolls again nor turns a miss
+/// into a hit. The artifact is drawn uniformly from the pool minus what the
+/// character holds (`held`: backpack, loadout, smithy, deferred gear) —
+/// artifacts are unique (#705). If every artifact of the pool is held, the roll
+/// pays nothing.
 ///
 /// Returns the artifact templates won.
+///
+/// [`ServerState::abyss_floors_from_100`]: blades_lib::server_state::ServerState::abyss_floors_from_100
 fn roll_abyss_artifacts(
-    run: &mut AbyssRun,
+    character_seed: i64,
+    floors: u64,
+    rolled: &mut u64,
     character_level: u64,
     held: &HashSet<Uuid>,
 ) -> Vec<Uuid> {
-    let reached = artifact_floors_completed(run) / ARTIFACT_CHANCE_EVERY * ARTIFACT_CHANCE_EVERY;
+    let reached = floors / ARTIFACT_CHANCE_EVERY;
     let mut won = Vec::new();
-    let mut milestone = ARTIFACT_CHANCE_EVERY;
-    while milestone <= reached {
-        if run.artifact_milestones.insert(milestone) {
-            let roll = artifact_roll(run.seed, milestone);
-            if roll % 100 < ARTIFACT_CHANCE_PERCENT {
-                let pool: Vec<Uuid> = blades_lib::features::store_bundles::artifacts_retired_below(
-                    character_level.max(ARTIFACT_CHANCE_POOL_MIN_LEVEL),
-                )
-                .into_iter()
-                .filter(|t| !held.contains(t) && !won.contains(t))
-                .collect();
-                if pool.is_empty() {
-                    log::info!(
-                        "abyss: artifact chance hit at milestone {milestone}, but every artifact of the pool is held"
-                    );
-                } else {
-                    let pick = (roll / 100) % pool.len() as u64;
-                    won.push(pool[pick as usize]);
-                }
-            }
+    while *rolled < reached {
+        *rolled += 1;
+        let milestone = *rolled;
+        let roll = artifact_roll(character_seed, milestone);
+        if roll % 100 >= ARTIFACT_CHANCE_PERCENT {
+            continue;
         }
-        milestone += ARTIFACT_CHANCE_EVERY;
+        let pool: Vec<Uuid> = blades_lib::features::store_bundles::artifacts_retired_below(
+            character_level.max(ARTIFACT_CHANCE_POOL_MIN_LEVEL),
+        )
+        .into_iter()
+        .filter(|t| !held.contains(t) && !won.contains(t))
+        .collect();
+        if pool.is_empty() {
+            log::info!(
+                "abyss: artifact chance hit at milestone {milestone}, but every artifact of the pool is held"
+            );
+        } else {
+            let pick = (roll / 100) % pool.len() as u64;
+            won.push(pool[pick as usize]);
+        }
     }
     won
 }
@@ -2994,7 +3010,6 @@ mod tests {
             killed_enemies: Default::default(),
             collected_enemy_loot: Default::default(),
             granted_future_rewards: Default::default(),
-            artifact_milestones: Default::default(),
             client_epl_reported: false,
             enemy_status: Default::default(),
         }
@@ -8021,7 +8036,6 @@ mod retail_shape_tests {
             killed_enemies: Default::default(),
             collected_enemy_loot: Default::default(),
             granted_future_rewards: Default::default(),
-            artifact_milestones: Default::default(),
             client_epl_reported: false,
             enemy_status: Default::default(),
         }
@@ -8852,8 +8866,10 @@ mod retail_shape_tests {
 
 #[cfg(test)]
 mod artifact_chance_tests {
-    //! HauDrauf's artifact chance (moderator board item 30, from #724).
+    //! HauDrauf's artifact chance (moderator board item 30, from #724): every 10
+    //! Abyss floors at or above 100 a character completes, over all runs.
     use super::*;
+    use blades_lib::features::gift_capacity::DeferredGiftGear;
     use blades_lib::features::store_bundles::artifacts_retired_below;
     use blades_lib::static_data::AbyssStaticData;
     use serde_json::json;
@@ -8871,14 +8887,14 @@ mod artifact_chance_tests {
         initial_player_level(&pools, 100)
     }
 
-    fn started(statics: &AbyssStaticData, start: u32, seed: i64) -> AbyssRun {
+    fn started(statics: &AbyssStaticData, start: u32, run_seed: i64) -> AbyssRun {
         let ipl = level_100_ipl();
         AbyssRun {
-            slices: build_run_slices(statics, seed, start, ipl, &ALL_QUESTS),
+            slices: build_run_slices(statics, run_seed, start, ipl, &ALL_QUESTS),
             revive_count: 0,
             initial_player_level: ipl,
             character_level: 100,
-            seed,
+            seed: run_seed,
             score: 0.0,
             algorithm_version: 1,
             version: 1,
@@ -8886,38 +8902,28 @@ mod artifact_chance_tests {
             killed_enemies: Default::default(),
             collected_enemy_loot: Default::default(),
             granted_future_rewards: Default::default(),
-            artifact_milestones: Default::default(),
             client_epl_reported: false,
             enemy_status: Default::default(),
         }
     }
 
-    fn complete_floor(statics: &AbyssStaticData, run: &mut AbyssRun) {
-        let body: Vec<AbyssUpdateAction> =
-            serde_json::from_value(json!([{"type": "abyss_slice_completed", "time": 1}])).unwrap();
-        apply_actions(statics, run, &body);
-    }
-
-    fn last_completed_floor(run: &AbyssRun) -> u32 {
-        run.slices
-            .iter()
-            .filter(|s| s.completed)
-            .last()
-            .unwrap()
-            .floor_index
-    }
-
+    /// A character: its economy plus the server-state counters the rule keeps.
+    #[derive(Clone)]
     struct Player {
+        seed: i64,
         wallet: CompleteWallet,
         inventory: CompleteInventory,
         character: blades_lib::user_data::CompleteCharacter,
-        deferred: Vec<blades_lib::features::gift_capacity::DeferredGiftGear>,
+        deferred: Vec<DeferredGiftGear>,
+        floors: u64,
+        rolled: u64,
     }
 
-    fn player(level: u32) -> Player {
+    fn player(seed: i64, level: u32) -> Player {
         let mut character = blades_lib::user_data::CompleteCharacter::default();
         character.level = level as _;
         Player {
+            seed,
             wallet: CompleteWallet::default(),
             inventory: CompleteInventory {
                 backpack: Default::default(),
@@ -8929,16 +8935,34 @@ mod artifact_chance_tests {
             },
             character,
             deferred: Vec::new(),
+            floors: 0,
+            rolled: 0,
         }
     }
 
     /// Outside the New Year window: a level-0 backpack holds 40, 95 % is 38.
     const NOT_NEW_YEAR: i64 = 1_700_000_000;
 
-    /// One `/update`'s artifact step, as the handler runs it.
-    fn roll_and_pay(run: &mut AbyssRun, p: &mut Player) -> (Vec<Uuid>, RewardGrant) {
+    /// One `/update` carrying one `abyss_slice_completed`, through the artifact
+    /// step, in the handler's order. Returns what was won and what landed.
+    fn complete_floor(
+        statics: &AbyssStaticData,
+        run: &mut AbyssRun,
+        p: &mut Player,
+    ) -> (Vec<Uuid>, RewardGrant) {
+        let body: Vec<AbyssUpdateAction> =
+            serde_json::from_value(json!([{"type": "abyss_slice_completed", "time": 1}])).unwrap();
+        let before = floors_from_100_completed(run);
+        apply_actions(statics, run, &body);
+        p.floors += floors_from_100_completed(run).saturating_sub(before);
         let held = artifact_chance_held(&p.inventory, &HashSet::new(), &p.deferred);
-        let won = roll_abyss_artifacts(run, u64::from(p.character.level), &held);
+        let won = roll_abyss_artifacts(
+            p.seed,
+            p.floors,
+            &mut p.rolled,
+            u64::from(p.character.level),
+            &held,
+        );
         let mut tracker = InventoryChangeTracker::default();
         let paid = pay_abyss_artifacts(
             &won,
@@ -8952,33 +8976,48 @@ mod artifact_chance_tests {
         (won, paid)
     }
 
-    /// A seed whose first milestone (10) hits, found by search — the control that
-    /// the hit tests below are not vacuous.
+    fn last_completed_floor(run: &AbyssRun) -> u32 {
+        run.slices
+            .iter()
+            .filter(|s| s.completed)
+            .last()
+            .unwrap()
+            .floor_index
+    }
+
+    /// A one-floor run at 149: the "replay floor 149" pattern.
+    fn single_floor_run(statics: &AbyssStaticData, run_seed: i64) -> AbyssRun {
+        let mut run = started(statics, 149, run_seed);
+        run.slices.truncate(1);
+        run
+    }
+
+    /// A character seed whose first milestone hits (found by search, so the hit
+    /// tests below are not vacuous), and one whose first milestone misses.
     fn seed_hitting_first_milestone() -> i64 {
         (1..10_000i64)
-            .find(|&s| artifact_roll(s, 10) % 100 < ARTIFACT_CHANCE_PERCENT)
+            .find(|&s| artifact_roll(s, 1) % 100 < ARTIFACT_CHANCE_PERCENT)
             .unwrap()
     }
 
     fn seed_missing_first_milestone() -> i64 {
         (1..10_000i64)
-            .find(|&s| artifact_roll(s, 10) % 100 >= ARTIFACT_CHANCE_PERCENT)
+            .find(|&s| artifact_roll(s, 1) % 100 >= ARTIFACT_CHANCE_PERCENT)
             .unwrap()
     }
 
-    /// A run climbing from below 100: floor 100 itself does not count; the first
-    /// roll is on completing floor 110, the next on 120.
+    /// Floor 100 counts ("at or above 100"): a run from 90 rolls on completing
+    /// 109 (its 10th floor from 100) and 119; floors below 100 count nothing.
     #[test]
-    fn a_run_from_below_100_rolls_on_110_and_120_not_on_100() {
+    fn a_run_from_90_counts_from_floor_100() {
         let statics = static_abyss();
-        let mut run = started(&statics, 90, seed_hitting_first_milestone());
-        let mut p = player(100);
+        let mut run = started(&statics, 90, 7);
+        let mut p = player(seed_hitting_first_milestone(), 100);
         let mut rolled_on = Vec::new();
         for _ in 0..40 {
-            complete_floor(&statics, &mut run);
-            let before = run.artifact_milestones.len();
-            roll_and_pay(&mut run, &mut p);
-            if run.artifact_milestones.len() > before {
+            let before = p.rolled;
+            complete_floor(&statics, &mut run, &mut p);
+            if p.rolled > before {
                 rolled_on.push(last_completed_floor(&run));
             }
         }
@@ -8987,125 +9026,135 @@ mod artifact_chance_tests {
             129,
             "control: the run passed 100"
         );
-        assert_eq!(rolled_on, vec![110, 120]);
+        assert_eq!(p.floors, 30);
+        assert_eq!(rolled_on, vec![109, 119, 129]);
     }
 
-    /// The deep-floor population (memory: L100 runs start at ~149): a run from 149
-    /// rolls on its own 10th floor (158), not on 150 two floors in, and keeps
-    /// rolling every 10 floors past the top of the floor table.
+    /// The count carries over between runs: 6 floors in one run from 149 and 4
+    /// in the next make the first roll, on the second run's 4th floor.
     #[test]
-    fn a_level_100_run_from_149_rolls_every_10_of_its_own_floors() {
+    fn the_count_is_cumulative_across_runs() {
         let statics = static_abyss();
-        let mut run = started(&statics, 149, seed_hitting_first_milestone());
-        let mut p = player(100);
-        let mut rolled_on = Vec::new();
-        let mut won_total = Vec::new();
-        for _ in 0..42 {
-            complete_floor(&statics, &mut run);
-            let before = run.artifact_milestones.len();
-            let (won, _) = roll_and_pay(&mut run, &mut p);
-            won_total.extend(won);
-            if run.artifact_milestones.len() > before {
-                rolled_on.push(last_completed_floor(&run));
+        let mut p = player(seed_hitting_first_milestone(), 100);
+        let mut first = started(&statics, 149, 11);
+        for _ in 0..6 {
+            let (won, _) = complete_floor(&statics, &mut first, &mut p);
+            assert!(won.is_empty());
+        }
+        assert_eq!((p.floors, p.rolled), (6, 0));
+        // `/end`, then a new run: the character's counter stays.
+        let mut second = started(&statics, 149, 12);
+        for n in 1..=4 {
+            let (won, paid) = complete_floor(&statics, &mut second, &mut p);
+            if n < 4 {
+                assert!(won.is_empty());
+            } else {
+                assert_eq!(
+                    won.len(),
+                    1,
+                    "the 10th floor overall rolls (and this seed hits)"
+                );
+                assert_eq!(paid.items.len(), 1);
+                assert!(artifacts_retired_below(100).contains(&won[0]));
+                assert!(p.inventory.item_templates().contains(&won[0]));
             }
         }
-        assert_eq!(rolled_on, vec![158, 168, 178, 188]);
-        // The seed hits milestone 10: floor 158 paid an artifact of the level-100 pool.
-        assert!(!won_total.is_empty());
-        let pool = artifacts_retired_below(100);
-        assert!(won_total.iter().all(|t| pool.contains(t)));
-        // Into the backpack, once each, never a duplicate.
-        let held = p.inventory.item_templates();
-        for t in &won_total {
-            assert!(held.contains(t));
+        assert_eq!((p.floors, p.rolled), (10, 1));
+    }
+
+    /// Board item 30's case: replaying floor 149. Ten single-floor runs roll
+    /// once, on the tenth; 610 completions are 61 rolls.
+    #[test]
+    fn ten_single_floor_runs_at_149_roll_once_and_610_roll_61_times() {
+        let statics = static_abyss();
+        let mut p = player(seed_hitting_first_milestone(), 100);
+        for i in 0..10 {
+            let mut run = single_floor_run(&statics, i);
+            let before = p.rolled;
+            let (won, _) = complete_floor(&statics, &mut run, &mut p);
+            assert_eq!(p.rolled - before, u64::from(i == 9));
+            assert_eq!(won.len(), usize::from(i == 9));
         }
+        assert_eq!((p.floors, p.rolled), (10, 1));
+
+        let mut q = player(424_242, 100);
+        let mut won_total = Vec::new();
+        for i in 0..610 {
+            let mut run = single_floor_run(&statics, i);
+            won_total.extend(complete_floor(&statics, &mut run, &mut q).0);
+        }
+        assert_eq!((q.floors, q.rolled), (610, 61));
+        // ~18 hits expected over 61 rolls; at most the 16 of the pool land, once each.
+        assert!(!won_total.is_empty() && won_total.len() <= 16);
         let unique: HashSet<_> = won_total.iter().collect();
         assert_eq!(unique.len(), won_total.len());
     }
 
-    /// Floors 149 → 150 (the brief's deep case): completing floor 150 two floors
-    /// into a resumed run rolls nothing.
+    /// A replayed floor completion is not counted twice: the slice is already
+    /// completed. Replaying the artifact step on the saved state pays nothing,
+    /// and a retry from the pre-request state draws the same artifact; a miss
+    /// stays a miss.
     #[test]
-    fn floor_150_two_floors_into_a_run_from_149_rolls_nothing() {
+    fn a_replayed_completion_counts_once_pays_once_and_cannot_reroll() {
         let statics = static_abyss();
-        let mut run = started(&statics, 149, seed_hitting_first_milestone());
-        let mut p = player(100);
-        complete_floor(&statics, &mut run);
-        complete_floor(&statics, &mut run);
-        assert_eq!(last_completed_floor(&run), 150);
-        let (won, paid) = roll_and_pay(&mut run, &mut p);
-        assert!(won.is_empty() && paid.items.is_empty());
-        assert!(run.artifact_milestones.is_empty());
-    }
+        let mut p = player(seed_hitting_first_milestone(), 100);
+        p.floors = 9;
+        let mut run = single_floor_run(&statics, 1);
+        let saved = (run.clone(), p.clone());
 
-    /// A replayed `/update` (the same request applied to the run again, or the
-    /// artifact step running on a later update) pays the milestone once; and the
-    /// draw is a function of seed and milestone, so a retry from the saved state
-    /// cannot turn a miss into a hit.
-    #[test]
-    fn a_replayed_floor_completion_pays_once_and_cannot_reroll() {
-        let statics = static_abyss();
-        let mut run = started(&statics, 101, seed_hitting_first_milestone());
-        let mut p = player(100);
-        for _ in 0..10 {
-            complete_floor(&statics, &mut run);
-        }
-        assert_eq!(last_completed_floor(&run), 110);
-        let saved_run = run.clone();
-        let (won, paid) = roll_and_pay(&mut run, &mut p);
-        assert_eq!(won.len(), 1);
-        assert_eq!(paid.items.len(), 1);
+        let (won, paid) = complete_floor(&statics, &mut run, &mut p);
+        assert_eq!((p.floors, p.rolled), (10, 1));
+        assert_eq!((won.len(), paid.items.len()), (1, 1));
         let backpack = p.inventory.backpack.items.0.len();
-        // Replay on the persisted state: nothing.
-        let (again, paid_again) = roll_and_pay(&mut run, &mut p);
+
+        // The client re-sends the same completion: nothing counted, nothing paid.
+        let (again, paid_again) = complete_floor(&statics, &mut run, &mut p);
+        assert_eq!((p.floors, p.rolled), (10, 1));
         assert!(again.is_empty() && paid_again.items.is_empty());
         assert_eq!(p.inventory.backpack.items.0.len(), backpack);
-        // A retry from the pre-request state draws the same artifact.
-        let mut retry = saved_run.clone();
-        let (retried, _) = roll_and_pay(&mut retry, &mut player(100));
-        assert_eq!(retried, won);
+
+        // A retry of the whole request from the saved state: the same artifact.
+        let (mut retry_run, mut retry_p) = saved;
+        assert_eq!(
+            complete_floor(&statics, &mut retry_run, &mut retry_p).0,
+            won
+        );
 
         // A miss stays a miss on every retry.
-        let mut miss = started(&statics, 101, seed_missing_first_milestone());
-        for _ in 0..10 {
-            complete_floor(&statics, &mut miss);
-        }
+        let mut m = player(seed_missing_first_milestone(), 100);
+        m.floors = 9;
         for _ in 0..3 {
-            let mut attempt = miss.clone();
-            let (w, _) = roll_and_pay(&mut attempt, &mut player(100));
-            assert!(w.is_empty());
-            assert!(attempt.artifact_milestones.contains(&10));
+            let (mut r, mut mp) = (single_floor_run(&statics, 1), m.clone());
+            assert!(complete_floor(&statics, &mut r, &mut mp).0.is_empty());
+            assert_eq!(mp.rolled, 1);
         }
     }
 
-    /// Artifacts are unique (#705): a held artifact is never drawn; when every
-    /// artifact of the pool is held, a hit pays nothing.
+    /// Artifacts are unique (#705): a held one is never drawn; when the whole
+    /// pool is held — owed deferred gear included — a hit pays nothing, and the
+    /// milestone is spent.
     #[test]
     fn held_artifacts_are_skipped_and_a_full_collection_pays_nothing() {
         let pool = artifacts_retired_below(100);
         let seed = seed_hitting_first_milestone();
-        let statics = static_abyss();
-        let mut base = started(&statics, 101, seed);
-        for _ in 0..10 {
-            complete_floor(&statics, &mut base);
-        }
-        // All but one held: the hit pays exactly the one missing.
         let missing = pool[5];
         let held: HashSet<Uuid> = pool.iter().copied().filter(|t| *t != missing).collect();
+        let mut rolled = 0;
         assert_eq!(
-            roll_abyss_artifacts(&mut base.clone(), 100, &held),
+            roll_abyss_artifacts(seed, 10, &mut rolled, 100, &held),
             vec![missing]
         );
-        // All held: nothing, and the milestone is spent.
+
         let all: HashSet<Uuid> = pool.iter().copied().collect();
-        let mut run = base.clone();
-        assert!(roll_abyss_artifacts(&mut run, 100, &all).is_empty());
-        assert!(run.artifact_milestones.contains(&10));
-        // Owed as deferred gear counts as held.
-        let mut p = player(100);
-        p.deferred = all
+        let mut rolled = 0;
+        assert!(roll_abyss_artifacts(seed, 10, &mut rolled, 100, &all).is_empty());
+        assert_eq!(rolled, 1);
+
+        let mut p = player(seed, 100);
+        p.floors = 9;
+        p.deferred = pool
             .iter()
-            .map(|t| blades_lib::features::gift_capacity::DeferredGiftGear {
+            .map(|t| DeferredGiftGear {
                 gift_id: ABYSS_ARTIFACT_GIFT_ID,
                 item_template_id: *t,
                 quantity: 1,
@@ -9114,23 +9163,22 @@ mod artifact_chance_tests {
                 payable_from_secs: 0,
             })
             .collect();
-        let (won, _) = roll_and_pay(&mut base.clone(), &mut p);
-        assert!(won.is_empty());
+        let statics = static_abyss();
+        assert!(
+            complete_floor(&statics, &mut single_floor_run(&statics, 1), &mut p)
+                .0
+                .is_empty()
+        );
     }
 
-    /// The pool follows the rule's "from level 45": at 45-49 the 13 of tiers 2-6,
-    /// from 50 the 16 of #724; a character below 45 draws from the level-45 list.
+    /// The pool follows the rule's "from level 45": below 50 the 13 of tiers 2-6.
     #[test]
-    fn the_pool_is_the_level_45_list_and_grows_to_16_from_50() {
+    fn below_level_50_the_pool_is_the_level_45_list() {
         let seed = seed_hitting_first_milestone();
-        let statics = static_abyss();
-        let mut base = started(&statics, 101, seed);
-        for _ in 0..10 {
-            complete_floor(&statics, &mut base);
-        }
         let at_45 = artifacts_retired_below(45);
         for level in [20u64, 45, 49] {
-            let won = roll_abyss_artifacts(&mut base.clone(), level, &HashSet::new());
+            let mut rolled = 0;
+            let won = roll_abyss_artifacts(seed, 10, &mut rolled, level, &HashSet::new());
             assert_eq!(won.len(), 1);
             assert!(at_45.contains(&won[0]), "level {level}");
         }
@@ -9141,11 +9189,8 @@ mod artifact_chance_tests {
     #[test]
     fn a_full_backpack_defers_the_artifact() {
         let statics = static_abyss();
-        let mut run = started(&statics, 101, seed_hitting_first_milestone());
-        for _ in 0..10 {
-            complete_floor(&statics, &mut run);
-        }
-        let mut p = player(100);
+        let mut p = player(seed_hitting_first_milestone(), 100);
+        p.floors = 9;
         let filler = blades_lib::features::store_bundles::artifact_reward_item(
             artifacts_retired_below(100)[0],
         )
@@ -9155,7 +9200,7 @@ mod artifact_chance_tests {
             item.item_template_id = Uuid::new_v4();
             p.inventory.backpack.items.0.insert(Uuid::new_v4(), item);
         }
-        let (won, paid) = roll_and_pay(&mut run, &mut p);
+        let (won, paid) = complete_floor(&statics, &mut single_floor_run(&statics, 1), &mut p);
         assert_eq!(won.len(), 1);
         assert!(paid.items.is_empty());
         assert_eq!(p.inventory.backpack.items.0.len(), 38);
@@ -9165,14 +9210,14 @@ mod artifact_chance_tests {
         assert!(merge_reward_items(None, paid).is_none());
     }
 
-    /// 30 %: the hit rate over many runs' milestones.
+    /// 30 %: the hit rate over many characters' milestones.
     #[test]
     fn the_chance_is_30_percent() {
-        let n = 20_000u32;
+        let n = 20_000u64;
         let hits = (0..n)
-            .filter(|i| artifact_roll(i64::from(*i) * 7919, 10 + 10 * (i % 15)) % 100 < 30)
+            .filter(|i| artifact_roll(*i as i64 * 7919, 1 + i % 61) % 100 < 30)
             .count() as f64;
-        let rate = hits / f64::from(n);
+        let rate = hits / n as f64;
         assert!((0.28..0.32).contains(&rate), "rate {rate}");
     }
 
