@@ -492,17 +492,28 @@ async fn start_craft(
     // The enchant roll's log line (tracker #415), emitted once the job is written.
     let mut enchant_roll_log: Option<String> = None;
 
+    // The recipe a temper is priced and timed by. Normally the one the client named;
+    // for an item clone (report #942) the client names the clone's own Tempering row,
+    // which only the asset pack knows, so the temper is priced and timed by its base's.
+    let mut timed_recipe_id = recipe_id;
+
     let (results, crafting_type_id, duration_ms) = if let Some(item_id) = item_id {
         // ── temper / enchant: modify an existing backpack item ──
         let existing = remove_backpack_item(&mut entry.inventory.0, item_id, &mut tracker)
             .map_err(BladeApiError::from_economy)?;
+        if tempering_level > 0 {
+            timed_recipe_id = blades_lib::features::tempering_inputs::resolve_for_item(
+                &recipe_id,
+                &existing.item_template_id,
+            );
+        }
         // A temper is PAID here, as retail charged it when the temper started: the
         // TemperingRecipe's inputs for the target level (gold + materials), all or
         // nothing. An unaffordable temper is refused with the economy 400 and nothing
         // changes (the handler's transaction rolls back the item's removal above).
         // Level 0 is an enchant and has no tempering row.
         if let Some(inputs) =
-            blades_lib::features::tempering_inputs::inputs_for(&recipe_id, tempering_level)
+            blades_lib::features::tempering_inputs::inputs_for(&timed_recipe_id, tempering_level)
         {
             pay_craft_inputs(
                 &inputs,
@@ -758,7 +769,7 @@ async fn start_craft(
     // Tracker #436: every craft runs at `TIMER_SCALE_PERCENT` of retail's duration.
     let completed_at_ms = now_ms()
         + blades_lib::economy::timer_scale::scale_ms(craft_duration_ms(
-            recipe_id,
+            timed_recipe_id,
             tempering_level,
             batch_size,
             duration_ms,
@@ -7339,6 +7350,89 @@ mod tests {
                     "tL {level}: {want} s, got {left} s"
                 );
             }
+        }
+
+        /// Report #942: the client tempers a Hero's item (an item clone) with the
+        /// clone's own Tempering row, a uid only the asset pack knows. The temper costs
+        /// and takes exactly what its retail base's does instead of nothing.
+        #[tokio::test]
+        async fn report_942_a_clone_temper_is_priced_and_timed_as_its_base() {
+            const HEROS_BLADE: &str = "81ad6e0a-19e6-5939-8f14-2e7068c45471";
+            const DRAGONBONE_LONGSWORD: &str = "c4e077d7-2a55-4b4d-a5b8-bcec9121d3d6";
+            let content: blades_lib::game_data::newblades_content::NewbladesContent =
+                serde_json::from_str(include_str!("../../deploy/static/newblades_content.json"))
+                    .unwrap();
+            blades_lib::game_data::newblades_content::install_clone_bases(content.clone_bases());
+            let base_recipe = blades_lib::features::tempering_inputs::recipe_id_for_template(
+                &uuid(DRAGONBONE_LONGSWORD),
+            )
+            .expect("the base has a retail tempering recipe");
+            let inputs = blades_lib::features::tempering_inputs::inputs_for(&base_recipe, 1)
+                .expect("level 1 inputs");
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, 0).await;
+            let mut row = stored(&mut conn, &s).await;
+            row.inventory.0.backpack.items.0.insert(
+                s.item_id,
+                Item {
+                    item_template_id: uuid(HEROS_BLADE),
+                    tempering_level: 0,
+                    durability: 243.75,
+                    grade: None,
+                    arcane_tier: Some(2),
+                    properties: ItemPropertiesAll::default(),
+                },
+            );
+            for (t, n) in &inputs {
+                if *t == GOLD {
+                    row.wallet.0.credit(*t, *n);
+                } else {
+                    row.inventory.0.backpack.stackable_items.add(*t, *n);
+                }
+            }
+            write_back(&mut conn, row).await.unwrap();
+            let before = stored(&mut conn, &s).await;
+            assert!(gold_of(&before) > 0);
+
+            // The Hero's Blade's pack-added TemperingRecipe row (custom_gear.py uid).
+            let clone_recipe = uuid("3c97eaf5-ed2e-5613-b525-fc462a6d0aec");
+            let mut req = request(s.item_id, 1);
+            req.recipe_id = clone_recipe;
+            let started = start_craft(
+                &mut conn,
+                &sd,
+                rd,
+                deploy_items(),
+                s.user_id,
+                s.character_id,
+                req,
+            )
+            .await
+            .expect("an affordable clone temper starts");
+            let after = stored(&mut conn, &s).await;
+            assert_eq!(gold_of(&after), 0, "charged the base's level-1 gold");
+            for (t, _) in &inputs {
+                if *t != GOLD {
+                    assert_eq!(
+                        after.inventory.0.backpack.stackable_items.count(*t),
+                        0,
+                        "{t}"
+                    );
+                }
+            }
+            let job = &after.server_state.0.craft_jobs[0];
+            assert_eq!(
+                job.recipe_id, clone_recipe,
+                "the job keeps the client's recipe id"
+            );
+            assert_eq!(job.results["items"][0]["itemTemplateId"], HEROS_BLADE);
+            assert_eq!(job.results["items"][0]["temperingLevel"], 1);
+            assert!(
+                seconds_left(&started.craft) > 0,
+                "timed like the base, not instant"
+            );
         }
 
         /// Tracker report #366. Stalhrim Boots (tier 8, the armour the client offers a
