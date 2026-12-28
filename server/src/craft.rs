@@ -7396,8 +7396,8 @@ mod tests {
             let before = stored(&mut conn, &s).await;
             assert!(gold_of(&before) > 0);
 
-            // The Hero's Blade's pack-added TemperingRecipe row (custom_gear.py uid).
-            let clone_recipe = uuid("3c97eaf5-ed2e-5613-b525-fc462a6d0aec");
+            // The Hero's Blade's pack-added TemperingRecipe row (clone_recipes.py uid).
+            let clone_recipe = uuid("6f0f59bb-db72-5028-8b6d-81f78b621310");
             let mut req = request(s.item_id, 1);
             req.recipe_id = clone_recipe;
             let started = start_craft(

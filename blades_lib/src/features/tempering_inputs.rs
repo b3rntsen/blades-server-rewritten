@@ -173,8 +173,8 @@ mod tests {
         const HEROS_BLADE: &str = "81ad6e0a-19e6-5939-8f14-2e7068c45471";
         let base_recipe = recipe_id_for_template(&u(DRAGONBONE_LONGSWORD)).unwrap();
         assert_eq!(recipe_id_for_template(&u(HEROS_BLADE)), Some(base_recipe));
-        // The Hero's Blade's pack-added TemperingRecipe row (custom_gear.py uid).
-        let clone_recipe = u("3c97eaf5-ed2e-5613-b525-fc462a6d0aec");
+        // The Hero's Blade's pack-added TemperingRecipe row (clone_recipes.py uid).
+        let clone_recipe = u("6f0f59bb-db72-5028-8b6d-81f78b621310");
         assert_eq!(inputs_for(&clone_recipe, 3), None);
         let resolved = resolve_for_item(&clone_recipe, &u(HEROS_BLADE));
         assert_eq!(resolved, base_recipe);

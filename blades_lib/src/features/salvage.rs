@@ -240,8 +240,8 @@ mod tests {
         let clone = recipe_for_item(&u(HEROS_KNIFE)).expect("clone resolves to its base");
         assert!(std::ptr::eq(base, clone));
         let item = |template: &str| SalvagedItem {
-            // The Hero's Knife's pack-added SalvagingRecipe row (custom_gear.py uid).
-            recipe_id: u("f190becd-2005-5385-9e8b-43b73e2c3abe"),
+            // The Hero's Knife's pack-added SalvagingRecipe row (clone_recipes.py uid).
+            recipe_id: u("4d68a6d3-8524-5b9c-9dad-0b0cd065df22"),
             item_template_id: u(template),
             tempering_level: 4,
         };
