@@ -619,20 +619,20 @@ pub enum StatusEffectType {
 pub const BLOCK_OPTIMAL_TIME_SECS: f32 = 2.0;
 
 /// Cooldown (seconds) after dropping the block before a new OPTIMAL window can
-/// begin. Re-raising within this window starts as LATE, not OPTIMAL.
+/// begin. Re-raising within this window starts as LATE (low) for the guard's whole
+/// life, even when the hit lands after the cooldown has run out.
 ///
-/// **Phase 3.5:** this is `PlayerCombatParameters.postOptimalBlockResetTime`
-/// (**1.4 s**), replacing the dump's `OPTIMAL_BLOCK_RECOVERY_TIME = 0.8 s`. The
-/// shipped player-combat asset is the authority for a *player* re-raising a guard;
-/// `PvpDefaultSettings` 0.8 was a server-cheat default.
-/// **PvP, not PvE.** This was `PlayerCombatParameters.postOptimalBlockResetTime`
-/// (1.4 s), with a comment arguing that `PvpDefaultSettings`' 0.8 s "was a
-/// server-cheat default". That was a considered choice, but it is inconsistent with
-/// what this module already does: `ARENA_HEALTH_MULTIPLIER` IS
-/// `PvpDefaultSettings.CHEAT_BASE_HEALTH_MULTIPLIER`, applied to every arena
-/// fighter. Taking that class's health value while refusing its block value is the
-/// position that needs defending. It is, by name and content, the PvP settings —
-/// and the arena is PvP.
+/// **0.8 s, settled for PvP (report #953).**
+/// `PvpPlayerActor$$get_PostOptimalBlockResetTime@0x1a32208` returns
+/// `PvpClientManager.OptimalBlockResetTime` whenever it is > 0, and
+/// `PvpClientManager$$Initialize@0x1adac7c` sets it to 0.8 (literal pool `0x31dc8a0`);
+/// `PlayerCombatParameters.postOptimalBlockResetTime` (1.4 s) is only the PvE base it
+/// overrides. Retail captures agree: across 2,957 re-raises in 43 Bethesda sessions,
+/// 340/340 under 0.8 s were latched low and 2,617/2,617 at or above it were allowed
+/// high (boundary between 0.7837 s and 0.80005 s), including 742 between 0.8 and
+/// 1.4 s. The cooldown is armed on every exit from Blocking
+/// (`PlayerBlockingState$$OnExit@0x1d72f24`), an attack press or a stagger included —
+/// see [`Fighter::drop_guard_forced`].
 pub const OPTIMAL_BLOCK_RECOVERY_SECS: f32 = PVP_OPTIMAL_BLOCK_RECOVERY_TIME;
 
 /// `PvpDefaultSettings.OPTIMAL_BLOCK_RECOVERY_TIME` (`dump.cs:427015`).
@@ -3230,10 +3230,34 @@ impl Fighter {
         // return the actor to Idle early.
         self.clear_scheduled_states();
         // A staggered fighter's guard drops and its combo chain breaks.
-        self.blocking_until = None;
-        self.block_raised_at = None;
+        self.drop_guard_forced(now);
         self.reset_combo();
         true
+    }
+
+    /// End a guard that something other than the player's own release took down — a
+    /// stagger, a paralysis, Reckless Fury — and arm the 0.8 s post-release cooldown
+    /// for it, as a release would.
+    ///
+    /// Retail arms the cooldown in `PlayerBlockingState$$OnExit@0x1d72f24` →
+    /// `Actor$$StartPostOptimalBlockCooldown@0x1c4eed8` on EVERY exit from the
+    /// Blocking state, whatever the next state is (in PvP
+    /// `ResetOptimalBlockOnLowBlock` is true, so not only after a consumed optimal
+    /// block). These paths change the actor state BEFORE they clear the window, so
+    /// [`Self::reconcile_block`] never saw a Blocking exit and never stamped
+    /// `last_block_dropped_at`: a guard re-raised soon after a short (Shorten
+    /// Stagger) stagger was latched against the release BEFORE it (report #953).
+    ///
+    /// A shield bash's own guard is a status, not a `PlayerBlockingState`, and arms
+    /// nothing (#549), so it is left out here as in `reconcile_block`.
+    pub fn drop_guard_forced(&mut self, now: Instant) {
+        let was_up = matches!(self.blocking_until, Some(until) if now < until)
+            && self.block_raised_at.is_some();
+        if was_up && !self.is_ability_guard() {
+            self.last_block_dropped_at = Some(now);
+        }
+        self.blocking_until = None;
+        self.block_raised_at = None;
     }
 
     /// Put this fighter's guard UP for a held block press. `set_actor_state` queues
@@ -6352,7 +6376,7 @@ mod tests {
         // Drop the block (record last_block_dropped_at = now).
         f.last_block_dropped_at = Some(now);
 
-        // Re-raise inside the `postOptimalBlockResetTime` (1.4 s) recovery window.
+        // Re-raise inside the 0.8 s PvP recovery window.
         let reraise = now + std::time::Duration::from_millis(300);
         f.set_actor_state(ActorStateType::Blocking, reraise);
         f.blocking_side = ActiveSide::Right;
@@ -6362,12 +6386,12 @@ mod tests {
         assert_eq!(
             f.block_phase(reraise),
             Some(BlockPhase::Late),
-            "re-raised within postOptimalBlockResetTime (1.4 s) → starts as LATE, not OPTIMAL"
+            "re-raised within the 0.8 s recovery window → starts as LATE, not OPTIMAL"
         );
 
-        // Phase 3.5: the recovery window is `postOptimalBlockResetTime` = 1.4 s
-        // (PlayerCombatParameters), NOT the dump's 0.8 s server-cheat default — so a
-        // raise at 0.9 s is still LATE and only a raise past 1.4 s is OPTIMAL again.
+        // PvP uses `PvpClientManager.OptimalBlockResetTime` = 0.8 s, not the PvE
+        // `postOptimalBlockResetTime` 1.4 s (report #953: client code + 2,957 retail
+        // re-raises).
         assert!(
             (OPTIMAL_BLOCK_RECOVERY_SECS - 0.8).abs() < 1e-6,
             "PvP OPTIMAL_BLOCK_RECOVERY_TIME is 0.8 s, got {OPTIMAL_BLOCK_RECOVERY_SECS}"
@@ -6395,6 +6419,78 @@ mod tests {
     // -----------------------------------------------------------------------
     // Mechanic 3: RESIST ELEMENTS transient resistance [§Mechanic-3]
     // -----------------------------------------------------------------------
+
+    /// Report #953: a guard taken down by a stagger arms the 0.8 s cooldown exactly as
+    /// a release does (`PlayerBlockingState$$OnExit@0x1d72f24` arms it on every exit).
+    /// Before, the stagger path set `Staggered` before clearing the window, so
+    /// `reconcile_block` never saw a Blocking exit and a re-raise was latched against
+    /// the release BEFORE the stagger — high after a short (Shorten Stagger) stun.
+    #[test]
+    fn stagger_drop_arms_the_reraise_cooldown() {
+        let t0 = Instant::now();
+        let ms = |n: u64| std::time::Duration::from_millis(n);
+        let mut f = Fighter::new(
+            0,
+            564,
+            Loadout {
+                level: 50,
+                ..Default::default()
+            },
+            t0,
+        );
+        // An old release, long enough ago that it alone would allow a high guard.
+        f.last_block_dropped_at = Some(t0);
+        f.raise_guard(t0 + ms(2000));
+        assert_eq!(f.block_phase(t0 + ms(2100)), Some(BlockPhase::Optimal));
+        // Staggered while the guard is up, with a heavily shortened (0.5 s) stun.
+        f.loadout.shorten_stagger = 0.8;
+        assert!(f.apply_stagger_for(t0 + ms(2200), 2.5));
+        assert_eq!(
+            f.last_block_dropped_at,
+            Some(t0 + ms(2200)),
+            "the stagger is the release"
+        );
+        assert!(f.block_raised_at.is_none() && f.blocking_until.is_none());
+        // Re-raised 0.6 s after the stagger took the guard down: inside the cooldown.
+        let reraise = t0 + ms(2800);
+        f.set_actor_state(ActorStateType::Idle, reraise);
+        f.raise_guard(reraise);
+        let v = f.block_verdict(reraise + ms(50)).expect("guard up");
+        assert_eq!(v.phase, BlockPhase::Late);
+        assert_eq!(v.late_reason, Some(LateBlockReason::RaisedInRecovery));
+    }
+
+    /// The forced drop arms nothing when no guard was up, and nothing for a shield
+    /// bash's own guard (a status, not a `PlayerBlockingState`; #549).
+    #[test]
+    fn forced_drop_only_arms_for_a_real_guard() {
+        let t0 = Instant::now();
+        let ms = |n: u64| std::time::Duration::from_millis(n);
+        let mut f = Fighter::new(
+            0,
+            564,
+            Loadout {
+                level: 50,
+                ..Default::default()
+            },
+            t0,
+        );
+        f.drop_guard_forced(t0 + ms(100));
+        assert_eq!(f.last_block_dropped_at, None, "no guard, no release");
+        // A bash guard.
+        let at = t0 + ms(200);
+        f.blocking_until = Some(at + ms(500));
+        f.block_raised_at = Some(at);
+        f.ability_guard_raised_at = Some(at);
+        f.drop_guard_forced(at + ms(100));
+        assert_eq!(f.last_block_dropped_at, None, "bash guard: no cooldown");
+        // A lapsed window is not a guard either.
+        f.ability_guard_raised_at = None;
+        f.block_raised_at = Some(at);
+        f.blocking_until = Some(at + ms(10));
+        f.drop_guard_forced(at + ms(100));
+        assert_eq!(f.last_block_dropped_at, None);
+    }
 
     /// Resist Elements adds a transient flat resistance for all four elemental types;
     /// it is included in `total_resistance_against` and expires at its rank's shipped
