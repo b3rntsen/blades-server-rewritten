@@ -64,6 +64,8 @@ const RECALC_ADVISORY_LOCK_ID: i64 = 7_202_411_150_054;
 /// What one match pays under `rule`, from its classic value.
 ///
 /// A voided AI match was stored as 0 and stays 0 under every rule.
+/// `bonus_fights_today` is read only by [`CupsRule::Haudrauf8000`] (the
+/// player's earlier fights that UTC day that counted toward its daily bonus).
 pub fn replay_delta(
     config: &RankingConfig,
     rule: CupsRule,
@@ -71,9 +73,18 @@ pub fn replay_delta(
     h2h: bool,
     outcome: MatchOutcome,
     before: i64,
+    bonus_fights_today: usize,
 ) -> i64 {
     match rule {
         CupsRule::Classic => classic,
+        CupsRule::Haudrauf8000 => {
+            if !h2h && classic == 0 {
+                return 0;
+            }
+            config
+                .boundary_rule
+                .delta(h2h, outcome, before, bonus_fights_today)
+        }
         CupsRule::Haudrauf2500 | CupsRule::Haudrauf2500V2 => {
             if !h2h && classic == 0 {
                 return 0;
@@ -96,6 +107,9 @@ pub struct ReplayInput<K> {
     pub outcome: MatchOutcome,
     /// `COALESCE(classic_trophy_delta, trophy_delta)`.
     pub classic: i64,
+    /// The UTC day the match was recorded (unix days), for
+    /// [`CupsRule::Haudrauf8000`]'s daily bonus.
+    pub day: i64,
 }
 
 /// Replay `rows` (already in match order) under `rule`: the per-row delta in
@@ -106,10 +120,18 @@ pub fn replay<K: Ord + Copy>(
     rows: &[ReplayInput<K>],
 ) -> (Vec<i64>, BTreeMap<K, i64>) {
     let mut totals: BTreeMap<K, i64> = BTreeMap::new();
+    let mut bonus_fights: BTreeMap<(K, i64), usize> = BTreeMap::new();
     let mut deltas = Vec::with_capacity(rows.len());
     for r in rows {
         let total = totals.entry(r.key).or_insert(0);
-        let d = replay_delta(config, rule, r.classic, r.h2h, r.outcome, *total);
+        let today = bonus_fights.entry((r.key, r.day)).or_insert(0);
+        let d = replay_delta(config, rule, r.classic, r.h2h, r.outcome, *total, *today);
+        if config
+            .boundary_rule
+            .counts_toward_daily_bonus(r.h2h, *total)
+        {
+            *today += 1;
+        }
         *total = (*total + d).max(0);
         deltas.push(d);
     }
@@ -140,6 +162,8 @@ struct MatchRow {
     trophy_delta: i64,
     #[diesel(sql_type = BigInt)]
     classic: i64,
+    #[diesel(sql_type = BigInt)]
+    day: i64,
 }
 
 /// The season's matches, keyed and ordered as the season close replays them.
@@ -149,7 +173,8 @@ struct MatchRow {
 pub(crate) const SEASON_ROWS_SQL: &str = "\
     SELECT r.id, r.character_id, COALESCE(r.source_alt_uuid, c.source_alt_uuid) AS alt, \
            r.is_h2h, r.win, r.rounds_won, r.rounds_lost, r.trophy_delta, \
-           COALESCE(r.classic_trophy_delta, r.trophy_delta) AS classic \
+           COALESCE(r.classic_trophy_delta, r.trophy_delta) AS classic, \
+           floor(extract(epoch FROM r.recorded_at) / 86400)::bigint AS day \
     FROM arena_match_results r \
     JOIN characters c ON c.id = r.character_id \
     WHERE r.recorded_at >= to_timestamp($1) AND r.recorded_at < to_timestamp($2) \
@@ -318,6 +343,7 @@ pub async fn recalculate_season(
                 win: r.win,
             },
             classic: r.classic,
+            day: r.day,
         })
         .collect();
     let (deltas, totals) = replay(config, rule, &inputs);
@@ -446,7 +472,7 @@ fn default_true() -> bool {
 
 /// `POST /api/dev/v1/arena-ranking/cups-rule/recalculate` (X-Import-Token).
 ///
-/// Body `{"dry_run": bool, "expect_rule": "classic"|"haudrauf_2500"|"haudrauf_2500_v2"}`.
+/// Body `{"dry_run": bool, "expect_rule": "classic"|"haudrauf_2500"|"haudrauf_2500_v2"|"haudrauf_8000"}`.
 /// Reads the ACTIVE ranking config fresh (not the 30 s cache) and recalculates
 /// the active season under the rule that season runs.
 #[post("/blades.bgs.services/api/dev/v1/arena-ranking/cups-rule/recalculate")]
@@ -520,6 +546,7 @@ mod tests {
             opponent_trophies_for_pricing: own,
             h2h,
             h2h_pair_matches_today: pair,
+            own_h2h_bonus_fights_today: 0,
         };
         let classic = RankingConfig::default();
         let h = haudrauf();
@@ -564,7 +591,15 @@ mod tests {
             assert_eq!(ranking::classic_trophy_delta(&h, i), want_classic);
             // ...and the replay from it reproduces the live payout exactly.
             assert_eq!(
-                replay_delta(&h, CupsRule::Haudrauf2500, want_classic, h2h, outcome, own),
+                replay_delta(
+                    &h,
+                    CupsRule::Haudrauf2500,
+                    want_classic,
+                    h2h,
+                    outcome,
+                    own,
+                    0
+                ),
                 want_h,
                 "replay {outcome:?} {own} h2h={h2h} pair={pair}"
             );
@@ -582,11 +617,11 @@ mod tests {
                     win,
                 };
                 assert_eq!(
-                    replay_delta(&h, CupsRule::Haudrauf2500, 0, false, outcome, before),
+                    replay_delta(&h, CupsRule::Haudrauf2500, 0, false, outcome, before, 0),
                     0
                 );
                 assert_eq!(
-                    replay_delta(&h, CupsRule::Classic, 0, false, outcome, before),
+                    replay_delta(&h, CupsRule::Classic, 0, false, outcome, before, 0),
                     0
                 );
             }
@@ -633,6 +668,7 @@ mod tests {
                         win: f[2] == 1,
                     },
                     classic: f[5],
+                    day: 0,
                 }
             })
             .collect();
@@ -690,6 +726,7 @@ mod tests {
             opponent_trophies_for_pricing: own,
             h2h,
             h2h_pair_matches_today: pair,
+            own_h2h_bonus_fights_today: 0,
         };
         let c = v2();
         let cases = [
@@ -732,7 +769,8 @@ mod tests {
                     want_classic,
                     h2h,
                     outcome,
-                    own
+                    own,
+                    0
                 ),
                 want,
                 "replay {outcome:?} {own} h2h={h2h} pair={pair}"
@@ -745,7 +783,7 @@ mod tests {
         }
         // Voided AI match: 0.
         assert_eq!(
-            replay_delta(&c, CupsRule::Haudrauf2500V2, 0, false, o(0, 2), 0),
+            replay_delta(&c, CupsRule::Haudrauf2500V2, 0, false, o(0, 2), 0, 0),
             0
         );
     }
@@ -772,6 +810,7 @@ mod tests {
                         win: f[2] == 1,
                     },
                     classic: f[5],
+                    day: 0,
                 }
             })
             .collect();
@@ -841,6 +880,7 @@ mod tests {
             opponent_trophies_for_pricing: 100,
             h2h: false,
             h2h_pair_matches_today: 0,
+            own_h2h_bonus_fights_today: 0,
         };
         assert_eq!(ranking::trophy_delta(&c.for_season(Some(3)), i), 20);
         assert_eq!(ranking::trophy_delta(&c.for_season(Some(4)), i), 10);

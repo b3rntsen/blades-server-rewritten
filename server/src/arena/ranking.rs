@@ -282,6 +282,13 @@ pub enum CupsRule {
     /// `flat_award`. From 2500 it is [`Self::Haudrauf2500`] unchanged.
     #[serde(rename = "haudrauf_2500_v2")]
     Haudrauf2500V2,
+    /// HauDrauf's "8000 boundary" rule (tracker #949, from season 5): fixed
+    /// points per result from [`RankingConfig::boundary_rule`], a daily +15 for
+    /// the first 3 fights vs humans below 8000, and from 8000 AI fights pay 1/0
+    /// and h2h losses cost points. Not a transform of the classic change; see
+    /// [`crate::arena::boundary_rule`].
+    #[serde(rename = "haudrauf_8000")]
+    Haudrauf8000,
 }
 
 impl CupsRule {
@@ -290,6 +297,7 @@ impl CupsRule {
             Self::Classic => "classic",
             Self::Haudrauf2500 => "haudrauf_2500",
             Self::Haudrauf2500V2 => "haudrauf_2500_v2",
+            Self::Haudrauf8000 => "haudrauf_8000",
         }
     }
 }
@@ -373,6 +381,10 @@ pub struct RankingConfig {
     /// Default `guilds` = retail. See [`GuildTabBoard`].
     #[serde(default)]
     pub guild_tab_board: GuildTabBoard,
+    /// #949: the table [`CupsRule::Haudrauf8000`] pays. Read only while that rule
+    /// is selected; defaults to HauDrauf's numbers.
+    #[serde(default)]
+    pub boundary_rule: crate::arena::boundary_rule::BoundaryRuleConfig,
 }
 
 /// What the in-game arena Leaderboard's second tab ("Top Guilds") shows.
@@ -414,6 +426,7 @@ impl Default for RankingConfig {
             h2h_rating: H2hRatingConfig::default(),
             h2h_reconcile_minutes: default_h2h_reconcile_minutes(),
             guild_tab_board: GuildTabBoard::Guilds,
+            boundary_rule: Default::default(),
         }
     }
 }
@@ -473,6 +486,7 @@ impl RankingConfig {
             last_season = e.from_season;
         }
         validate_fixed("bot.fixed", &self.bot.fixed, &mut errors);
+        self.boundary_rule.validate(&mut errors);
         validate_fixed("human.fixed", &self.human.fixed, &mut errors);
         if !(0..=1_000).contains(&self.bot.jitter) {
             errors.insert("bot.jitter".into(), "must be between 0 and 1000".into());
@@ -695,9 +709,21 @@ pub fn invalidate_cache() {
 pub struct MatchRankingContext {
     pub config: RankingConfig,
     pub h2h_pair_matches_today: usize,
+    /// #949: per fighter slot, the player's fights vs humans earlier this UTC
+    /// day that count toward [`CupsRule::Haudrauf8000`]'s daily bonus
+    /// ([`crate::arena::boundary_rule::bonus_fights_today`]). Empty = 0 each;
+    /// only read under that rule.
+    pub h2h_bonus_fights_today: Vec<usize>,
     /// The data world the match is fought in ([`crate::realm`]); its results are
     /// written there.
     pub realm: crate::realm::Realm,
+}
+
+impl MatchRankingContext {
+    /// [`Self::h2h_bonus_fights_today`] for `slot` (0 when not looked up).
+    pub fn bonus_fights_today(&self, slot: usize) -> usize {
+        self.h2h_bonus_fights_today.get(slot).copied().unwrap_or(0)
+    }
 }
 
 impl Default for MatchRankingContext {
@@ -705,6 +731,7 @@ impl Default for MatchRankingContext {
         Self {
             config: RankingConfig::default(),
             h2h_pair_matches_today: 0,
+            h2h_bonus_fights_today: Vec::new(),
             realm: crate::realm::Realm::Real,
         }
     }
@@ -717,6 +744,9 @@ pub struct TrophyDeltaInput {
     pub opponent_trophies_for_pricing: i64,
     pub h2h: bool,
     pub h2h_pair_matches_today: usize,
+    /// #949: this player's fights vs humans earlier this UTC day that counted
+    /// toward [`CupsRule::Haudrauf8000`]'s daily bonus. Ignored by other rules.
+    pub own_h2h_bonus_fights_today: usize,
 }
 
 /// The trophy change the selected [`CupsRule`] pays for this match.
@@ -737,6 +767,12 @@ pub fn trophy_delta(config: &RankingConfig, input: TrophyDeltaInput) -> i64 {
             input.h2h,
             input.outcome.win,
             input.own_trophies,
+        ),
+        CupsRule::Haudrauf8000 => config.boundary_rule.delta(
+            input.h2h,
+            input.outcome,
+            input.own_trophies,
+            input.own_h2h_bonus_fights_today,
         ),
     }
 }
@@ -1797,7 +1833,16 @@ mod tests {
             },
             "h2h_rating": { "start": 1000, "k": 32, "k_provisional": 48, "provisional_games": 10, "min_games_listed": 3 },
             "h2h_reconcile_minutes": 15,
-            "guild_tab_board": "guilds"
+            "guild_tab_board": "guilds",
+            "boundary_rule": {
+                "boundary": 8000,
+                "below_ai": { "win_2_0": 24, "win_2_1": 16, "loss_1_2": 10, "loss_0_2": 6 },
+                "below_human": { "win_2_0": 32, "win_2_1": 26, "loss_1_2": 12, "loss_0_2": 8 },
+                "daily_bonus": 15,
+                "daily_bonus_fights": 3,
+                "above_ai": { "win_2_0": 1, "win_2_1": 1, "loss_1_2": 0, "loss_0_2": 0 },
+                "above_human": { "win_2_0": 20, "win_2_1": 15, "loss_1_2": -8, "loss_0_2": -12 }
+            }
         });
         assert_eq!(got, expected);
     }
@@ -1874,6 +1919,7 @@ mod tests {
                 opponent_trophies_for_pricing: bot_pricing_trophies(&cfg, 800, 50, Uuid::nil(), 0),
                 h2h: false,
                 h2h_pair_matches_today: 0,
+                own_h2h_bonus_fights_today: 0,
             },
         );
         let loss = trophy_delta(
@@ -1884,6 +1930,7 @@ mod tests {
                 opponent_trophies_for_pricing: bot_pricing_trophies(&cfg, 800, 50, Uuid::nil(), 0),
                 h2h: false,
                 h2h_pair_matches_today: 0,
+                own_h2h_bonus_fights_today: 0,
             },
         );
         assert_eq!((win, loss), (32, -20));
@@ -1904,6 +1951,7 @@ mod tests {
                 opponent_trophies_for_pricing: price,
                 h2h: false,
                 h2h_pair_matches_today: 0,
+                own_h2h_bonus_fights_today: 0,
             },
         );
         let loss = trophy_delta(
@@ -1914,6 +1962,7 @@ mod tests {
                 opponent_trophies_for_pricing: price,
                 h2h: false,
                 h2h_pair_matches_today: 0,
+                own_h2h_bonus_fights_today: 0,
             },
         );
         assert_eq!((win, loss), (1, -80));
@@ -1930,6 +1979,7 @@ mod tests {
                 opponent_trophies_for_pricing: 300,
                 h2h: true,
                 h2h_pair_matches_today: 2,
+                own_h2h_bonus_fights_today: 0,
             },
         );
         let loser = trophy_delta(
@@ -1940,6 +1990,7 @@ mod tests {
                 opponent_trophies_for_pricing: 300,
                 h2h: true,
                 h2h_pair_matches_today: 2,
+                own_h2h_bonus_fights_today: 0,
             },
         );
         assert_eq!(winner, cfg.human.fixed.win_2_0 + cfg.human.flat_award);
@@ -1960,6 +2011,7 @@ mod tests {
                 opponent_trophies_for_pricing: 300,
                 h2h: true,
                 h2h_pair_matches_today: 3,
+                own_h2h_bonus_fights_today: 0,
             },
         );
         assert_eq!(after_cap, cfg.human.fixed.win_2_0);
@@ -1983,6 +2035,7 @@ mod tests {
                     opponent_trophies_for_pricing: 300,
                     h2h: true,
                     h2h_pair_matches_today: 0,
+                    own_h2h_bonus_fights_today: 0,
                 },
             );
             assert_eq!(got, cfg.human.fixed.delta(outcome));
@@ -3466,6 +3519,7 @@ mod tests {
                     opponent_trophies_for_pricing: trophies,
                     h2h: false,
                     h2h_pair_matches_today: 0,
+                    own_h2h_bonus_fights_today: 0,
                 },
             );
             trophies = (trophies + delta).max(0);
