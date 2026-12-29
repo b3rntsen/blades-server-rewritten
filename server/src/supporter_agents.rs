@@ -1823,66 +1823,91 @@ pub(crate) struct Guildmate {
     pub name: String,
 }
 
-/// The live characters in the player's guild (not the player). Membership is
-/// resolved the way the guild routes resolve it (`guild::find_membership`).
-const GUILDMATES_SQL: &str = r#"
-WITH me AS (
+/// The player's guild as the guild routes resolve it (`guild::find_membership`).
+const LIVE_ME_SQL: &str = r#"
     SELECT gm.guild_id
       FROM guild_members gm
       LEFT JOIN characters c ON c.id = gm.character_id
      WHERE gm.user_id = $1 OR c.user_id = $1
      ORDER BY CASE WHEN c.user_id = $1 THEN 0 ELSE 1 END, gm.join_date ASC
      LIMIT 1
-)
-SELECT c.id AS character_id, c.user_id, COALESCE(c."character"->>'name', '') AS name
-  FROM guild_members gm
-  JOIN me ON me.guild_id = gm.guild_id
-  JOIN characters c ON c.id = gm.character_id
- WHERE c.user_id <> $1
- ORDER BY name, c.id
 "#;
 
-pub(crate) async fn guildmates(
-    conn: &mut AsyncPgConnection,
-    user_id: Uuid,
-) -> Result<Vec<Guildmate>, AgentError> {
-    Ok(diesel::sql_query(GUILDMATES_SQL)
-        .bind::<diesel::sql_types::Uuid, _>(user_id)
-        .load(conn)
-        .await?)
-}
-
-/// A parked alt's guildmates: the live members of the guild its own seat is in
-/// (`guild_alt_seats`; seats stay with their alt across switches), never the
-/// account's own characters. `alt_key` is compared as text, as the seat table's
-/// column type has differed between databases.
-const ALT_GUILDMATES_SQL: &str = r#"
-WITH me AS (
+/// A parked alt's guild: the one its own seat is in (`guild_alt_seats`; seats
+/// stay with their alt across switches). `alt_key` is compared as text, as the
+/// seat table's column type has differed between databases.
+const ALT_ME_SQL: &str = r#"
     SELECT guild_id FROM guild_alt_seats
      WHERE user_id = $1 AND alt_key::text = $2
      LIMIT 1
-)
+"#;
+
+/// Everyone in guild `me` whose merchants the agent can visit, as the game's
+/// roster lists them:
+///
+/// - the characters being played, except the account's own;
+/// - every PARKED alt with a seat (board item 45: HauDrauf took his alts into
+///   his guild and the agents did not list them). The roster shows a parked
+///   alt under its seat's member id, which the client then sends as both the
+///   user and the character id, and the game's visit routes read its town and
+///   merchants from its newest version without ever writing to it
+///   (`shop::VisitedOwner::Parked`, report #661). The agents use the same pair
+///   and the same routes, so they can do what a visit can and nothing more.
+///   The account's own parked alts are included, as the game lets a player
+///   visit them; only the alt the agent is acting for (`$2`) is not its own
+///   guildmate. A seat whose alt is being played is skipped: its live row is
+///   already listed (or is the player).
+fn guildmates_sql(me: &str) -> String {
+    format!(
+        r#"
+WITH me AS ({me})
 SELECT c.id AS character_id, c.user_id, COALESCE(c."character"->>'name', '') AS name
   FROM guild_members gm
   JOIN me ON me.guild_id = gm.guild_id
   JOIN characters c ON c.id = gm.character_id
  WHERE c.user_id <> $1
- ORDER BY name, c.id
-"#;
+UNION ALL
+SELECT s.member_id AS character_id, s.member_id AS user_id,
+       COALESCE(v."character"->>'name', '') AS name
+  FROM guild_alt_seats s
+  JOIN me ON me.guild_id = s.guild_id
+  LEFT JOIN LATERAL (
+        SELECT cv."character" FROM character_versions cv
+         WHERE cv.user_id = s.user_id AND cv.source_alt_uuid = s.alt_key::uuid
+         ORDER BY cv.saved_at DESC, cv.id DESC
+         LIMIT 1) v ON TRUE
+ WHERE NOT EXISTS (SELECT 1 FROM characters lc
+                    WHERE lc.user_id = s.user_id
+                      AND lc.source_alt_uuid = s.alt_key::uuid)
+   AND NOT (s.user_id = $1 AND s.alt_key::text IS NOT DISTINCT FROM $2)
+ ORDER BY name, character_id
+"#
+    )
+}
+
+/// Whether a guildmate is a parked alt (known by its seat's member id, which is
+/// both its user and its character id) rather than a character being played.
+pub(crate) fn is_parked_mate(m: &Guildmate) -> bool {
+    m.user_id == m.character_id
+}
 
 /// The guildmates of the character an agent works on: the live character's, or
-/// a parked alt's own guild's.
+/// a parked alt's own guild's ([`guildmates_sql`]).
 pub(crate) async fn guildmates_for(
     conn: &mut AsyncPgConnection,
     user_id: Uuid,
     parked_alt: Option<Uuid>,
 ) -> Result<Vec<Guildmate>, AgentError> {
-    let Some(alt) = parked_alt else {
-        return guildmates(conn, user_id).await;
-    };
-    Ok(diesel::sql_query(ALT_GUILDMATES_SQL)
+    let sql = guildmates_sql(if parked_alt.is_some() {
+        ALT_ME_SQL
+    } else {
+        LIVE_ME_SQL
+    });
+    Ok(diesel::sql_query(sql)
         .bind::<diesel::sql_types::Uuid, _>(user_id)
-        .bind::<diesel::sql_types::Text, _>(alt.to_string())
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(
+            parked_alt.map(|a| a.to_string()),
+        )
         .load(conn)
         .await?)
 }
@@ -2044,24 +2069,52 @@ async fn guild_stock_core(
     let in_guild = !mates.is_empty() || in_any_guild(conn, user_id, parked).await?;
     let mut towns = Vec::new();
     for m in mates {
-        let Ok(owner) = load_row(conn, m.user_id, Some(m.character_id), false).await else {
-            continue;
+        // A parked alt's town is read the way a visit reads it (its newest
+        // version, never written); a played character's from its row.
+        let mut owner = if is_parked_mate(&m) {
+            match shop::load_visited_owner(conn, m.character_id, m.user_id).await {
+                Ok(o @ shop::VisitedOwner::Parked { .. }) => o,
+                _ => continue,
+            }
+        } else {
+            match load_row(conn, m.user_id, Some(m.character_id), false).await {
+                Ok(row) => shop::VisitedOwner::Live(row),
+                Err(_) => continue,
+            }
+        };
+        let town = match &owner {
+            shop::VisitedOwner::Live(row) => row.town.as_ref().map(|t| t.0.clone()),
+            shop::VisitedOwner::Parked { town, .. } => town.clone(),
         };
         let mut merchants = Vec::new();
-        for v in owner
-            .town
+        for v in town
             .as_ref()
-            .map(|t| vendor_buildings(&t.0))
+            .map(vendor_buildings)
             .unwrap_or_default()
             .into_iter()
             .filter(|v| v.state == "NORMAL")
         {
-            let live = owner
-                .server_state
-                .0
-                .shops
-                .get(&v.shop_id)
-                .filter(|w| w.is_live(now));
+            // A played owner's catalog only while it is live (a visit or a
+            // scout rolls the next one); a parked alt's is always computed,
+            // as walking into it would (`shop::visited_catalog`).
+            let live: Option<MerchantWindow> = match &owner {
+                shop::VisitedOwner::Live(row) => row
+                    .server_state
+                    .0
+                    .shops
+                    .get(&v.shop_id)
+                    .filter(|w| w.is_live(now))
+                    .cloned(),
+                shop::VisitedOwner::Parked { .. } => None,
+            };
+            let live = match live {
+                Some(w) => Some(w),
+                None if matches!(owner, shop::VisitedOwner::Parked { .. }) => {
+                    Some(shop::visited_catalog(globals, &mut owner, v.shop_id, now).0)
+                }
+                None => None,
+            };
+            let live = live.as_ref();
             let key = shop::visited_shop_key(m.character_id, v.shop_id);
             let mine = me.server_state.0.visited_shops.get(&key);
             merchants.push(TownMerchantWire {
