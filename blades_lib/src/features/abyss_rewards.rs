@@ -14,7 +14,8 @@
 //! * Rungs 50 and 360 grant a CHEST and are fully deterministic: the tier never
 //!   varies within a rung (22 and 50 observations), and the chest's level is the
 //!   character's own level in 72 of 72 observations. No table, just the rule.
-//! * Every other rung grants a stackable item — or gear, at rung 260 — drawn
+//! * Every other rung grants a stackable item — or gear, at rung 260, which #964
+//!   pays as a smithing material instead (see `abyss_smithing`) — drawn
 //!   from a pool. Those are whole observed results with counts, the same shape
 //!   as `enemy_loot.json` and for the same reason: a result is what retail
 //!   produced, kept whole.
@@ -377,7 +378,59 @@ pub fn end_package(score: f64, character_level: u64, run_seed: i64) -> RewardGra
     );
     // Its soul gems are 3 to 7 (HauDrauf, #407) — the count only.
     size_end_soul_gems(&mut grant.stackable_items, run_seed);
+    // 39-44: no better than a chest at that level, Elevated (HauDrauf, board 48).
+    cap_end_gems_like_chests(&mut grant.stackable_items, character_level);
     grant
+}
+
+/// The `/end` soul gem's highest grade for a character level, so the Abyss pays no
+/// better than a chest at that level: (levels, highest grade). Only `/end`; the
+/// count (#407) is kept.
+///
+/// HauDrauf, moderator board item 48 (2026-12-29), on the level 39-44 `/end` Grand
+/// of #371/#388 (chests at those levels pay up to Elevated): "Das ändern wir auf
+/// Erhabene, damit alles gleich ist." From 45 nothing is capped ("keine Begrenzung
+/// zwischen Stufe 45 und 1xx"). REVERT: empty this table.
+pub const END_GEM_CHEST_PARITY: &[(std::ops::RangeInclusive<u64>, usize)] =
+    &[(39..=44, ELEVATED)];
+
+thread_local! {
+    static CHEST_PARITY_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`END_GEM_CHEST_PARITY`] switched off on this thread, as an empty
+/// table would. For tests that pin what `/end` paid before board item 48.
+pub fn without_end_gem_chest_parity<R>(f: impl FnOnce() -> R) -> R {
+    let was = CHEST_PARITY_OFF.with(|off| off.replace(true));
+    let out = f();
+    CHEST_PARITY_OFF.with(|off| off.set(was));
+    out
+}
+
+fn cap_end_gems_like_chests(stacks: &mut HashMap<Uuid, u64>, character_level: u64) {
+    if CHEST_PARITY_OFF.with(|off| off.get()) {
+        return;
+    }
+    let Some(top) = END_GEM_CHEST_PARITY
+        .iter()
+        .find(|(levels, _)| levels.contains(&character_level))
+        .map(|(_, grade)| *grade)
+    else {
+        return;
+    };
+    if !is_soul_gem_stack(stacks) {
+        return;
+    }
+    let capped = Uuid::parse_str(SOUL_GEMS[top]).unwrap();
+    let mut out: HashMap<Uuid, u64> = HashMap::new();
+    for (id, count) in stacks.drain() {
+        let id = match soul_gem_grade(&id) {
+            Some(grade) if grade > top => capped,
+            _ => id,
+        };
+        *out.entry(id).or_default() += count;
+    }
+    *stacks = out;
 }
 
 /// [`end_package`] for a run that ended on `floor` (1-based, absolute): from
@@ -390,9 +443,23 @@ pub fn end_package_at_floor(
     run_seed: i64,
 ) -> RewardGrant {
     let mut grant = end_package(score, character_level, run_seed);
-    regrade_deep_floor_end_gems(&mut grant.stackable_items, floor, run_seed);
+    if character_level >= DEEP_FLOOR_END_GEMS_FROM_LEVEL {
+        regrade_deep_floor_end_gems(&mut grant.stackable_items, floor, run_seed);
+    }
     grant
 }
+
+/// The character level from which #490's deep-floor mix applies. Below it the
+/// `/end` soul gem keeps the grade [`end_package`] gives the character's level —
+/// graded down by level as a chest's are — at every floor.
+///
+/// HauDrauf, moderator board item 48 (2026-12-29), on soul gems: from level 45 no
+/// limit ("grundsätzlich keine Begrenzung zwischen Stufe 45 und 1xx"), and "die
+/// unteren Spielerstufen jeweils abfallend mit Seelensteinen wie in Truhen versorgen".
+/// Until then a level-5 character ending a run on floor 120+ was paid the same
+/// Grand/Glorious/Transcendent mix as a level-100 one. REVERT: set this to 0.
+pub const DEEP_FLOOR_END_GEMS_FROM_LEVEL: u64 =
+    crate::features::loot_level::TOP_LOOT_FROM_LEVEL as u64;
 
 /// The Abyss floor from which `/end`'s soul gems follow [`DEEP_FLOOR_END_GEM_MIX`].
 ///
@@ -864,6 +931,12 @@ fn borrow_from_above<'a>(
 /// and seeds with its own score, so 970 and 1450 are separate draws (#424).
 fn rung_reward(rung: &Rung, at: u32, real_level: u64, run_seed: i64) -> RewardGrant {
     let mut grant = rung_reward_drawn(rung, at, real_level, run_seed);
+    // Smithing materials instead of the rung-260 armour (#964), before #438 sizes them.
+    crate::features::abyss_smithing::pay_rung(
+        &mut grant,
+        real_level,
+        mix((run_seed as u64) ^ u64::from(at).rotate_left(17) ^ 0x0964_7E40),
+    );
     // The three best soul gems at 45-48 (owner-approved deviation from retail, #388).
     crate::features::beginner_economy::top_soul_gems(
         &mut grant.stackable_items,
@@ -1176,14 +1249,17 @@ mod tests {
         );
     }
 
-    /// Gear at rung 260 must come out as a real item with a fresh instance id.
+    /// Gear at rung 260 must come out as a real item with a fresh instance id. Since
+    /// #964 the paid rung is a smithing stack instead ([`crate::features::abyss_smithing`]);
+    /// the draw underneath it, which `ENABLED = false` pays again, still mints gear.
     #[test]
     fn gear_rungs_mint_an_instance_id() {
         let mut ids = std::collections::HashSet::new();
         let mut with_gear = 0;
         for seed in 0..60i64 {
-            let (score, grant) = next_future_reward(259.0, 50, seed).unwrap();
+            let (score, _) = next_future_reward(259.0, 50, seed).unwrap();
             assert_eq!(score, 260);
+            let grant = rung_reward_drawn(rung_at(260).unwrap(), 260, 50, seed);
             for item in &grant.items {
                 with_gear += 1;
                 assert!(!item.item.item_template_id.is_nil());
@@ -1193,6 +1269,34 @@ mod tests {
         }
         assert!(with_gear > 0, "rung 260 granted no gear at all");
         assert!(ids.len() > 1, "every run was handed the same instance id");
+    }
+
+    /// #964 replaces every rung item, which is right only while the rung corpus
+    /// holds weapons, armour and shields alone — no jewellery to keep.
+    #[test]
+    fn every_rung_item_is_a_weapon_armour_or_shield() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static/parsed.json");
+        let game_data: crate::game_data::GameData =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read parsed.json"))
+                .expect("parse game data");
+        let mut seen = 0;
+        for rung in &corpus().rungs {
+            for result in &rung.results {
+                for item in &result.reward.items {
+                    seen += 1;
+                    assert!(
+                        crate::features::abyss_smithing::is_replaced_gear(
+                            &game_data,
+                            &item.item_template_id
+                        ),
+                        "rung {}: {} is not a weapon, armour or shield",
+                        rung.score,
+                        item.item_template_id
+                    );
+                }
+            }
+        }
+        assert!(seen > 0, "the rung corpus holds no gear: the test is vacuous");
     }
 
     /// The thin rungs are recorded as thin. If an observation count silently
@@ -1432,7 +1536,9 @@ mod tests {
         }
         // A band without its own observation borrows the nearest one in level: a
         // level-50 character's rung 260 is the level-66/81 Glass gear, not Hide.
-        let gear = future_reward_for_rung(260, 50, 1).unwrap();
+        // (The draw before #964 replaces the gear with a smithing stack.)
+        let gear = rung_reward_drawn(rung_at(260).unwrap(), 260, 50, 1);
+        assert!(!gear.items.is_empty());
         let hide_helmet = uuid("4a9fd901-aaf8-40bd-941e-971febf4daf8");
         assert!(
             gear.items
@@ -1524,10 +1630,11 @@ mod tests {
     /// `/end`, because the six retail packages below level 60 are all materials.
     /// The reporter: "from level 39 to 45, 3 Grand at the end". Levels 39-44 now
     /// get Grand on half their runs (3-7 of them since #407), and their band's
-    /// retail material otherwise.
+    /// retail material otherwise. Since board item 48 (HauDrauf, 2026-12-29) the gem
+    /// is Elevated, as in a chest at these levels ([`END_GEM_CHEST_PARITY`]).
     #[test]
-    fn levels_39_to_44_are_paid_up_to_three_grand_soul_gems() {
-        let grand = uuid(ALL_SOUL_GEMS[GRAND]);
+    fn levels_39_to_44_are_paid_three_to_seven_elevated_soul_gems() {
+        let elevated = uuid(ALL_SOUL_GEMS[ELEVATED]);
         let materials: std::collections::HashSet<Uuid> = corpus()
             .end_package
             .observations
@@ -1540,11 +1647,11 @@ mod tests {
             let runs = 10_000;
             let (gems, n) = end_gems(level, runs);
             let counts: std::collections::BTreeSet<u64> = gems.iter().map(|g| g.1).collect();
-            assert!(gems.iter().all(|g| g.0 == grand), "level {level}: {gems:?}");
+            assert!(gems.iter().all(|g| g.0 == elevated), "level {level}: {gems:?}");
             assert_eq!(
                 counts,
                 END_SOUL_GEM_COUNT.collect(),
-                "level {level}: 3 to 7 Grand (#407)"
+                "level {level}: 3 to 7 Elevated (#407)"
             );
             let rate = n as f64 / runs as f64;
             assert!(
@@ -1554,7 +1661,7 @@ mod tests {
             for seed in 0..2_000 {
                 let (item, _) = single_stack(&end_package(100.0, level, seed));
                 assert!(
-                    item == grand || materials.contains(&item),
+                    item == elevated || materials.contains(&item),
                     "level {level} seed {seed}: {item}"
                 );
             }
@@ -1883,6 +1990,83 @@ mod tests {
         for seed in [1i64, -7, i64::MAX] {
             assert_eq!(end_package(50.0, 100, seed), end_package(50.0, 100, seed));
         }
+    }
+
+    /// Board item 48 (HauDrauf, 2026-12-29): at levels 39-44 the `/end` soul gem is
+    /// Elevated, never Grand — no better than a chest at that level. How often gems
+    /// are paid and how many (#407) do not move; 38 and 45 are untouched.
+    #[test]
+    fn end_gems_at_39_to_44_are_elevated_like_chests() {
+        let elevated = Uuid::parse_str(SOUL_GEMS[ELEVATED]).unwrap();
+        for level in 39u64..=44 {
+            let mut gem_runs = 0;
+            for seed in 0..3_000i64 {
+                let g = end_package(500.0, level, seed);
+                for floor in [1u32, 149] {
+                    assert_eq!(end_package_at_floor(500.0, level, floor, seed), g);
+                }
+                if !is_soul_gem_stack(&g.stackable_items) {
+                    continue;
+                }
+                gem_runs += 1;
+                let (id, count) = single_stack(&g);
+                assert!(soul_gem_grade(&id).unwrap() <= ELEVATED, "level {level}: {id}");
+                assert!(END_SOUL_GEM_COUNT.contains(&count));
+                assert_eq!(id, elevated, "level {level}: the former Grand");
+            }
+            assert!(gem_runs > 1_000, "level {level}: {gem_runs} gem runs");
+        }
+        // Untouched outside 39-44.
+        for level in [38u64, 45, 100] {
+            for seed in 0..500i64 {
+                let mut g = end_package(500.0, level, seed);
+                let before = g.clone();
+                cap_end_gems_like_chests(&mut g.stackable_items, level);
+                assert_eq!(g, before, "level {level}");
+            }
+        }
+    }
+
+    /// Board item 48 (HauDrauf, 2026-12-29): #490's deep-floor mix only from level
+    /// 45. Below it a floor-120+ `/end` is exactly the character's own [`end_package`]
+    /// (graded by level, never above Grand); from 45 it is #490's mix, unchanged.
+    #[test]
+    fn deep_floor_end_gems_are_graded_by_level_below_45() {
+        assert_eq!(DEEP_FLOOR_END_GEMS_FROM_LEVEL, 45);
+        for level in [5u64, 10, 20, 30, 40, 44] {
+            let mut gem_runs = 0;
+            for seed in 0..3_000i64 {
+                let base = end_package(500.0, level, seed);
+                for floor in [120u32, 149] {
+                    let deep = end_package_at_floor(500.0, level, floor, seed);
+                    assert_eq!(deep, base, "level {level}, floor {floor}");
+                    if is_soul_gem_stack(&deep.stackable_items) {
+                        gem_runs += 1;
+                        let (id, _) = single_stack(&deep);
+                        assert!(soul_gem_grade(&id).unwrap() <= GRAND, "level {level}");
+                    }
+                }
+            }
+            assert!(gem_runs > 0, "level {level}: no gem /end to check");
+        }
+        // Low levels draw low grades at depth, the way a chest's are graded.
+        let worst = |level: u64| {
+            (0..3_000i64)
+                .filter_map(|seed| {
+                    let g = end_package_at_floor(500.0, level, 149, seed);
+                    is_soul_gem_stack(&g.stackable_items)
+                        .then(|| soul_gem_grade(&single_stack(&g).0).unwrap())
+                })
+                .max()
+                .unwrap()
+        };
+        assert!(worst(10) < worst(30));
+        assert!(worst(30) < worst(40));
+        // From 45 the deep floor still re-grades (no limit at 45-100+).
+        let regraded = (0..3_000i64).any(|seed| {
+            end_package_at_floor(500.0, 45, 149, seed) != end_package(500.0, 45, seed)
+        });
+        assert!(regraded, "#490 no longer applies at level 45");
     }
 
     /// Report #490 (HauDrauf, 2026-11-11): from floor 120 the `/end` soul gems are

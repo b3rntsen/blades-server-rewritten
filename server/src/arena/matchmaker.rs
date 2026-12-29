@@ -1686,6 +1686,11 @@ async fn recent_bot_opponents(
     .unwrap_or_default()
 }
 
+/// Whether the match is human vs human, for the daily h2h counts.
+fn h2h_pair_matches_today_applies<T>(paired: bool, bots: usize, loadouts: &[T]) -> bool {
+    paired && bots == 0 && loadouts.len() >= 2
+}
+
 async fn pair_daily_h2h_count(db: &Option<DbPool>, a: &str, b: &str) -> usize {
     let (Some(db), Ok(a), Ok(b)) = (db, Uuid::parse_str(a), Uuid::parse_str(b)) else {
         return 0;
@@ -5740,7 +5745,7 @@ async fn resolve(
         .iter()
         .map(|ticket| ticket.expected_udp_ip)
         .collect();
-    let h2h_pair_matches_today = if paired && bots == 0 && loadouts.len() >= 2 {
+    let h2h_pair_matches_today = if h2h_pair_matches_today_applies(paired, bots, &loadouts) {
         crate::realm::scope(
             realm,
             pair_daily_h2h_count(db, &loadouts[0].character_uuid, &loadouts[1].character_uuid),
@@ -5749,6 +5754,35 @@ async fn resolve(
     } else {
         0
     };
+    // #949: under the 8000 rule each player's daily +15 counts their own fights
+    // vs humans today, so look it up per slot (same realm and bounds as above).
+    let h2h_bonus_fights_today: Vec<usize> =
+        if h2h_pair_matches_today_applies(paired, bots, &loadouts)
+            && ranking_config.cups_rule == crate::arena::ranking::CupsRule::Haudrauf8000
+        {
+            let boundary = ranking_config.boundary_rule.boundary;
+            let mut counts = Vec::with_capacity(loadouts.len());
+            for lo in loadouts.iter() {
+                counts.push(
+                    tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        crate::realm::scope(
+                            realm,
+                            crate::arena::boundary_rule::bonus_fights_today(
+                                db,
+                                &lo.character_uuid,
+                                boundary,
+                            ),
+                        ),
+                    )
+                    .await
+                    .unwrap_or(0),
+                );
+            }
+            counts
+        } else {
+            Vec::new()
+        };
     // Tracker #678: each player's "hide Guffaw" choice, read here (before the
     // match exists) so the engine never waits on the database. Only a human
     // opponent can emote, so a bot match skips the read; bounded like the
@@ -5783,6 +5817,7 @@ async fn resolve(
         MatchRankingContext {
             config: ranking_config,
             h2h_pair_matches_today,
+            h2h_bonus_fights_today,
             realm,
         },
     ) {

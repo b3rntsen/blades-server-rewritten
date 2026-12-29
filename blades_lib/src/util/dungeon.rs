@@ -1379,6 +1379,20 @@ fn build_bonus_candidates(level: i64, enchanting: bool) -> Vec<BonusCandidate> {
     if enchanting {
         return effect_ingredient_candidates(level);
     }
+    retail_table_stacks_near_level(level, |item| !EFFECT_INGREDIENTS.contains(&item.as_u128()))
+}
+
+/// Every stackable result retail's dungeon enemy table (871c2e9b) paid within
+/// [`ABYSS_BONUS_LEVEL_WINDOW`] of `level` whose item `keep` accepts, as
+/// (item, quantity, times observed); with none in that window, the nearest level
+/// band that has one. Stackables only: the table's gear is never a candidate, nor
+/// the Door Key. The #383 bonus's "other materials" are this with every effect
+/// ingredient left out; #964's Abyss smithing materials
+/// ([`crate::features::abyss_smithing`]) are this with only smithing materials.
+pub fn retail_table_stacks_near_level(
+    level: i64,
+    keep: impl Fn(&Uuid) -> bool,
+) -> Vec<BonusCandidate> {
     let Some(bands) = enemy_loot()["tables"]
         .get(Uuid::from_u128(GOLD_LOOT_TABLE_ID).to_string())
         .and_then(|t| t["byLevel"].as_array())
@@ -1407,7 +1421,7 @@ fn build_bonus_candidates(level: i64, enchanting: bool) -> Vec<BonusCandidate> {
                 if qty == 0 || item.as_u128() == DOOR_KEY_ITEM_ID {
                     continue;
                 }
-                if EFFECT_INGREDIENTS.contains(&item.as_u128()) != enchanting {
+                if !keep(&item) {
                     continue;
                 }
                 match out.iter_mut().find(|c| c.0 == item && c.1 == qty) {
@@ -1882,6 +1896,9 @@ pub fn generate_for_abyss_floor(
     // The three best soul gems at 45-48 (owner-approved deviation, #388); the
     // corpses' bonus gem is paid so where it is merged ([`abyss_bonus_as_paid`]).
     if let Some(level) = character_level {
+        // A weapon, armour piece or shield becomes a smithing material (#964),
+        // before #438 below sizes it.
+        crate::features::abyss_smithing::pay_abyss_dungeon(&mut data, game_data, level, run_seed);
         crate::features::beginner_economy::top_container_soul_gems(&mut data, level, false);
         // Levels 45-100: effect ingredients 30, tempering 1, dragon 1-7 (HauDrauf,
         // #438), the corpses' #383 bonus included.

@@ -99,9 +99,37 @@ pub fn backpack_capacity(character: &CompleteCharacter, now: i64) -> u64 {
         + load_bearer_slots(load_bearer_rank(&character.abilities))
 }
 
-/// How many slots the backpack uses now: its instanced items.
+/// The starter gear every character is created with (`server/src/character.rs`)
+/// and the Initial Dagger of the same set. They carry the client's
+/// `_initialItem` tag, so the client does not count them against the backpack.
+pub const INITIAL_ITEMS: [Uuid; 3] = [
+    Uuid::from_u128(0x42b6fad8_5ac9_4215_aeff_133715c4c22e), // Items.Name.InitialArmor
+    Uuid::from_u128(0x2571f818_6ae4_4355_b89a_4a6253089e6c), // Items.Name.InitialBoots
+    Uuid::from_u128(0xd0386ef9_9e0f_47a8_b091_976def4d63b2), // Items.Name.InitialDagger
+];
+
+/// Whether the client leaves an item of this template out of the backpack count.
+pub fn is_initial_item(template: Uuid) -> bool {
+    INITIAL_ITEMS.contains(&template)
+}
+
+/// How many slots the backpack uses now, as the client counts them: its
+/// instanced items, less the starter (Initial) gear.
+///
+/// The client's `ItemContainer.GetItemsUsedSpace` (libil2cpp RVA `0x1E5CBA4`)
+/// skips every item whose `Item.IsHiddenInInventory` or `Item.IsInitialItem`
+/// is true before it adds the item's space. Counting the starter set put the
+/// server two slots above the number the player sees (board item 47,
+/// HauDrauf 2026-12-28: 169 shown, 171 counted, so "keep 3 free" let him take
+/// one weapon at a time instead of three).
 pub fn backpack_used(inventory: &CompleteInventory) -> u64 {
-    inventory.backpack.items.0.len() as u64
+    inventory
+        .backpack
+        .items
+        .0
+        .values()
+        .filter(|item| !is_initial_item(item.item_template_id))
+        .count() as u64
 }
 
 /// How far gifted gear may fill the backpack.
@@ -609,6 +637,61 @@ mod tests {
     fn only_backpack_gear_takes_a_slot() {
         assert_eq!(backpack_used(&inventory(0)), 0);
         assert_eq!(backpack_used(&inventory(17)), 17);
+    }
+
+    fn with_initial_items(mut inv: CompleteInventory) -> CompleteInventory {
+        for (n, template) in INITIAL_ITEMS.iter().enumerate() {
+            inv.backpack.items.0.insert(
+                Uuid::from_u128(0x5000 + n as u128),
+                Item {
+                    item_template_id: *template,
+                    grade: None,
+                    tempering_level: 0,
+                    durability: 75.0,
+                    properties: ItemPropertiesAll::default(),
+                    arcane_tier: None,
+                },
+            );
+        }
+        inv
+    }
+
+    /// Board item 47: the client does not count the starter (Initial) gear, so
+    /// neither do we.
+    #[test]
+    fn initial_items_take_no_slot() {
+        let inv = with_initial_items(inventory(169));
+        assert_eq!(inv.backpack.items.0.len(), 172);
+        assert_eq!(backpack_used(&inv), 169);
+    }
+
+    /// HauDrauf's live character on 2026-12-28: inventory level 11, Load Bearer
+    /// rank 4 (175 slots, as his client shows), 169 counted pieces plus his
+    /// Initial armour and boots. Under the Free for All's "keep 3 free" all
+    /// three replacement weapons fit (169 + 3 = 172); counting the two starter
+    /// pieces left room for one.
+    #[test]
+    fn board_47_three_weapons_fit_at_169_of_175() {
+        let ch = character(11, 4);
+        assert_eq!(backpack_capacity(&ch, NOT_NEW_YEAR), 175);
+        let mut inv = inventory(169);
+        for (n, template) in INITIAL_ITEMS[..2].iter().enumerate() {
+            inv.backpack.items.0.insert(
+                Uuid::from_u128(0x5000 + n as u128),
+                Item {
+                    item_template_id: *template,
+                    grade: None,
+                    tempering_level: 0,
+                    durability: 75.0,
+                    properties: ItemPropertiesAll::default(),
+                    arcane_tier: None,
+                },
+            );
+        }
+        assert_eq!(
+            gear_room(&ch, &inv, GearLimit::KeepFree(3), NOT_NEW_YEAR),
+            3
+        );
     }
 
     /// 95 % of 120 is 114: a backpack at 110 takes four pieces, at 111 three,

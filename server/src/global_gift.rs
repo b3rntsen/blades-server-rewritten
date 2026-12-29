@@ -775,14 +775,10 @@ async fn global_gift_view(
 
     // An arena trophy-track town gift (HauDrauf #625): held in the live alt's own
     // server state, so another alt never sees it.
-    if entry
-        .server_state
-        .0
-        .arena_trophy_gifts
-        .contains_key(&gift_id)
-    {
+    if let Some(trophy_gift) = entry.server_state.0.arena_trophy_gifts.get(&gift_id) {
         let def = crate::arena::trophy_track::gift_def(
             gift_id,
+            trophy_gift.season_id,
             &app_state.static_data.global_shop_grants,
         )
         .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
@@ -1206,7 +1202,7 @@ pub async fn claim_global_gift(
                     if crate::arena::trophy_track::is_claimed(state, &gift_id) {
                         return Err(map_gift_err(GiftError::LimitReached));
                     }
-                    let def = crate::arena::trophy_track::gift_def(gift_id, &globals.static_data.global_shop_grants)
+                    let def = crate::arena::trophy_track::gift_def(gift_id, gift.season_id, &globals.static_data.global_shop_grants)
                         .ok_or_else(|| map_gift_err(GiftError::NotFound))?;
                     let mut reward = gifts::build_gift_reward(
                         &def,

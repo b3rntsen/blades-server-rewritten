@@ -144,6 +144,25 @@ pub mod happy_hour_trophies {
             .any(|id| uuid::Uuid::parse_str(id).is_ok_and(|t| t == template))
     }
 
+    /// Give a Hero's item its authored Arcane tier when it has none; returns
+    /// whether it changed. Anything else is left alone.
+    ///
+    /// Arcane II is a property of the prize ("dual assured": an enchant always
+    /// gets two bonus enchantments), not something a later step may forget. A
+    /// server older than #890 promoted Hero's stacks to instances WITHOUT a tier
+    /// (tracker #728, 2026-12-27): Dagmar enchanted all three in the minutes
+    /// before the repair stamped Arcane II, so they rolled the plain-item
+    /// secondary odds and the Helm drew none. An instance like that can still
+    /// sit in a saved alt, so the enchant path heals it before it rolls.
+    pub fn ensure_arcane_tier(item: &mut crate::user_data::Item) -> bool {
+        if item.arcane_tier.is_none() && is_trophy(item.item_template_id) {
+            item.arcane_tier = Some(ARCANE_TIER);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether this process loaded all five from `newblades_content.json`.
     ///
     /// Without the registry the server does not know the templates at all: a
@@ -475,6 +494,30 @@ mod tests {
         let reg = committed();
         assert!(!reg.content.is_empty());
         reg.validate(&parsed()).expect("registry valid");
+    }
+
+    fn item_json(template: &str, arcane: &str) -> crate::user_data::Item {
+        serde_json::from_str(&format!(
+            r#"{{"itemTemplateId":"{template}","durability":325.0,"properties":{{}}{arcane}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_heros_item_without_a_tier_gets_arcane_ii_and_nothing_else_changes() {
+        use happy_hour_trophies::{ARCANE_TIER, HEROS_HELM, ensure_arcane_tier};
+        // Dagmar's Helm on 2026-12-27 21:05: an instance with no arcaneTier.
+        let mut helm = item_json(HEROS_HELM, "");
+        assert!(ensure_arcane_tier(&mut helm));
+        assert_eq!(helm.arcane_tier, Some(ARCANE_TIER));
+        // Already tiered: untouched, even at a tier other than the authored one.
+        let mut tiered = item_json(HEROS_HELM, r#","arcaneTier":1"#);
+        assert!(!ensure_arcane_tier(&mut tiered));
+        assert_eq!(tiered.arcane_tier, Some(1));
+        // CONTROL: its base, a retail Dragonplate Helmet, stays without a tier.
+        let mut retail = item_json("a7630f30-40c4-4485-afee-eeeb95fb397d", "");
+        assert!(!ensure_arcane_tier(&mut retail));
+        assert_eq!(retail.arcane_tier, None);
     }
 
     #[test]

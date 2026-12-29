@@ -2843,8 +2843,8 @@ fn apply_reckless_fury(
     f.reckless_fury_until = Some(now + Duration::from_secs_f32(secs));
     f.reckless_fury_bonus = bonus;
     // Fury cannot block: drop any guard already up; `Fighter::can_block` keeps it down.
-    f.blocking_until = None;
-    f.block_raised_at = None;
+    // It still arms the 0.8 s re-raise cooldown, as every Blocking exit does (#953).
+    f.drop_guard_forced(now);
     let obj = f.net_object_id;
     info!(
         "combat: slot {caster_slot} RECKLESS FURY r{rank} for {secs:.2}s \
@@ -4329,7 +4329,7 @@ fn apply_shipped_effects_phased(
             f.paralyze_secs = secs;
             f.set_actor_state(ActorStateType::Paralyzed, now);
             f.clear_scheduled_states();
-            f.blocking_until = None;
+            f.drop_guard_forced(now);
             // `ActorParalyzedState$$OnEnter@0x1fd49f4` resets the combo (02 R7).
             f.reset_combo();
             // Frozen (5) is announced with the paralysis, but nothing tracked it, so its
@@ -4397,7 +4397,7 @@ fn try_paralyze(
     let stagger_removes = f.end_stagger_for_paralysis(now);
     f.set_actor_state(ActorStateType::Paralyzed, now);
     f.clear_scheduled_states();
-    f.blocking_until = None;
+    f.drop_guard_forced(now);
     // `ActorParalyzedState$$OnEnter@0x1fd49f4` resets the combo (02 R7).
     f.reset_combo();
     // The duration the op51 below announces is the duration the server must hold
@@ -8276,19 +8276,6 @@ fn begin_swing_animation(
     follow_delay
 }
 
-/// How long after a round goes live before a bot may take its first action.
-///
-/// **AUTHORED — this is not a shipped game-data value.** It was searched for and does
-/// not exist, because retail arena is human-vs-human: there is no bot in the shipped
-/// client, so Bethesda had nothing to tune. Specifically:
-///
-///   * `PvpDefaultSettings` (`dump.cs:427009`) is nine constants — health multiplier,
-///     stamina reduction, block/stagger timings, block multipliers — none round-start.
-///   * `PvpParameters` (`dump.cs:611404`) is thirteen fields — sidestep idle, charge
-///     anim modifier, `serverHitTime`, spawn distance, consumables — none round-start.
-const BOT_REACTION_MIN_SECS: f32 = 0.20;
-const BOT_REACTION_MAX_SECS: f32 = 0.30;
-const BOT_UNPREDICTABILITY_SIGMA: f32 = 10.0;
 const BOT_RESOURCE_SAVE_DELTA: f32 = 25.0;
 
 /// Drop a bot's guard the way a human's release does, so the client sees the same
@@ -8322,17 +8309,56 @@ fn bot_rng<'a>(
     f.bot_ai.rng.as_mut().unwrap()
 }
 
+/// How long after a round goes live before a bot may take its first action.
+///
+/// **AUTHORED — this is not a shipped game-data value.** It was searched for and does
+/// not exist, because retail arena is human-vs-human: there is no bot in the shipped
+/// client, so Bethesda had nothing to tune. Specifically:
+///
+///   * `PvpDefaultSettings` (`dump.cs:427009`) is nine constants — health multiplier,
+///     stamina reduction, block/stagger timings, block multipliers — none round-start.
+///   * `PvpParameters` (`dump.cs:611404`) is thirteen fields — sidestep idle, charge
+///     anim modifier, `serverHitTime`, spawn distance, consumables — none round-start.
+///
+/// The window itself now comes from the bot's strength tier
+/// ([`super::bot_strength`], tracker #842); tier 0 is the old 0.20–0.30 s.
 fn bot_draw_reaction_time(
     f: &mut super::state::Fighter,
     game_session_id: &str,
     slot: usize,
 ) -> Duration {
+    let s = bot_strength(f);
+    let (lo, hi) = (s.reaction_min_secs, s.reaction_max_secs);
     let rng = bot_rng(f, game_session_id, slot);
-    let mid = (BOT_REACTION_MIN_SECS + BOT_REACTION_MAX_SECS) * 0.5;
-    let sigma = (BOT_REACTION_MAX_SECS - BOT_REACTION_MIN_SECS) / 6.0;
-    let secs =
-        (mid + sigma * rng.gaussian_f32()).clamp(BOT_REACTION_MIN_SECS, BOT_REACTION_MAX_SECS);
+    let mid = (lo + hi) * 0.5;
+    let sigma = (hi - lo) / 6.0;
+    let secs = (mid + sigma * rng.gaussian_f32()).clamp(lo, hi);
     Duration::from_secs_f32(secs)
+}
+
+/// This bot's strength tier; tier 0 (the pre-#842 bot) until it is set.
+fn bot_strength(f: &super::state::Fighter) -> super::bot_strength::BotStrength {
+    f.bot_ai.strength.unwrap_or(super::bot_strength::TIERS[0])
+}
+
+/// Fix the bot's strength from its human opponent's cups, once per match and
+/// before the first reaction time is drawn (tracker #842).
+fn bot_settle_strength(combat: &mut MatchCombat, bot: usize, target: usize) {
+    if combat.fighters[bot].bot_ai.strength.is_some() {
+        return;
+    }
+    let cups = super::bot_strength::cups_from_loadout(&combat.fighters[target].loadout);
+    let s = super::bot_strength::strength_for_cups(cups.unwrap_or(0));
+    if s.tier > 0 {
+        info!(
+            "combat: slot {bot} bot strength tier {} (opponent cups {:?}, reaction {}-{} ms)",
+            s.tier,
+            cups,
+            (s.reaction_min_secs * 1000.0).round(),
+            (s.reaction_max_secs * 1000.0).round(),
+        );
+    }
+    combat.fighters[bot].bot_ai.strength = Some(s);
 }
 
 fn bot_reaction_time(
@@ -8565,8 +8591,9 @@ pub(super) fn bot_next_ready_ability(
             continue;
         }
         let mut score = bot_ability_score(f, &a.instance_uuid, a.level, snapshot);
+        let sigma = bot_strength(f).ability_noise_sigma;
         let rng = bot_rng(f, game_session_id, slot);
-        score += bot_noise(rng, BOT_UNPREDICTABILITY_SIGMA);
+        score += bot_noise(rng, sigma);
         candidates.push(Candidate {
             uuid: a.instance_uuid,
             score,
@@ -8621,7 +8648,8 @@ fn bot_choose_hold_and_factor(
     slot: usize,
     now: Instant,
 ) -> (Duration, f32) {
-    let roll = (bot_rng(f, game_session_id, slot).next_u64() % 3) as u8;
+    let word = bot_rng(f, game_session_id, slot).next_u64();
+    let roll = bot_strength(f).charge_roll(word);
     let s = charge_speed_multiplier(f, now);
     let params = f.loadout.charge_params();
     let min = params.min_damage_time(s);
@@ -8729,6 +8757,7 @@ pub fn on_tick(combat: &mut MatchCombat, now: Instant, debug_hold: bool) -> Vec<
         if combat.fighters[target].is_dead() {
             continue;
         }
+        bot_settle_strength(combat, bot, target);
         // AI-follows-fairplay: record what the opponent looks like on EVERY tick, so
         // a decision can read the state `lag` ago (`bot_perceived_snapshot`).
         bot_record_seen(combat, bot, target, now);
@@ -8814,6 +8843,25 @@ pub fn on_tick(combat: &mut MatchCombat, now: Instant, debug_hold: bool) -> Vec<
         // goes on to its attack decision instead.
         if snapshot.state == BotObservedState::Charging && combat.fighters[bot].can_block(now) {
             let f = &mut combat.fighters[bot];
+            // Report #960: the guard rises only from a state that may turn into one,
+            // the same gate a human's held block waits on (#652,
+            // `Fighter::guard_gate`): never out of the bot's own AutoAttack or
+            // FollowThrough, and out of its Recovery only after `recoveryToBlockTime`.
+            // Retail: 0 of 3,269 captured guard raises came from a swing state. The
+            // bot used to jump straight to Blocking ~0.21 s after its own swing,
+            // cutting the swing's animation short ("high block on its back swing") and
+            // stunning the player who answered the swing. Wait for the gate and decide
+            // again there; the opponent may no longer be charging by then.
+            if f.actor_state() != ActorStateType::Blocking {
+                match f.guard_gate(now) {
+                    super::state::GuardGate::Open => {}
+                    super::state::GuardGate::OpensAt(at) => {
+                        f.bot_ai.next_decision_at = Some(at);
+                        continue;
+                    }
+                    super::state::GuardGate::Closed => continue,
+                }
+            }
             if f.actor_state() != ActorStateType::Blocking && f.block_phase(now).is_none() {
                 f.clear_scheduled_states();
                 f.set_actor_state(ActorStateType::Blocking, now);
@@ -22448,6 +22496,63 @@ mod report_31_high_block_stun {
         }
     }
 
+    /// Report #960 (Dagmar: "How do opponents high block on their back swing?"). Prod
+    /// match 4bdd5689: the AI copy swung, and 211 ms later, still in its own swing,
+    /// raised a high guard against her answering charge and stunned her (three times
+    /// in one match). A guard rises only from a state that may turn into one
+    /// (`Fighter::guard_gate`, #652): never from AutoAttack or FollowThrough, and from
+    /// Recovery only after `recoveryToBlockTime`. The control is the same fight a
+    /// moment later: once the gate is open the bot still guards the live charge.
+    #[test]
+    fn report_960_a_bot_raises_no_guard_inside_its_own_swing() {
+        let now = Instant::now();
+        let mut c = combat(now, 1);
+        // The bot's decision is due inside its own swing, as on prod.
+        c.fighters[1].bot_ai.next_decision_at = Some(now + Duration::from_millis(1));
+        let _ = super::resolve_swing(&mut c, 1, 0, 1.0, now);
+        assert_eq!(
+            c.fighters[1].actor_state(),
+            ActorStateType::PlayerAutoAttack
+        );
+        c.fighters[0].set_actor_state(ActorStateType::Charging, now);
+        let gate =
+            Duration::from_secs_f32(c.fighters[1].loadout.charge_params().recovery_to_block_time);
+        let mut recovery_at = None;
+        let mut guard_at = None;
+        let mut t = now;
+        while t < now + Duration::from_secs(3) && guard_at.is_none() {
+            t += Duration::from_millis(5);
+            let before = c.fighters[1].actor_state();
+            super::on_tick(&mut c, t, false);
+            let after = c.fighters[1].actor_state();
+            if after == ActorStateType::PlayerRecovery && recovery_at.is_none() {
+                recovery_at = Some(c.fighters[1].state_entered);
+            }
+            if after == ActorStateType::Blocking {
+                assert!(
+                    !matches!(
+                        before,
+                        ActorStateType::PlayerAutoAttack | ActorStateType::PlayerFollowThrough
+                    ),
+                    "the bot raised its guard out of its own swing ({before:?})"
+                );
+                guard_at = Some(t);
+            }
+        }
+        let recovery_at = recovery_at.expect("the swing reaches Recovery");
+        let guard_at = guard_at.expect("control: the bot still guards the live charge");
+        assert!(
+            guard_at >= recovery_at + gate,
+            "guard {:?} after Recovery began; recoveryToBlockTime is {gate:?}",
+            guard_at.saturating_duration_since(recovery_at),
+        );
+        assert!(
+            guard_at <= recovery_at + gate + Duration::from_millis(20),
+            "the guard rises at the gate, not a whole reaction later: {:?}",
+            guard_at.saturating_duration_since(recovery_at),
+        );
+    }
+
     /// Every actor-state frame (gmid, stateId, tick) the bot's avatar put on viewer 0's
     /// wire, plus the tick of the first op29, while the engine is ticked every 5 ms
     /// from `from` to `until` with the round-end flush running first, as `engine.rs`
@@ -23700,6 +23805,103 @@ mod report_31_high_block_stun {
             due + t,
             "the restarted wait is now + the original per-match T",
         );
+    }
+
+    // -- Strength tier by the human's cups (tracker #842) ----------------------
+
+    /// One bot match driven for `secs` seconds of 5 ms ticks against a human
+    /// with `cups` (`None` = no `pvpTrophies` in the profile). Returns the bot's
+    /// tier, its per-match reaction time and when it began each wind-up.
+    fn bot_run_with_cups(cups: Option<i64>, secs: u64) -> (u8, Duration, Vec<Duration>) {
+        let now = Instant::now();
+        let mut c = combat(now, 1);
+        c.game_session_id = "ai-strength-842".into();
+        c.fighters[0].loadout.profile_character_json = match cups {
+            Some(n) => format!(r#"{{"name":"Human","pvpTrophies":{n}}}"#),
+            None => r#"{"name":"Human"}"#.into(),
+        };
+        // Keep both alive: this measures decisions, not who wins.
+        for f in c.fighters.iter_mut() {
+            f.max_health = 1_000_000;
+            f.health = f.max_health;
+        }
+        let mut swings = Vec::new();
+        let mut t = now;
+        while t < now + Duration::from_secs(secs) {
+            let before = c.fighters[1].bot_swing_at;
+            super::on_tick(&mut c, t, false);
+            if let Some(at) = c.fighters[1].bot_swing_at {
+                if before != Some(at) {
+                    // When the wind-up began (the decision), not when it releases.
+                    swings.push(t.duration_since(now));
+                }
+            }
+            t += Duration::from_millis(5);
+        }
+        let s = c.fighters[1]
+            .bot_ai
+            .strength
+            .expect("settled on the first tick");
+        let rt = c.fighters[1].bot_ai.reaction_time.expect("drawn");
+        (s.tier, rt, swings)
+    }
+
+    /// Below 2000 cups the bot is today's bot: the same reaction time and the same
+    /// wind-up schedule, tick for tick, as a human whose profile carries no cups
+    /// (the pre-#842 path, which reads tier 0).
+    #[test]
+    fn below_2000_cups_the_bot_is_unchanged() {
+        let old = bot_run_with_cups(None, 10);
+        assert_eq!(old.0, 0);
+        assert!(!old.2.is_empty(), "control: the bot swings at all");
+        let rt = old.1.as_secs_f32();
+        assert!(
+            (0.20..=0.30).contains(&rt),
+            "old 200-300 ms window, got {rt}"
+        );
+        for cups in [0, 1000, 1999] {
+            assert_eq!(bot_run_with_cups(Some(cups), 10), old, "cups {cups}");
+        }
+    }
+
+    #[test]
+    fn the_tier_follows_the_humans_cups_at_the_boundaries() {
+        for (cups, tier) in [(1999, 0), (2000, 1), (2499, 1), (2500, 2), (99_999, 6)] {
+            let (t, rt, _) = bot_run_with_cups(Some(cups), 1);
+            assert_eq!(t, tier, "cups {cups}");
+            let s = super::super::bot_strength::TIERS[tier as usize];
+            let secs = rt.as_secs_f32();
+            assert!(
+                (s.reaction_min_secs..=s.reaction_max_secs).contains(&secs),
+                "cups {cups}: reaction {secs} outside tier {tier}"
+            );
+        }
+    }
+
+    /// Same match, more cups: the bot reacts strictly faster at every tier and
+    /// opens its first wind-up earlier. (It does not swing MORE often: higher tiers
+    /// hold more swings to full charge, which takes longer — fewer, harder swings.)
+    #[test]
+    fn a_higher_tier_is_never_slower() {
+        let mut prev: Option<(Duration, Duration)> = None;
+        for tier in 0..=super::super::bot_strength::MAX_TIER as i64 {
+            let cups = if tier == 0 {
+                1000
+            } else {
+                2000 + (tier - 1) * 500
+            };
+            let (t, rt, swings) = bot_run_with_cups(Some(cups), 5);
+            assert_eq!(t as i64, tier);
+            let first = *swings.first().expect("the bot opens with a wind-up");
+            if let Some((prt, pfirst)) = prev {
+                assert!(rt < prt, "tier {tier}: {rt:?} not faster than {prt:?}");
+                assert!(
+                    first < pfirst,
+                    "tier {tier}: first wind-up {first:?} vs {pfirst:?}"
+                );
+            }
+            prev = Some((rt, first));
+        }
     }
 
     /// Match-level schedules are still round-scoped. Before this guard, a Frostbite

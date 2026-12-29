@@ -323,6 +323,15 @@ pub struct ServerState {
     /// with nothing owed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_gift_gear: Vec<crate::features::gift_capacity::DeferredGiftGear>,
+    /// HauDrauf's Abyss artifact chance (board item 30): how many Abyss floors at
+    /// or above floor 100 this character has completed, over ALL runs. Raised only
+    /// when a slice turns completed, so a replayed completion is not counted again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub abyss_floors_from_100: u64,
+    /// How many of the every-10 milestones of [`Self::abyss_floors_from_100`]
+    /// have been rolled. Raised before each roll, so no milestone rolls twice.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub abyss_artifact_rolls: u64,
     /// The supporter agents' memory for this character (web: Supporter → AI
     /// Agents): the last write in full so it can be undone, a short history, and
     /// the slow-sell queue. Server-only; rows written before the field load empty.
@@ -442,4 +451,8 @@ mod tests {
             state.current_character_renames
         );
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
