@@ -391,9 +391,23 @@ pub fn end_package_at_floor(
     run_seed: i64,
 ) -> RewardGrant {
     let mut grant = end_package(score, character_level, run_seed);
-    regrade_deep_floor_end_gems(&mut grant.stackable_items, floor, run_seed);
+    if character_level >= DEEP_FLOOR_END_GEMS_FROM_LEVEL {
+        regrade_deep_floor_end_gems(&mut grant.stackable_items, floor, run_seed);
+    }
     grant
 }
+
+/// The character level from which #490's deep-floor mix applies. Below it the
+/// `/end` soul gem keeps the grade [`end_package`] gives the character's level —
+/// graded down by level as a chest's are — at every floor.
+///
+/// HauDrauf, moderator board item 48 (2026-12-29), on soul gems: from level 45 no
+/// limit ("grundsätzlich keine Begrenzung zwischen Stufe 45 und 1xx"), and "die
+/// unteren Spielerstufen jeweils abfallend mit Seelensteinen wie in Truhen versorgen".
+/// Until then a level-5 character ending a run on floor 120+ was paid the same
+/// Grand/Glorious/Transcendent mix as a level-100 one. REVERT: set this to 0.
+pub const DEEP_FLOOR_END_GEMS_FROM_LEVEL: u64 =
+    crate::features::loot_level::TOP_LOOT_FROM_LEVEL as u64;
 
 /// The Abyss floor from which `/end`'s soul gems follow [`DEEP_FLOOR_END_GEM_MIX`].
 ///
@@ -1923,6 +1937,48 @@ mod tests {
         for seed in [1i64, -7, i64::MAX] {
             assert_eq!(end_package(50.0, 100, seed), end_package(50.0, 100, seed));
         }
+    }
+
+    /// Board item 48 (HauDrauf, 2026-12-29): #490's deep-floor mix only from level
+    /// 45. Below it a floor-120+ `/end` is exactly the character's own [`end_package`]
+    /// (graded by level, never above Grand); from 45 it is #490's mix, unchanged.
+    #[test]
+    fn deep_floor_end_gems_are_graded_by_level_below_45() {
+        assert_eq!(DEEP_FLOOR_END_GEMS_FROM_LEVEL, 45);
+        for level in [5u64, 10, 20, 30, 40, 44] {
+            let mut gem_runs = 0;
+            for seed in 0..3_000i64 {
+                let base = end_package(500.0, level, seed);
+                for floor in [120u32, 149] {
+                    let deep = end_package_at_floor(500.0, level, floor, seed);
+                    assert_eq!(deep, base, "level {level}, floor {floor}");
+                    if is_soul_gem_stack(&deep.stackable_items) {
+                        gem_runs += 1;
+                        let (id, _) = single_stack(&deep);
+                        assert!(soul_gem_grade(&id).unwrap() <= GRAND, "level {level}");
+                    }
+                }
+            }
+            assert!(gem_runs > 0, "level {level}: no gem /end to check");
+        }
+        // Low levels draw low grades at depth, the way a chest's are graded.
+        let worst = |level: u64| {
+            (0..3_000i64)
+                .filter_map(|seed| {
+                    let g = end_package_at_floor(500.0, level, 149, seed);
+                    is_soul_gem_stack(&g.stackable_items)
+                        .then(|| soul_gem_grade(&single_stack(&g).0).unwrap())
+                })
+                .max()
+                .unwrap()
+        };
+        assert!(worst(10) < worst(30));
+        assert!(worst(30) < worst(40));
+        // From 45 the deep floor still re-grades (no limit at 45-100+).
+        let regraded = (0..3_000i64).any(|seed| {
+            end_package_at_floor(500.0, 45, 149, seed) != end_package(500.0, 45, seed)
+        });
+        assert!(regraded, "#490 no longer applies at level 45");
     }
 
     /// Report #490 (HauDrauf, 2026-11-11): from floor 120 the `/end` soul gems are

@@ -32,13 +32,12 @@
 //! level-30 one Orichalcum, Dwarven and Quicksilver; from 60 retail paid only Dragon
 //! Bone and Dragon Scale.
 //!
-//! THE CAP. The material level is the character's loot level (#432: level 100 from
-//! 45), capped at [`MATERIAL_LEVEL_CAP`] = 80. A run's floors up to its starting
-//! level have enemies of exactly the floor's level (`slice_difficulty`), so floor 80
-//! is level 80: the Abyss never pays a smithing material above what floor 80 does.
-//! Retail's table pays the same two dragon materials from 60 to 100, so today the cap
-//! changes nothing at 81-100; lowering it (to 55, say) is what would keep the dragon
-//! materials out.
+//! NO CAP FROM 45. The material level is the character's loot level: its own level
+//! below 45, level 100 from 45 (#432) — so from 45 Dragon Bone and Dragon Scale,
+//! sized 1-7 by #438. #964 asked for a cap around floor 75-80; HauDrauf decided
+//! against it (board item 48, 2026-12-29): "Die Drachenschuppen und Knochen kommen
+//! ab Spieler Stufe 45, grundsätzlich keine Begrenzung zwischen Stufe 45 und 1xx."
+//! [`TOP_MATERIAL_LEVEL`] is the general top (100) a level past 100 is paid as.
 //!
 //! REVERT: set [`ENABLED`] to `false`. Every draw here is on its own seeded stream,
 //! so nothing else a run pays moves either way.
@@ -74,10 +73,10 @@ pub fn without<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// The highest level a smithing material is drawn at (#964: "a cap on what
-/// materials can be generated around floor 75 or 80"; 80 chosen). Floor 80 of a run
-/// is enemy level 80 (`slice_difficulty`: floor = level up to the run's start level).
-pub const MATERIAL_LEVEL_CAP: i64 = 80;
+/// The highest level a smithing material is drawn at: the top every loot source is
+/// paid as ([`crate::features::loot_level::TOP_LOOT_LEVEL`]), so no cap of its own
+/// (HauDrauf, board item 48: no limit between level 45 and 1xx).
+pub const TOP_MATERIAL_LEVEL: i64 = crate::features::loot_level::TOP_LOOT_LEVEL;
 
 /// Item template types replaced: weapon (2), armour (3), shield (9) — the game data's
 /// `items_template[].type`. Jewellery (ring 10, necklace 11) is kept.
@@ -119,17 +118,17 @@ pub fn is_smithing_material(id: &Uuid) -> bool {
 }
 
 /// The level a character of `character_level` draws smithing materials at: its loot
-/// level (#432: 100 from 45), capped at [`MATERIAL_LEVEL_CAP`].
+/// level (#432: 100 from 45).
 pub fn material_level(character_level: i64) -> i64 {
-    crate::features::loot_level::effective_loot_level(character_level).clamp(1, MATERIAL_LEVEL_CAP)
+    crate::features::loot_level::effective_loot_level(character_level).clamp(1, TOP_MATERIAL_LEVEL)
 }
 
-/// The smithing stacks retail's table paid near `material_level` (already capped),
+/// The smithing stacks retail's table paid near `material_level` (1..=[`TOP_MATERIAL_LEVEL`]),
 /// as (item, quantity, times observed).
 fn candidates_at(material_level: i64) -> &'static [BonusCandidate] {
     static BY_LEVEL: std::sync::OnceLock<Vec<Vec<BonusCandidate>>> = std::sync::OnceLock::new();
     let table = BY_LEVEL.get_or_init(|| {
-        (0..=MATERIAL_LEVEL_CAP)
+        (0..=TOP_MATERIAL_LEVEL)
             .map(|level| {
                 let mut c = crate::util::dungeon::retail_table_stacks_near_level(
                     level.max(1),
@@ -140,7 +139,7 @@ fn candidates_at(material_level: i64) -> &'static [BonusCandidate] {
             })
             .collect()
     });
-    &table[material_level.clamp(1, MATERIAL_LEVEL_CAP) as usize]
+    &table[material_level.clamp(1, TOP_MATERIAL_LEVEL) as usize]
 }
 
 /// The smithing materials a character of `character_level` can draw, each with its
@@ -271,22 +270,22 @@ mod tests {
         SMITHING_MATERIALS.iter().position(|m| m == id).unwrap()
     }
 
-    /// The cap: a level-45..150 character (paid as 100, #432) draws at 80, and
-    /// anything below 80 draws at its own level.
+    /// No cap: a level-45..150 character (paid as 100, #432) draws at 100, and
+    /// anything below 45 at its own level.
     #[test]
-    fn the_material_level_follows_the_character_and_stops_at_80() {
+    fn the_material_level_is_the_loot_level_with_no_cap() {
         assert_eq!(material_level(1), 1);
         assert_eq!(material_level(20), 20);
         assert_eq!(material_level(44), 44);
         for level in [45, 50, 63, 80, 100, 150] {
-            assert_eq!(material_level(level), MATERIAL_LEVEL_CAP, "level {level}");
+            assert_eq!(material_level(level), TOP_MATERIAL_LEVEL, "level {level}");
         }
-        assert_eq!(MATERIAL_LEVEL_CAP, 80);
+        assert_eq!(TOP_MATERIAL_LEVEL, 100);
     }
 
     /// Level scaling: only smithing materials, and they climb with the level — a
     /// level-5 character draws hide and iron, a level-30 one no hide or iron, the
-    /// cap only dragon materials.
+    /// top (from 45) only dragon materials.
     #[test]
     fn smithing_materials_scale_with_the_character_level() {
         for level in [1, 5, 10, 20, 30, 40, 44, 45, 50, 100] {
@@ -315,17 +314,18 @@ mod tests {
         assert!(top.iter().all(|(m, _)| tier(m) >= 17), "{top:?}");
     }
 
-    /// The cap holds: nothing above what level 80 draws, at any character level.
+    /// From 45 every character draws level 100's materials — Dragon Bone and Scale
+    /// only — and nothing else.
     #[test]
-    fn no_character_draws_above_the_floor_80_materials() {
-        let at_cap: Vec<Uuid> = candidate_materials(MATERIAL_LEVEL_CAP)
+    fn from_45_every_character_draws_the_dragon_materials() {
+        let top: Vec<Uuid> = candidate_materials(TOP_MATERIAL_LEVEL)
             .into_iter()
             .map(|(m, _)| m)
             .collect();
         for level in [45, 80, 81, 100, 149] {
             for seed in 0..2_000u64 {
                 let m = draw_material(level, seed).unwrap();
-                assert!(at_cap.contains(&m), "level {level}: {m}");
+                assert!(top.contains(&m), "level {level}: {m}");
             }
         }
     }
@@ -480,12 +480,12 @@ mod tests {
     }
 
     /// The replacement on one corpse: the gear goes, smithing material at the
-    /// character's (capped) level comes, and the floor is the same every time it is
+    /// character's level comes, and the floor is the same every time it is
     /// built, so the served floor and the paid corpse agree.
     #[test]
-    fn a_replaced_corpse_holds_a_capped_smithing_stack_and_is_stable() {
+    fn a_replaced_corpse_holds_a_levelled_smithing_stack_and_is_stable() {
         let game_data = game_data();
-        let at_cap: Vec<Uuid> = candidate_materials(MATERIAL_LEVEL_CAP)
+        let top: Vec<Uuid> = candidate_materials(TOP_MATERIAL_LEVEL)
             .into_iter()
             .map(|(m, _)| m)
             .collect();
@@ -540,7 +540,7 @@ mod tests {
                         let mut added = 0;
                         for (id, q) in &after {
                             if *q > before.get(id).copied().unwrap_or(0) {
-                                assert!(at_cap.contains(id), "level 100 drew {id}");
+                                assert!(top.contains(id), "level 100 drew {id}");
                                 added += 1;
                             }
                         }

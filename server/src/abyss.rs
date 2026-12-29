@@ -6038,11 +6038,11 @@ mod tests {
     /// nothing else a run pays: the same score schedule, every other rung and `/end`
     /// exactly as before, for the level-7 run from floor 1 AND the level-100 run from
     /// floor 149 (an Abyss change once fixed one and broke the other). Rung 260 pays
-    /// one smithing stack and no gear; at level 100 it is a floor-80 material.
+    /// one smithing stack and no gear; from level 45 it is a level-100 (dragon) material.
     #[test]
     fn smithing_964_moves_only_rung_260_at_low_and_deep_floors() {
         use blades_lib::features::abyss_smithing::{
-            MATERIAL_LEVEL_CAP, candidate_materials, is_smithing_material, without,
+            TOP_MATERIAL_LEVEL, candidate_materials, is_smithing_material, without,
         };
         for (level, start, count, kills) in [
             (7u32, 1u32, 30usize, MIXED_KILLS),
@@ -6051,7 +6051,7 @@ mod tests {
         ] {
             let before = without(|| payouts(level, start, count, kills));
             let after = payouts(level, start, count, kills);
-            let at_cap: Vec<Uuid> = candidate_materials(i64::from(MATERIAL_LEVEL_CAP))
+            let at_cap: Vec<Uuid> = candidate_materials(TOP_MATERIAL_LEVEL)
                 .into_iter()
                 .map(|(m, _)| m)
                 .collect();
@@ -6076,7 +6076,7 @@ mod tests {
                     assert_eq!(added.len(), 1, "L{level}: {:?}", g1.stackable_items);
                     assert!(is_smithing_material(added[0]));
                     if level >= 45 {
-                        assert!(at_cap.contains(added[0]), "L{level}: above the cap");
+                        assert!(at_cap.contains(added[0]), "L{level}: not a level-100 material");
                     }
                 }
             }
