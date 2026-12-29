@@ -446,6 +446,39 @@ pub(crate) fn artifact_slot_item(level: u64, seed: u64, owned: &HashSet<Uuid>) -
     }
 }
 
+/// The artifacts a character of `level` can no longer find in a chest: those whose
+/// tier's drop window ([`ARTIFACT_WINDOWS`]) ends below `level`, in
+/// [`ARTIFACT_LOOT`] order.
+///
+/// HauDrauf's Abyss rule (moderator board item 30, from Arwald's #724) pays "an
+/// artifact you can no longer get from level 45". At level 45 that is the 13
+/// artifacts of tiers 2-6 (windows end at 22, 27, 32, 37 and 43); from level 50
+/// the three tier-7 artifacts (window ends at 49) join them, which is #724's list
+/// of 16 no longer obtainable from 50. Tiers 8-10 drop at every higher level and
+/// are never in it.
+pub fn artifacts_retired_below(level: u64) -> Vec<Uuid> {
+    ARTIFACT_LOOT
+        .iter()
+        .filter(|(_, required, _, _)| {
+            ARTIFACT_WINDOWS
+                .iter()
+                .find(|(r, _, _)| r == required)
+                .is_some_and(|(_, _, last)| *last < level)
+        })
+        .map(|(template, _, _, _)| *template)
+        .collect()
+}
+
+/// An artifact template as a fresh reward piece, as retail paid one (untempered,
+/// unenchanted, the APK's full durability). `None` for a template that is not
+/// an artifact.
+pub fn artifact_reward_item(template: Uuid) -> Option<Item> {
+    ARTIFACT_LOOT
+        .iter()
+        .find(|(t, _, _, _)| *t == template)
+        .map(|(t, _, _, durability)| artifact_item(*t, *durability))
+}
+
 /// An artifact as retail paid it: untempered, unenchanted, full durability.
 fn artifact_item(template: Uuid, durability: f64) -> Item {
     Item {
@@ -1762,6 +1795,38 @@ mod tests {
     /// listings — and the APK's `LootEnhancementData` says why: a held artifact
     /// falls back to a `Legendary - High (Chests)` piece. Sephoris holds three
     /// Pandemonium from exactly this sequence.
+    /// Board item 30 / #724: the artifacts no longer found from level 45 are tiers
+    /// 2-6 (13); from level 50 the three tier-7 artifacts join them (#724's 16).
+    #[test]
+    fn retired_artifacts_are_13_at_45_and_16_from_50() {
+        let at_45 = artifacts_retired_below(45);
+        assert_eq!(at_45.len(), 13);
+        assert_eq!(artifacts_retired_below(49), at_45);
+        let from_50 = artifacts_retired_below(50);
+        assert_eq!(from_50.len(), 16);
+        assert_eq!(artifacts_retired_below(100), from_50);
+        let tier_7 = [
+            Uuid::from_u128(0x515450b1_ab21_4cbf_a8ed_c4e0e51df4c0), // Dragon's Blight
+            Uuid::from_u128(0x21f8b677_c1a9_4d5f_87ef_294fc6ba4ba5), // Ebony Blade
+            Uuid::from_u128(0xa0d7dd5e_692e_4fbb_bbf2_19c6a874f3f5), // Mehrunes' Razor
+        ];
+        for t in tier_7 {
+            assert!(!at_45.contains(&t) && from_50.contains(&t));
+        }
+        // Tiers 8-10 still drop at any level.
+        for still in [
+            Uuid::from_u128(0xca1e2d0f_b902_4c82_b8d6_e82b83dcc9e0), // Dawnbreaker
+            Uuid::from_u128(0x9107fb63_f88b_45fa_bca9_7fe2f9bceb2c), // Chillrend
+        ] {
+            assert!(!from_50.contains(&still));
+        }
+        assert!(from_50.iter().all(is_artifact));
+        let ring =
+            artifact_reward_item(Uuid::from_u128(0x05862206_b6db_4cd4_9f7a_ed2e03fc90af)).unwrap();
+        assert_eq!(ring.tempering_level, 0);
+        assert!(artifact_reward_item(Uuid::nil()).is_none());
+    }
+
     #[test]
     fn a_held_artifact_is_never_rolled_again() {
         for level in [3u64, 7, 15, 20, 27, 60] {
