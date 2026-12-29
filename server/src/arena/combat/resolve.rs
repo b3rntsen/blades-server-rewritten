@@ -2843,8 +2843,8 @@ fn apply_reckless_fury(
     f.reckless_fury_until = Some(now + Duration::from_secs_f32(secs));
     f.reckless_fury_bonus = bonus;
     // Fury cannot block: drop any guard already up; `Fighter::can_block` keeps it down.
-    f.blocking_until = None;
-    f.block_raised_at = None;
+    // It still arms the 0.8 s re-raise cooldown, as every Blocking exit does (#953).
+    f.drop_guard_forced(now);
     let obj = f.net_object_id;
     info!(
         "combat: slot {caster_slot} RECKLESS FURY r{rank} for {secs:.2}s \
@@ -4329,7 +4329,7 @@ fn apply_shipped_effects_phased(
             f.paralyze_secs = secs;
             f.set_actor_state(ActorStateType::Paralyzed, now);
             f.clear_scheduled_states();
-            f.blocking_until = None;
+            f.drop_guard_forced(now);
             // `ActorParalyzedState$$OnEnter@0x1fd49f4` resets the combo (02 R7).
             f.reset_combo();
             // Frozen (5) is announced with the paralysis, but nothing tracked it, so its
@@ -4397,7 +4397,7 @@ fn try_paralyze(
     let stagger_removes = f.end_stagger_for_paralysis(now);
     f.set_actor_state(ActorStateType::Paralyzed, now);
     f.clear_scheduled_states();
-    f.blocking_until = None;
+    f.drop_guard_forced(now);
     // `ActorParalyzedState$$OnEnter@0x1fd49f4` resets the combo (02 R7).
     f.reset_combo();
     // The duration the op51 below announces is the duration the server must hold
