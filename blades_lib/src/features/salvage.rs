@@ -96,10 +96,15 @@ pub fn len() -> usize {
 /// The recipe that salvages `item_template_id`. The client picks it the same way
 /// (`RecipeManager.GetSalvageRecipeForItem`), so this is what a well-formed request
 /// names anyway.
+///
+/// An item clone (`itemClones` in `newblades_content.json`, e.g. the Hero's items of
+/// report #942) has no recipe of its own here: the pack's clone row has a new uid, so
+/// it salvages exactly as its base does.
 fn recipe_for_template(item_template_id: &Uuid) -> Option<&'static SalvageRecipe> {
+    let base = crate::game_data::newblades_content::base_template(*item_template_id);
     table()
         .by_template
-        .get(item_template_id)
+        .get(&base)
         .and_then(|rid| table().recipes.get(rid))
 }
 
@@ -218,6 +223,33 @@ mod tests {
     }
     fn highest(_lo: u64, hi: u64) -> u64 {
         hi
+    }
+
+    /// Report #942: a Hero's item (an item clone) salvaged with the clone's own
+    /// pack-added recipe id yields what its base yields, never nothing.
+    #[test]
+    fn report_942_a_clone_salvages_as_its_base() {
+        let content: crate::game_data::newblades_content::NewbladesContent = serde_json::from_str(
+            include_str!("../../../deploy/static/newblades_content.json"),
+        )
+        .unwrap();
+        crate::game_data::newblades_content::install_clone_bases(content.clone_bases());
+        const DRAGONBONE_DAGGER: &str = "03b1e366-3d2a-48b8-99f2-f06be005e207";
+        const HEROS_KNIFE: &str = "a9481642-c956-5ceb-acc8-ed4a750a77e3";
+        let base = recipe_for_item(&u(DRAGONBONE_DAGGER)).expect("retail recipe");
+        let clone = recipe_for_item(&u(HEROS_KNIFE)).expect("clone resolves to its base");
+        assert!(std::ptr::eq(base, clone));
+        let item = |template: &str| SalvagedItem {
+            // The Hero's Knife's pack-added SalvagingRecipe row (clone_recipes.py uid).
+            recipe_id: u("4d68a6d3-8524-5b9c-9dad-0b0cd065df22"),
+            item_template_id: u(template),
+            tempering_level: 4,
+        };
+        let empty = HashMap::new();
+        let a = salvage_reward(&[item(HEROS_KNIFE)], &empty, &mut lowest);
+        let b = salvage_reward(&[item(DRAGONBONE_DAGGER)], &empty, &mut lowest);
+        assert!(!a.stackable_items.is_empty());
+        assert_eq!(a.stackable_items, b.stackable_items);
     }
 
     #[test]
