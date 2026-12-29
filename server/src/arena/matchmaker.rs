@@ -1342,41 +1342,165 @@ pub struct BotDraw {
     pub step: Option<(i32, i64)>,
 }
 
-/// Pure selection: from the candidate pool, choose a bot that is COMPLETE (renders),
-/// distinct from the human (not a self-match), and AS CLOSE TO THE HUMAN'S STRENGTH
-/// as the pool allows. Returns the chosen index, or `None` if none qualifies.
+/// How AI opponents are picked — level first, variety second, cups last.
 ///
-/// WHY THE STRENGTH TIER EXISTS (tracker #24)
+/// Tracker #945 / decision td-945 (owner, 2026-12-29: "yes — match by level").
+/// Tim (level 48, ~1,400 cups) had 34 AI fights in 7 days against only 16
+/// different opponents, the top three four times each, many of them level
+/// 72-78. The draw walked the human bracket ([`BRACKET_STEPS`]), which gates
+/// rated bots on cups AND level, so a mid-level player with many cups was
+/// pushed towards high-level bots with similar cups, and the tightest step that
+/// offered three was all he ever saw.
 ///
-/// The 30-second widening bracket at [`bracket_for`] governs HUMAN pairing only.
-/// Bots bypassed it entirely: selection filtered on complete + non-self and then
-/// rotated by gsid, so the pool's *level* never entered the decision. The reporter
-/// is level 43 and drew bots at levels 89, 93, 66 and 89 — every one of his six
-/// matches was a solo bot fallback — taking 30-48 % of his health per hit and dying
-/// in two or three. tracker #19 had already fixed exactly this for humans; the bot
-/// path was simply never wired to the same rule.
+/// Now level distance is the main criterion and cups are only a tie-break (the
+/// nearest-bot fallback ranks by level gap, then cup gap). The economy is not
+/// affected: a bot is priced at the human's own cups (`price_bot_profile_for_match`),
+/// whatever its own count. The fight's difficulty-by-cups scaling (#842/#898,
+/// `combat::bot_strength`) reads the human's cups too, so it is unchanged.
 ///
-/// The band is [`BRACKET_STEPS`] — the human bracket's own numbers. We hold NO
-/// retail matchmaking capture and no shipped matchmaking table, so there is no
-/// retail-derived band to use; the human bracket is the closest in-repo precedent
-/// and reusing its table by construction means a bot can never be a worse match
-/// than a human would have been allowed to be.
-///
-/// A bot draw has no arrival time to wait out (the whole pool is visible at once
-/// and the human has ALREADY waited out the solo-fallback timer to get here), so
-/// the steps are walked as a preference ladder, tightest first, and the first
-/// non-empty tier wins. Within a tier the gsid rotation is preserved, so variety
-/// across matches survives.
-///
-/// It is a PREFERENCE, never a gate: if no tier has anybody it falls back to the
-/// [`MIN_BOT_POOL`] nearest eligible bots (tracker #409), and if the human's skill
-/// could not be read, to the full eligible set, rather than refuse to start a match. An unfair bot beats no opponent at all,
-/// which is the same call `compatible` makes for humans.
+/// Every number here is a lever; to revert td-945, set `pool_target` to
+/// [`MIN_BOT_POOL`] and `recent_fights` to 3 (the old `avoid_recent_opponents`
+/// default).
+pub struct AiPickTuning {
+    /// Level windows (± levels from the player), tightest first. The widest is
+    /// the human bracket's widest level gap — a bot never sits further away than
+    /// a human could have, while anyone is inside it.
+    pub level_windows: &'static [i32],
+    /// Widen until a window holds this many fresh candidates (td-945 option A:
+    /// "at least ~30").
+    pub pool_target: usize,
+    /// When no window reaches `pool_target`, the widest window up to this gap
+    /// that still offers [`MIN_BOT_POOL`] is used — variety alone never pulls the
+    /// draw further than this from the player's level.
+    pub comfort_window: i32,
+    /// AI opponents from the player's last this-many solo fights are skipped
+    /// (td-945: "prefer ones the player hasn't met in their last 10 fights").
+    pub recent_fights: usize,
+}
+
+pub const AI_PICK: AiPickTuning = AiPickTuning {
+    level_windows: &[3, 6, 10, 15, 20],
+    pool_target: 30,
+    comfort_window: 10,
+    recent_fights: 10,
+};
+
+/// The tightest human-bracket step this candidate satisfies against the player,
+/// or `None`. Reporting only (logs, `should_widen`): a rated candidate is held
+/// to both axes, an unrated one to level alone (see [`is_rated`]).
+fn bracket_step_of(h: Skill, c: &BotCandidate) -> Option<(i32, i64)> {
+    let skill = c.2?;
+    BRACKET_STEPS.into_iter().find(|&step| {
+        if c.3 {
+            within_step(h, skill, step)
+        } else {
+            (h.level - skill.level).abs() <= step.0
+        }
+    })
+}
+
+/// Choose the level tier to draw from. `pool` is already filtered to eligible,
+/// fresh candidates. Returns the tier (indices into `candidates`) and whether it
+/// is inside the widest level window.
+fn level_tier(candidates: &[BotCandidate], pool: &[usize], h: Skill) -> (Vec<usize>, bool) {
+    let within = |w: i32| -> Vec<usize> {
+        pool.iter()
+            .copied()
+            .filter(|&i| {
+                candidates[i]
+                    .2
+                    .is_some_and(|c| (h.level - c.level).abs() <= w)
+            })
+            .collect()
+    };
+    let tiers: Vec<(i32, Vec<usize>)> = AI_PICK
+        .level_windows
+        .iter()
+        .map(|&w| (w, within(w)))
+        .collect();
+    // 1. The tightest window with a full pool to rotate through.
+    if let Some((_, t)) = tiers.iter().find(|(_, t)| t.len() >= AI_PICK.pool_target) {
+        return (t.clone(), true);
+    }
+    // 2. Otherwise the WIDEST window inside the comfort gap that offers a choice —
+    //    as much variety as we can have without leaving the player's level band.
+    if let Some((_, t)) = tiers
+        .iter()
+        .rev()
+        .find(|(w, t)| *w <= AI_PICK.comfort_window && t.len() >= MIN_BOT_POOL)
+    {
+        return (t.clone(), true);
+    }
+    // 3. Beyond the comfort gap: the tightest window that offers a choice, else
+    //    the widest non-empty one (tracker #49: never leave the bracket while
+    //    somebody is inside it).
+    if let Some((_, t)) = tiers.iter().find(|(_, t)| t.len() >= MIN_BOT_POOL) {
+        return (t.clone(), true);
+    }
+    if let Some((_, t)) = tiers.iter().rev().find(|(_, t)| !t.is_empty()) {
+        return (t.clone(), true);
+    }
+    // 4. Nobody inside even the widest window: the MIN_BOT_POOL nearest by level
+    //    gap, then cup gap for rated rows (tracker #409 — a level-6 player drew
+    //    81, 93 and 86 while 28, 40 and 43 were eligible). Unreadable rows last.
+    let mut nearest = pool.to_vec();
+    nearest.sort_by_key(|&i| match candidates[i].2 {
+        Some(c) => (
+            0u8,
+            (h.level - c.level).abs(),
+            if candidates[i].3 {
+                (h.trophies - c.trophies).abs()
+            } else {
+                0
+            },
+        ),
+        None => (1u8, i32::MAX, i64::MAX),
+    });
+    nearest.truncate(MIN_BOT_POOL);
+    (nearest, false)
+}
+
+/// [`pick_bot_index_avoiding`] with no fight history — the shape the older
+/// tests were written against.
+#[cfg(test)]
 fn pick_bot_index(
     candidates: &[BotCandidate],
     human_char_uuid: &str,
     human: Option<Skill>,
     gsid: Uuid,
+) -> Option<BotDraw> {
+    pick_bot_index_avoiding(candidates, human_char_uuid, human, gsid, &[])
+}
+
+/// Pure selection: from the candidate pool, choose a bot that is COMPLETE
+/// (renders), distinct from the human (not a self-match), NEAR THE HUMAN'S LEVEL,
+/// and not one of the human's recent AI opponents. Returns `None` only if no
+/// candidate is complete and distinct.
+///
+/// `recent` lists the character UUIDs of the player's recent AI opponents, most
+/// recent first. See [`AI_PICK`] for the rule and its levers (tracker #945).
+///
+/// History of the rule, which the tests still pin:
+/// * tracker #24 / #49 — bots used to ignore level entirely (a level-43 player
+///   drew 89, 93, 66, 89); the draw never leaves the level bracket while somebody
+///   is inside it.
+/// * tracker #409 — with nobody inside, take one of the NEAREST, not anyone.
+/// * 2026-09-18 — a tier must offer a choice ([`MIN_BOT_POOL`]), or one character
+///   is fought for ever.
+/// * tracker #945 — level, not cups, is the criterion; widen for a pool of
+///   ~30 inside the comfort band; skip the last 10 opponents.
+///
+/// It is a PREFERENCE, never a gate: an unfair or repeated bot beats no opponent.
+/// Freshness yields to level: if skipping recent opponents would push the draw
+/// outside every level window, the history is shortened (10 → 5 → 2 → 1 → 0)
+/// until a near-level opponent is available again — a rematch at your level beats
+/// a stranger 30 levels above you.
+fn pick_bot_index_avoiding(
+    candidates: &[BotCandidate],
+    human_char_uuid: &str,
+    human: Option<Skill>,
+    gsid: Uuid,
+    recent: &[String],
 ) -> Option<BotDraw> {
     let eligible: Vec<usize> = candidates
         .iter()
@@ -1392,95 +1516,48 @@ fn pick_bot_index(
     let seed = gsid.as_bytes()[0] as usize;
     let rotate = |pool: &[usize]| pool[seed % pool.len()];
 
-    let Some(h) = human else {
-        return Some(BotDraw {
-            index: rotate(&eligible),
-            step: None,
-        });
-    };
-    // Tightest-first, but a step must offer a CHOICE (see `MIN_BOT_POOL`). The
-    // steps are nested — a wider one's set contains the tighter one's — so walking
-    // outwards only ever adds candidates.
-    // Two different things are tracked, because they answer two questions.
-    // `tightest_step` is the best bracket this pairing COULD satisfy, which is
-    // what `step` has always meant and what `should_widen` reads. `widest_tier`
-    // is the biggest bracketed set, which is where the draw comes from when no
-    // single step offers a choice.
-    let mut tightest_step: Option<(i32, i64)> = None;
-    let mut widest_tier: Option<Vec<usize>> = None;
-    for step in BRACKET_STEPS {
-        let tier: Vec<usize> = eligible
+    let recent = &recent[..recent.len().min(AI_PICK.recent_fights)];
+    let mut keep = recent.len();
+    let mut last: Option<Vec<usize>> = None;
+    loop {
+        let avoid = &recent[..keep];
+        let fresh: Vec<usize> = eligible
             .iter()
             .copied()
             .filter(|&i| {
-                candidates[i].2.is_some_and(|c| {
-                    if candidates[i].3 {
-                        within_step(h, c, step)
-                    } else {
-                        // Unrated: its trophy count carries no information, so only
-                        // the level gate applies. Deliberately NOT a free pass —
-                        // level is still enforced, which is what keeps a level-43
-                        // player away from a level-68 bot (tracker #49).
-                        (h.level - c.level).abs() <= step.0
-                    }
-                })
+                !avoid
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&candidates[i].0))
             })
             .collect();
-        if tier.len() >= MIN_BOT_POOL {
-            return Some(BotDraw {
-                index: rotate(&tier),
-                step: Some(step),
-            });
-        }
-        if !tier.is_empty() {
-            if tightest_step.is_none() {
-                tightest_step = Some(step);
+        if !fresh.is_empty() {
+            let Some(h) = human else {
+                return Some(BotDraw {
+                    index: rotate(&fresh),
+                    step: None,
+                });
+            };
+            let (tier, in_band) = level_tier(candidates, &fresh, h);
+            if in_band || keep == 0 {
+                // With history fully dropped and still nobody in band, the
+                // nearest-of-everyone tier is the answer.
+                let tier = if in_band { tier } else { last.unwrap_or(tier) };
+                let index = rotate(&tier);
+                return Some(BotDraw {
+                    index,
+                    step: bracket_step_of(h, &candidates[index]),
+                });
             }
-            // The steps are nested, so the last non-empty one is the largest
-            // bracketed set — the most variety the bracket permits.
-            widest_tier = Some(tier);
+            // Out of band with history applied: remember the first (freshest)
+            // fallback, in case shortening the history finds nobody in band either.
+            last.get_or_insert(tier);
         }
+        if keep == 0 {
+            // Unreachable: `eligible` is non-empty, so `fresh` is too at keep 0.
+            return None;
+        }
+        keep /= 2;
     }
-    if let (Some(tier), Some(step)) = (widest_tier, tightest_step) {
-        // Nothing reached the minimum, so take the widest BRACKETED set — never
-        // the whole eligible pool.
-        //
-        // Widening to everyone here is tracker #49 in reverse: it drew a level-43
-        // player against a level-68 bot while a level-45 one sat inside the
-        // bracket. Variety is worth a step of match quality; it is not worth
-        // leaving the bracket while somebody inside it is available.
-        return Some(BotDraw {
-            index: rotate(&tier),
-            step: Some(step),
-        });
-    }
-    // Nobody inside even the widest step. Still take the NEAREST, not anyone.
-    //
-    // Tracker #409 (2026-10-17): a level-6 player drew roster bots at levels 81,
-    // 93 and 86 in a row while level-28, -40 and -43 ones were eligible, because
-    // this fallback rotated over the whole eligible set. Rank by level gap (then
-    // trophy gap, for rated rows) and rotate among the MIN_BOT_POOL closest, so
-    // variety survives without handing a beginner the strongest bot on the server.
-    // Rows whose skill could not be read sort last; with nobody readable the
-    // order is the pool's own, as before.
-    let mut nearest = eligible.clone();
-    nearest.sort_by_key(|&i| match candidates[i].2 {
-        Some(c) => (
-            0u8,
-            (h.level - c.level).abs(),
-            if candidates[i].3 {
-                (h.trophies - c.trophies).abs()
-            } else {
-                0
-            },
-        ),
-        None => (1u8, i32::MAX, i64::MAX),
-    });
-    nearest.truncate(MIN_BOT_POOL);
-    Some(BotDraw {
-        index: rotate(&nearest),
-        step: None,
-    })
 }
 
 /// Load a SOLO-match bot opponent: a real, COMPLETE, distinct character so the bot has a
@@ -1634,25 +1711,6 @@ fn live_pvp_trophies_from_loadout(lo: &crate::arena::combat::Loadout) -> Option<
     serde_json::from_str::<serde_json::Value>(&lo.profile_character_json)
         .ok()
         .and_then(|v| v.get("pvpTrophies").and_then(|x| x.as_i64()))
-}
-
-fn apply_recent_bot_avoidance(
-    rows: &mut Vec<CharacterDbEntryCharacterWalletInventory>,
-    human_char_uuid: &str,
-    avoid_recent: usize,
-    recent: &[Uuid],
-) {
-    if avoid_recent == 0 || recent.is_empty() {
-        return;
-    }
-    let eligible = rows
-        .iter()
-        .filter(|r| row_is_presentable(r) && !is_self_match(human_char_uuid, &r.id.to_string()))
-        .count();
-    if eligible <= avoid_recent {
-        return;
-    }
-    rows.retain(|r| !recent.contains(&r.id));
 }
 
 async fn recent_bot_opponents(
@@ -1812,21 +1870,24 @@ async fn pick_bot_loadout(
         .await
         .unwrap_or_default();
     drop_rows_of_logged_in_users(&mut rows, &lock_children);
+    // The player's recent AI opponents, skipped by the draw (tracker #945). The
+    // ranking config's `avoid_recent_opponents` can lengthen the history but not
+    // shorten it below `AI_PICK.recent_fights`.
     let ranking_config = ranking::load(db).await.config;
-    apply_recent_bot_avoidance(
-        &mut rows,
+    let recent: Vec<String> = recent_bot_opponents(
+        &mut conn,
         human_char_uuid,
-        ranking_config.bot.avoid_recent_opponents,
-        &recent_bot_opponents(
-            &mut conn,
-            human_char_uuid,
-            ranking_config.bot.avoid_recent_opponents,
-        )
-        .await,
-    );
+        AI_PICK
+            .recent_fights
+            .max(ranking_config.bot.avoid_recent_opponents),
+    )
+    .await
+    .iter()
+    .map(Uuid::to_string)
+    .collect();
 
     let mut candidates: Vec<BotCandidate> = rows.iter().map(candidate_of_row).collect();
-    let mut draw = pick_bot_index(&candidates, human_char_uuid, human, gsid);
+    let mut draw = pick_bot_index_avoiding(&candidates, human_char_uuid, human, gsid, &recent);
 
     // THE ROSTER IS A PREFERENCE, NOT A CAGE (tracker #49).
     //
@@ -1850,19 +1911,9 @@ async fn pick_bot_loadout(
         wide_rows.retain(|r| !busy.contains(&r.id.to_string().to_lowercase()));
         drop_rows_of_logged_in_users(&mut wide_rows, &logged_in);
         drop_rows_of_logged_in_users(&mut wide_rows, &lock_children);
-        apply_recent_bot_avoidance(
-            &mut wide_rows,
-            human_char_uuid,
-            ranking_config.bot.avoid_recent_opponents,
-            &recent_bot_opponents(
-                &mut conn,
-                human_char_uuid,
-                ranking_config.bot.avoid_recent_opponents,
-            )
-            .await,
-        );
         let wide_candidates: Vec<BotCandidate> = wide_rows.iter().map(candidate_of_row).collect();
-        if let Some(d) = pick_bot_index(&wide_candidates, human_char_uuid, human, gsid)
+        if let Some(d) =
+            pick_bot_index_avoiding(&wide_candidates, human_char_uuid, human, gsid, &recent)
             && d.step.is_some()
         {
             info!(
@@ -2997,37 +3048,214 @@ mod bot_pick_tests {
         assert!(debug_body.contains("loadouts.push(lo)"));
     }
 
-    #[test]
-    fn avoid_recent_removes_recent_bots_only_when_the_pool_can_spare_them() {
-        let recent = Uuid::from_u128(1);
-        let keep = Uuid::from_u128(2);
-        let other = Uuid::from_u128(3);
-        let mut rows = vec![
-            renderable_row(recent),
-            renderable_row(keep),
-            renderable_row(other),
-        ];
-        apply_recent_bot_avoidance(
-            &mut rows,
-            "00000000-0000-0000-0000-000000000000",
-            1,
-            &[recent],
-        );
-        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-        assert_eq!(ids, vec![keep, other]);
+    // ── tracker #945 / td-945: match AI by level, spread the opponents ─────────
 
-        let mut tiny = vec![renderable_row(recent)];
-        apply_recent_bot_avoidance(
-            &mut tiny,
-            "00000000-0000-0000-0000-000000000000",
-            1,
-            &[recent],
+    /// Tim's pool as the decision described it: plenty of bots near his level
+    /// (most of them with far fewer cups than his ~1,400) and a crowd of level
+    /// 72-78 bots whose cups sit right next to his.
+    fn tims_pool() -> Vec<BotCandidate> {
+        let mut pool = Vec::new();
+        for i in 0..30u32 {
+            // Levels 38..=58, cups 250..=830: near his level, far below his cups.
+            let level = 38 + (i % 21) as i32;
+            pool.push(cand_at(
+                &format!("aaaaaaaa-0000-0000-0000-{i:012}"),
+                level,
+                250 + 20 * i as i64,
+            ));
+        }
+        for i in 0..40u32 {
+            // Levels 72..=78, cups 1300..=1495: the ones he kept drawing.
+            pool.push(cand_at(
+                &format!("bbbbbbbb-0000-0000-0000-{i:012}"),
+                72 + (i % 7) as i32,
+                1300 + 5 * i as i64,
+            ));
+        }
+        pool
+    }
+
+    fn tim() -> Option<Skill> {
+        Some(Skill {
+            level: 48,
+            trophies: 1400,
+        })
+    }
+
+    /// Plays `fights` solo fights in a row, feeding each opponent back into the
+    /// history the way `recent_bot_opponents` does (most recent first).
+    fn simulate(pool: &[BotCandidate], me: &str, who: Option<Skill>, fights: usize) -> Vec<usize> {
+        let mut history: Vec<String> = Vec::new();
+        let mut drawn = Vec::new();
+        for f in 0..fights {
+            // A spread of gsid first bytes, as random gsids would give.
+            let seed = ((f * 97 + 13) % 256) as u8;
+            let d =
+                super::pick_bot_index_avoiding(pool, me, who, gsid_with_first_byte(seed), &history)
+                    .expect("a draw");
+            history.insert(0, pool[d.index].0.clone());
+            drawn.push(d.index);
+        }
+        drawn
+    }
+
+    #[test]
+    fn tims_case_draws_near_level_opponents() {
+        let drawn = simulate(&tims_pool(), NOBODY, tim(), 34);
+        let pool = tims_pool();
+        let near = drawn
+            .iter()
+            .filter(|&&i| (pool[i].2.unwrap().level - 48).abs() <= AI_PICK.comfort_window)
+            .count();
+        assert!(
+            near * 10 >= drawn.len() * 9,
+            "at least 90% of Tim's fights must be within ±{} levels, got {near}/{}",
+            AI_PICK.comfort_window,
+            drawn.len()
         );
+        assert!(
+            drawn.iter().all(|&i| pool[i].2.unwrap().level < 72),
+            "with 30 bots near his level available, no level 72-78 bot is drawn"
+        );
+    }
+
+    #[test]
+    fn the_repeat_penalty_spreads_34_fights_over_at_least_25_opponents() {
+        let pool = tims_pool();
+        let drawn = simulate(&pool, NOBODY, tim(), 34);
+        let distinct: std::collections::BTreeSet<_> = drawn.iter().collect();
+        assert!(
+            distinct.len() >= 25,
+            "34 fights should meet at least 25 different AI, met {}",
+            distinct.len()
+        );
+        // And nobody is met twice within 10 fights while the pool allows it.
+        for w in drawn.windows(AI_PICK.recent_fights + 1) {
+            let first = w[0];
+            assert!(
+                !w[1..].contains(&first),
+                "opponent {first} repeated within {} fights: {drawn:?}",
+                AI_PICK.recent_fights
+            );
+        }
+    }
+
+    /// THE CONTROL for the repeat penalty: with no history the same draw is free
+    /// to repeat, which is what the old 3-fight history allowed Tim.
+    #[test]
+    fn without_history_the_draw_repeats() {
+        let pool = tims_pool();
+        let first = super::pick_bot_index(&pool, NOBODY, tim(), gsid_with_first_byte(5))
+            .unwrap()
+            .index;
+        let again = super::pick_bot_index(&pool, NOBODY, tim(), gsid_with_first_byte(5))
+            .unwrap()
+            .index;
+        assert_eq!(first, again);
+        let avoided = super::pick_bot_index_avoiding(
+            &pool,
+            NOBODY,
+            tim(),
+            gsid_with_first_byte(5),
+            &[pool[first].0.clone()],
+        )
+        .unwrap()
+        .index;
+        assert_ne!(avoided, first, "the history must change the draw");
+    }
+
+    /// A tiny pool whose every member is in the history still yields a match,
+    /// and still prefers the one met longest ago.
+    #[test]
+    fn a_tiny_pool_falls_back_to_a_rematch() {
+        let pool = vec![
+            cand_at("cccccccc-0000-0000-0000-000000000001", 48, 1400),
+            cand_at("cccccccc-0000-0000-0000-000000000002", 49, 1390),
+        ];
+        let history = vec![pool[0].0.clone(), pool[1].0.clone()];
+        for seed in 0u8..=255 {
+            let d = super::pick_bot_index_avoiding(
+                &pool,
+                NOBODY,
+                tim(),
+                gsid_with_first_byte(seed),
+                &history,
+            )
+            .expect("a two-bot pool must still give a match");
+            assert_eq!(
+                d.index, 1,
+                "seed {seed}: the most recent opponent is skipped first"
+            );
+        }
+        let one = vec![pool[0].clone()];
         assert_eq!(
-            tiny.len(),
-            1,
-            "a one-entry pool cannot avoid its only opponent"
+            super::pick_bot_index_avoiding(&one, NOBODY, tim(), gsid_with_first_byte(0), &history)
+                .map(|d| d.index),
+            Some(0),
+            "a one-bot pool rematches rather than refuses"
         );
+    }
+
+    /// Freshness yields to level: if the only near-level bots are recent ones, a
+    /// rematch at your level beats a stranger 30 levels away.
+    #[test]
+    fn freshness_never_pushes_the_draw_out_of_the_level_band() {
+        let pool = vec![
+            cand_at("dddddddd-0000-0000-0000-000000000001", 48, 1400),
+            cand_at("dddddddd-0000-0000-0000-000000000002", 78, 1400),
+            cand_at("dddddddd-0000-0000-0000-000000000003", 80, 1400),
+        ];
+        let history = vec![pool[0].0.clone()];
+        for seed in 0u8..=255 {
+            let d = super::pick_bot_index_avoiding(
+                &pool,
+                NOBODY,
+                tim(),
+                gsid_with_first_byte(seed),
+                &history,
+            )
+            .unwrap();
+            assert_eq!(d.index, 0, "seed {seed}");
+        }
+    }
+
+    /// The history never lets the player fight themselves, and the case of the
+    /// candidate UUID does not matter.
+    #[test]
+    fn self_match_is_refused_even_with_history() {
+        let me = "eeeeeeee-0000-0000-0000-000000000001";
+        let pool = vec![
+            cand_at(me, 48, 1400),
+            cand_at("EEEEEEEE-0000-0000-0000-000000000002", 60, 1400),
+        ];
+        let history = vec!["eeeeeeee-0000-0000-0000-000000000002".to_string()];
+        for seed in 0u8..=255 {
+            let d = super::pick_bot_index_avoiding(
+                &pool,
+                me,
+                tim(),
+                gsid_with_first_byte(seed),
+                &history,
+            );
+            assert_eq!(d.map(|d| d.index), Some(1), "seed {seed}");
+        }
+        assert!(
+            super::pick_bot_index_avoiding(&pool[..1], me, tim(), gsid_with_first_byte(0), &[])
+                .is_none(),
+            "a pool holding only yourself has no opponent"
+        );
+    }
+
+    /// The widest AI level window is the human bracket's widest level gap, so a
+    /// bot is never further from the player than a human could be.
+    #[test]
+    fn the_ai_windows_end_at_the_human_bracket() {
+        assert_eq!(
+            AI_PICK.level_windows.last().copied(),
+            Some(BRACKET_STEPS[BRACKET_STEPS.len() - 1].0)
+        );
+        assert!(AI_PICK.level_windows.windows(2).all(|w| w[0] < w[1]));
+        assert!(AI_PICK.level_windows.contains(&AI_PICK.comfort_window));
     }
 
     /// `load_bot_loadout` has several return paths and could grow another. Marking
@@ -3670,7 +3898,9 @@ mod bot_pick_tests {
         let drawn: std::collections::BTreeSet<usize> = (0u8..64)
             .map(|b| {
                 let mut raw = [0u8; 16];
-                raw[0] = b.wrapping_mul(4);
+                // Consecutive first bytes. (This used `b * 4`, which aliases with
+                // a four-wide tier — since #945 all four sit inside ±10 levels.)
+                raw[0] = b;
                 super::pick_bot_index(&cands, human, me, Uuid::from_bytes(raw))
                     .expect("a draw")
                     .index
@@ -8118,7 +8348,7 @@ mod a_bot_is_a_copy {
             .find("rows.retain(|r| !busy.contains(")
             .expect("the primary pool is filtered");
         let draw = body
-            .find("pick_bot_index(&candidates")
+            .find("pick_bot_index_avoiding(&candidates")
             .expect("the draw happens");
         assert!(retain < draw, "the filter must run BEFORE the draw");
         assert!(
@@ -8144,7 +8374,7 @@ mod a_bot_is_a_copy {
             .find("drop_rows_of_logged_in_users(&mut rows, &logged_in)")
             .expect("the primary pool drops logged-in owners");
         let draw = body
-            .find("pick_bot_index(&candidates")
+            .find("pick_bot_index_avoiding(&candidates")
             .expect("the draw happens");
         assert!(primary < draw, "the filter must run BEFORE the draw");
         assert!(
