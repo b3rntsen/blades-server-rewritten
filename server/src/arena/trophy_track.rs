@@ -39,6 +39,30 @@
 //! so a match is judged by the season its character is stamped with — never by
 //! the wall clock, which would switch it on mid-season.
 //!
+//! # Season 5 (January 2027): milestone gifts instead of Thursday packs
+//!
+//! HauDrauf, moderator board item 34 (2026-12-23 06:01 and 08:22): "Bitte für
+//! Januar die Sigel und die Donnerstagstruhen aus der Arena entfernen. Dafür gibt
+//! es [ab 3000], alle 500 Punkte 20 Siegel, 100 GSG und je 500 von den 7
+//! Zutaten [aus den Donnerstagstruhen]." In the seasons named in
+//! [`MILESTONE_GIFT_SEASONS`] (Season 5, "Nyold: Annus Primus", only):
+//!
+//! * the 500-cup town gift is the **milestone gift** ([`milestone_gift_items`]):
+//!   20 Sigils, 100 Grand Soul Gems and 500 each of the seven enchanting
+//!   ingredients the Heroic Enchanter (Thursday) pack carries — **no** Heroic
+//!   Enchanter packs;
+//! * the milestones do not stop at [`TRACK_CEILING`]: past 20000 every 500 cups
+//!   still mints the milestone gift (no chest — the track's chests end at
+//!   20000), up to the loop guard [`MILESTONE_GUARD`];
+//! * everything else on the track (the 50-cup copies, the Legendary chest at
+//!   each 500-cup step up to 20000) is unchanged.
+//!
+//! The fight Sigil (`arena_bonus_rewards::match_sigil`) already ends on
+//! 2027-01-01 00:00 UTC, before Season 5 opens, so nothing pays a Sigil per
+//! ordinary arena fight in January. A gift minted in an earlier season keeps
+//! its own contents when claimed later: the contents follow the season stored
+//! with the gift, never the season live at claim time.
+//!
 //! # Revert
 //!
 //! `ARENA_TROPHY_TRACK_10K=0` in the arena env turns the whole track off without
@@ -91,6 +115,52 @@ pub fn card_hides_track_chests(promo: &super::arena_ladder::PromotionRewards) ->
 /// Server-side description of the gift (the client shows the generic gift copy).
 pub const GIFT_DESCRIPTION: &str = "Arena: 3x Heroic Enchanter pack for a 500-cup step";
 
+/// Season 5, "Nyold: Annus Primus" (production `arena_seasons` number 5,
+/// 2027-01-01 07:00 UTC to 2027-02-01 07:00 UTC).
+pub const SEASON_5: Uuid = uuid!("0c9cca63-a088-4df0-98f8-c178d3c15f8c");
+
+/// Seasons whose 500-cup town gift is the milestone gift (HauDrauf, board item
+/// 34) instead of 3x the Heroic Enchanter pack. Add a season id here to carry
+/// the rule into another month; remove it to go back to the packs.
+pub const MILESTONE_GIFT_SEASONS: [Uuid; 1] = [SEASON_5];
+
+/// The first milestone: "ab 3000" (HauDrauf, board item 34, 2026-12-23 08:22).
+pub const MILESTONE_FLOOR: i64 = 3000;
+
+/// Where milestone-only steps above [`TRACK_CEILING`] stop. Not a rule — a loop
+/// guard so a corrupt high-water mark cannot mint thousands of gifts; Season 4's
+/// best was 16960.
+pub const MILESTONE_GUARD: i64 = 100_000;
+
+/// Sigils in one milestone gift.
+pub const MILESTONE_SIGILS: u64 = 20;
+/// `SoulGem8`, the Grand Soul Gem.
+pub const GRAND_SOUL_GEM: Uuid = uuid!("68d7941e-8c8d-47bf-9f66-becb058f1817");
+/// Grand Soul Gems in one milestone gift ("100 GSG").
+pub const MILESTONE_GRAND_SOUL_GEMS: u64 = 100;
+/// Each ingredient in one milestone gift.
+pub const MILESTONE_INGREDIENT_EACH: u64 = 500;
+/// The seven enchanting ingredients of the Heroic Enchanter (Thursday) pack —
+/// the pack's non-soul-gem lines (its other four are Petty, Elevated, Grand and
+/// Glorious soul gems).
+pub const THURSDAY_PACK_INGREDIENTS: [(Uuid, &str); 7] = [
+    (uuid!("05b4dd6b-796f-4088-a772-0e33ea3db976"), "Frost Salts"),
+    (uuid!("f1c5c03c-5297-48fb-a9d2-5f32bffb467c"), "Fire Salts"),
+    (uuid!("10c54e43-a2a1-4833-9491-4c19149f43b5"), "Void Salts"),
+    (uuid!("9687d83c-aa7b-4cf3-a69f-0bba8204fa61"), "Glow Dust"),
+    (uuid!("07f380dd-f123-4ef7-9b12-8b9fdb03c3e1"), "Imp Stool"),
+    (uuid!("7116a2a8-ac2d-4cd9-8b7c-b80c397d3f50"), "Honeycomb"),
+    (uuid!("8b7d0044-3a38-4ee0-af45-d2892b0f508d"), "Deathbell"),
+];
+/// Server-side description of the milestone gift.
+pub const MILESTONE_GIFT_DESCRIPTION: &str =
+    "Arena: 20 Sigils, 100 Grand Soul Gems and 500 of each ingredient for a 500-cup milestone";
+
+/// Whether the 500-cup town gift in `season_id` is the milestone gift.
+pub fn milestone_gift_season(season_id: Uuid) -> bool {
+    MILESTONE_GIFT_SEASONS.contains(&season_id)
+}
+
 /// Seasons the track does not apply to: everything up to and including the one
 /// live on 2026-11-25 (season 3, ends 2026-11-28). From season 4 on, it applies.
 pub const SEASONS_BEFORE_TRACK: [Uuid; 4] = [
@@ -131,6 +201,9 @@ pub enum StepReward {
     Copy(&'static ArenaTier),
     /// A 500-cup step: Legendary chest + town gift.
     GiftStep,
+    /// A 500-cup milestone past [`TRACK_CEILING`] in a milestone-gift season:
+    /// the town gift only.
+    MilestoneOnly,
 }
 
 /// Offset 450 has no retail rung; its copies pay the 2400 rung (#625).
@@ -167,16 +240,41 @@ pub fn step_reward(threshold: i64) -> Option<StepReward> {
 /// Every paying step crossed when the high-water mark moves `old -> new`
 /// (exclusive of `old`, inclusive of `new`), ascending.
 pub fn steps_crossed(old_high_water: i64, new_high_water: i64) -> Vec<(i64, StepReward)> {
+    steps_crossed_in(old_high_water, new_high_water, false)
+}
+
+/// [`steps_crossed`], plus — when `milestones_past_ceiling` (a milestone-gift
+/// season) — a [`StepReward::MilestoneOnly`] every 500 cups above
+/// [`TRACK_CEILING`], up to [`MILESTONE_GUARD`].
+pub fn steps_crossed_in(
+    old_high_water: i64,
+    new_high_water: i64,
+    milestones_past_ceiling: bool,
+) -> Vec<(i64, StepReward)> {
     let lo = old_high_water.max(TRACK_FLOOR);
     let hi = new_high_water.min(TRACK_CEILING);
-    if hi <= lo {
-        return Vec::new();
+    let mut out: Vec<(i64, StepReward)> = if hi <= lo {
+        Vec::new()
+    } else {
+        let first = (lo / TRACK_STEP + 1) * TRACK_STEP;
+        (first..=hi)
+            .step_by(TRACK_STEP as usize)
+            .filter_map(|t| step_reward(t).map(|r| (t, r)))
+            .collect()
+    };
+    if milestones_past_ceiling {
+        let lo = old_high_water.max(TRACK_CEILING);
+        let hi = new_high_water.min(MILESTONE_GUARD);
+        if hi > lo {
+            let first = (lo / GIFT_STEP + 1) * GIFT_STEP;
+            out.extend(
+                (first..=hi)
+                    .step_by(GIFT_STEP as usize)
+                    .map(|t| (t, StepReward::MilestoneOnly)),
+            );
+        }
     }
-    let first = (lo / TRACK_STEP + 1) * TRACK_STEP;
-    (first..=hi)
-        .step_by(TRACK_STEP as usize)
-        .filter_map(|t| step_reward(t).map(|r| (t, r)))
-        .collect()
+    out
 }
 
 /// The town gift's `globalGiftId`: deterministic per (character, season, step),
@@ -234,10 +332,52 @@ pub fn pending(state: &ServerState) -> Vec<(Uuid, ArenaTrophyGift)> {
     out
 }
 
-/// The gift as a `globalGiftOverride`: the Heroic Enchanter pack's stackables
-/// times [`PACKS_PER_GIFT`], claimable once, no window. `None` when the pack is
-/// missing from the shop grants (the static data failed to load).
-pub fn gift_def(gift_id: Uuid, shop_grants: &HashMap<Uuid, RewardGrant>) -> Option<GiftDef> {
+/// The milestone gift's lines (board item 34): 20 Sigils, 100 Grand Soul Gems
+/// and 500 of each of the seven Thursday-pack ingredients, sorted by template.
+/// All stackables or currency, so a full backpack never holds any of it back.
+pub fn milestone_gift_items() -> Vec<GiftItem> {
+    let line = |item_template_id: Uuid, quantity: u64| GiftItem {
+        item_template_id,
+        quantity,
+        arcane_tier: None,
+        enchanting: Vec::new(),
+        jewel_grade: None,
+    };
+    let mut items = vec![
+        line(blades_lib::economy::SIGIL, MILESTONE_SIGILS),
+        line(GRAND_SOUL_GEM, MILESTONE_GRAND_SOUL_GEMS),
+    ];
+    items.extend(
+        THURSDAY_PACK_INGREDIENTS
+            .iter()
+            .map(|(id, _)| line(*id, MILESTONE_INGREDIENT_EACH)),
+    );
+    items.sort_by_key(|i| i.item_template_id);
+    items
+}
+
+/// The gift as a `globalGiftOverride`, by the season the gift was minted in
+/// (`ArenaTrophyGift::season_id`): the milestone gift in a
+/// [`MILESTONE_GIFT_SEASONS`] season, otherwise the Heroic Enchanter pack's
+/// stackables times [`PACKS_PER_GIFT`]. Claimable once, no window. `None` when
+/// the pack is needed but missing from the shop grants (the static data failed
+/// to load).
+pub fn gift_def(
+    gift_id: Uuid,
+    season_id: Uuid,
+    shop_grants: &HashMap<Uuid, RewardGrant>,
+) -> Option<GiftDef> {
+    if milestone_gift_season(season_id) {
+        return Some(GiftDef {
+            global_gift_id: gift_id,
+            items: milestone_gift_items(),
+            chests: Vec::new(),
+            start_time: 0,
+            end_time: 0,
+            claim_count_limit: 1,
+            description: Some(MILESTONE_GIFT_DESCRIPTION.into()),
+        });
+    }
     let pack = shop_grants.get(&HEROIC_ENCHANTER_PACK)?;
     if pack.stackable_items.is_empty() && pack.currencies.is_empty() {
         return None;
@@ -390,7 +530,7 @@ mod tests {
     #[test]
     fn the_town_gift_is_three_heroic_enchanter_packs() {
         let grants = shop_grants();
-        let def = gift_def(Uuid::nil(), &grants).expect("pack present");
+        let def = gift_def(Uuid::nil(), SEASON_4, &grants).expect("pack present");
         let total: u64 = def.items.iter().map(|i| i.quantity).sum();
         assert_eq!(total, 3 * 674);
         assert_eq!(def.items.len(), 11);
@@ -410,7 +550,7 @@ mod tests {
             let n: u64 = grants[&tier].stackable_items.values().sum();
             assert!(n < 674, "{tier} has {n}");
         }
-        assert!(gift_def(Uuid::nil(), &HashMap::new()).is_none());
+        assert!(gift_def(Uuid::nil(), SEASON_4, &HashMap::new()).is_none());
     }
 
     /// One gift per (character, season, step), however often it is recorded; a
@@ -572,6 +712,232 @@ mod tests {
         assert_eq!(card_chest_counts(&many), (0, CARD_TRACK_CHESTS));
         assert!(card_hides_track_chests(&many));
         assert_eq!(many.track_chests, many.chests.len());
+    }
+
+    // ---- Season 5 milestone gifts (HauDrauf, board item 34) ----
+
+    /// Production `arena_seasons` number 5 opens 2027-01-01 07:00 UTC and closes
+    /// 2027-02-01 07:00 UTC.
+    const SEASON_5_OPENS: i64 = 1_798_786_800;
+    const SEASON_5_CLOSES: i64 = 1_801_465_200;
+
+    fn quantity(def: &GiftDef, id: Uuid) -> u64 {
+        def.items
+            .iter()
+            .filter(|i| i.item_template_id == id)
+            .map(|i| i.quantity)
+            .sum()
+    }
+
+    /// The Season 5 gift is exactly 20 Sigils, 100 Grand Soul Gems and 500 of
+    /// each of the seven Thursday-pack ingredients — and no Heroic pack line
+    /// beyond those (no Petty, Elevated or Glorious soul gems).
+    #[test]
+    fn the_season_5_gift_is_sigils_grand_soul_gems_and_500_of_each_ingredient() {
+        let def = gift_def(Uuid::nil(), SEASON_5, &shop_grants()).expect("season 5 gift");
+        assert_eq!(def.items.len(), 9);
+        assert_eq!(quantity(&def, blades_lib::economy::SIGIL), 20);
+        assert_eq!(quantity(&def, GRAND_SOUL_GEM), 100);
+        for (id, name) in THURSDAY_PACK_INGREDIENTS {
+            assert_eq!(quantity(&def, id), 500, "{name}");
+        }
+        assert_eq!(def.claim_count_limit, 1);
+        assert!(def.chests.is_empty());
+        assert_eq!(def.description.as_deref(), Some(MILESTONE_GIFT_DESCRIPTION));
+        // Built without the shop grants: it does not depend on the pack.
+        let lines = |d: &GiftDef| {
+            d.items
+                .iter()
+                .map(|i| (i.item_template_id, i.quantity))
+                .collect::<Vec<_>>()
+        };
+        let bare = gift_def(Uuid::nil(), SEASON_5, &HashMap::new()).expect("no pack needed");
+        assert_eq!(lines(&bare), lines(&def));
+    }
+
+    /// The seven ingredients are the Heroic Enchanter (Thursday) pack's
+    /// non-soul-gem lines; Grand Soul Gem is one of its soul gems.
+    #[test]
+    fn the_seven_ingredients_are_the_thursday_packs_non_soul_gem_lines() {
+        let grants = shop_grants();
+        let pack = &grants[&HEROIC_ENCHANTER_PACK];
+        let soul_gems = [
+            uuid!("19ce1a65-057f-4f34-a0ed-27de7c085662"), // Petty
+            uuid!("a3351353-f613-4368-bac7-05783f857b07"), // Elevated
+            GRAND_SOUL_GEM,
+            uuid!("bafe6ed5-6473-4a4c-aef5-421d3af5c8cb"), // Glorious
+        ];
+        let mut ingredients: Vec<Uuid> = pack
+            .stackable_items
+            .keys()
+            .copied()
+            .filter(|id| !soul_gems.contains(id))
+            .collect();
+        ingredients.sort();
+        let mut ours: Vec<Uuid> = THURSDAY_PACK_INGREDIENTS
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        ours.sort();
+        assert_eq!(ingredients, ours);
+        assert!(pack.stackable_items.contains_key(&GRAND_SOUL_GEM));
+    }
+
+    /// Claimed, the gift credits the Sigils to the wallet and the rest to the
+    /// backpack as stackables — nothing is gear, so a full backpack defers nothing.
+    #[test]
+    fn the_season_5_gift_claims_as_wallet_sigils_and_stackables() {
+        let def = gift_def(Uuid::nil(), SEASON_5, &HashMap::new()).unwrap();
+        let reward = blades_lib::features::gifts::build_gift_reward(
+            &def,
+            &HashMap::new(),
+            &blades_lib::features::repair::RepairData::default(),
+        );
+        assert_eq!(
+            reward.currencies.get(&blades_lib::economy::SIGIL),
+            Some(&20)
+        );
+        assert_eq!(reward.currencies.len(), 1);
+        assert_eq!(reward.stackable_items.get(&GRAND_SOUL_GEM), Some(&100));
+        assert_eq!(reward.stackable_items.len(), 8);
+        assert!(reward.items.is_empty(), "no gear");
+        assert!(reward.chests.is_empty());
+    }
+
+    /// Other seasons keep 3x the Heroic Enchanter pack: Season 4 (whose gifts
+    /// may still be claimed in January) and any later, unnamed season.
+    #[test]
+    fn other_seasons_keep_the_heroic_enchanter_packs() {
+        let grants = shop_grants();
+        for season in [SEASON_4, Uuid::from_u128(0x6)] {
+            let def = gift_def(Uuid::nil(), season, &grants).unwrap();
+            assert_eq!(def.items.len(), 11, "{season}");
+            assert_eq!(def.items.iter().map(|i| i.quantity).sum::<u64>(), 3 * 674);
+            assert_eq!(quantity(&def, blades_lib::economy::SIGIL), 0);
+            assert_eq!(def.description.as_deref(), Some(GIFT_DESCRIPTION));
+            assert!(!milestone_gift_season(season));
+        }
+        assert!(milestone_gift_season(SEASON_5));
+    }
+
+    /// Crossing 3000 in Season 5 mints one milestone (with 3000's Legendary
+    /// chest, as before); nothing below 3000 is a milestone.
+    #[test]
+    fn season_5_pays_the_first_milestone_at_3000() {
+        let at = |o, n| arena_ladder::promotion_rewards_in_season(o, n, 86, SEASON_5);
+        let first = at(2990, 3010);
+        assert_eq!(first.town_gift_thresholds, vec![MILESTONE_FLOOR]);
+        assert_eq!(first.chests, vec![(5, 86)]);
+        assert!(
+            at(2500, 2999).town_gift_thresholds.is_empty(),
+            "2500 is not one"
+        );
+        assert!(at(0, 2999).town_gift_thresholds.is_empty());
+    }
+
+    /// One fight that lifts the high-water mark across several milestones mints
+    /// every one of them, in order.
+    #[test]
+    fn season_5_pays_every_milestone_crossed_in_one_fight() {
+        let promo = arena_ladder::promotion_rewards_in_season(2900, 4100, 86, SEASON_5);
+        assert_eq!(promo.town_gift_thresholds, vec![3000, 3500, 4000]);
+        let mut state = ServerState::default();
+        let ch = Uuid::from_u128(0x34);
+        for &t in &promo.town_gift_thresholds {
+            assert!(record_gift(
+                &mut state,
+                ch,
+                SEASON_5,
+                t,
+                SEASON_5_OPENS + 60
+            ));
+        }
+        let pending_thresholds: Vec<i64> =
+            pending(&state).iter().map(|(_, g)| g.threshold).collect();
+        assert_eq!(pending_thresholds, vec![3000, 3500, 4000]);
+    }
+
+    /// No double pay: the high-water mark only crosses a milestone once, and a
+    /// milestone recorded again (a replayed fight) mints nothing; a claimed
+    /// milestone stays claimed.
+    #[test]
+    fn season_5_never_pays_a_milestone_twice() {
+        let at = |o, n| arena_ladder::promotion_rewards_in_season(o, n, 86, SEASON_5);
+        assert_eq!(at(2990, 3010).town_gift_thresholds, vec![3000]);
+        // The next fight starts from the raised high-water mark.
+        assert!(at(3010, 3490).town_gift_thresholds.is_empty());
+        // Dropping below and climbing back does not move the high-water mark.
+        assert!(at(3010, 3010).town_gift_thresholds.is_empty());
+
+        let ch = Uuid::from_u128(0x35);
+        let mut state = ServerState::default();
+        assert!(record_gift(&mut state, ch, SEASON_5, 3000, 1));
+        assert!(!record_gift(&mut state, ch, SEASON_5, 3000, 2));
+        assert_eq!(state.arena_trophy_gifts.len(), 1);
+        state.gift_claims.insert(gift_id(ch, SEASON_5, 3000), 1);
+        assert!(!record_gift(&mut state, ch, SEASON_5, 3000, 3));
+        assert!(pending(&state).is_empty());
+        // Alts are separate players: another character has its own milestone.
+        assert_ne!(
+            gift_id(Uuid::from_u128(0x36), SEASON_5, 3000),
+            gift_id(ch, SEASON_5, 3000)
+        );
+    }
+
+    /// In Season 5 the milestones go on past 20000 (town gift only, no chest);
+    /// in other seasons the track still ends at 20000.
+    #[test]
+    fn season_5_milestones_continue_past_20000() {
+        let s5 = arena_ladder::promotion_rewards_in_season(19_900, 21_100, 86, SEASON_5);
+        assert_eq!(s5.town_gift_thresholds, vec![20_000, 20_500, 21_000]);
+        assert_eq!(
+            s5.chests.iter().filter(|c| c.0 == 5).count(),
+            1,
+            "20000's chest only"
+        );
+        let s4 = arena_ladder::promotion_rewards_in_season(19_900, 21_100, 86, SEASON_4);
+        assert_eq!(s4.town_gift_thresholds, vec![20_000]);
+        assert_eq!(s5.chests, s4.chests, "the chests are unchanged");
+        // Bounded by the loop guard, however wild the mark.
+        let wild = steps_crossed_in(0, i64::MAX, true);
+        assert_eq!(wild.last().map(|s| s.0), Some(MILESTONE_GUARD));
+        // Starting above the ceiling crosses only the milestones past it.
+        assert_eq!(
+            steps_crossed_in(20_000, 20_999, true),
+            vec![(20_500, StepReward::MilestoneOnly)]
+        );
+    }
+
+    /// Other seasons' payouts are unchanged by the Season 5 rule.
+    #[test]
+    fn season_5_rule_leaves_other_seasons_unchanged() {
+        for season in [SEASON_4, Uuid::from_u128(0x7)] {
+            assert_eq!(
+                arena_ladder::promotion_rewards_in_season(2501, 30_000, 86, season),
+                arena_ladder::promotion_rewards_with_track(2501, 30_000, 86, true),
+            );
+        }
+        assert!(arena_ladder::promotion_rewards_in_season(2990, 3010, 86, SEASON_3).is_empty());
+        // Below 2500 Season 5 pays the retail ladder, as every season does.
+        assert_eq!(
+            arena_ladder::promotion_rewards_in_season(180, 2400, 86, SEASON_5),
+            arena_ladder::promotion_rewards(180, 2400, 86)
+        );
+    }
+
+    /// No Sigil is paid per ordinary arena fight anywhere in Season 5: the
+    /// December fight Sigil ends before the season opens.
+    #[test]
+    fn no_fight_sigil_in_season_5() {
+        use crate::arena::arena_bonus_rewards::{MatchFinish, match_sigil};
+        for t in [
+            SEASON_5_OPENS,
+            SEASON_5_OPENS + 86_400 * 15,
+            SEASON_5_CLOSES - 1,
+        ] {
+            assert_eq!(match_sigil(MatchFinish::Won, t), 0);
+            assert_eq!(match_sigil(MatchFinish::Lost, t), 0);
+        }
     }
 
     /// The card's arena/level never moves past arena 6 level 1.
