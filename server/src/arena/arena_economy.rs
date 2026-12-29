@@ -2505,6 +2505,7 @@ mod report_797_tests {
                 opponent_trophies_for_pricing: own,
                 h2h,
                 h2h_pair_matches_today: pair_today,
+                own_h2h_bonus_fights_today: 0,
             },
         )
     }

@@ -2545,6 +2545,7 @@ impl MatchInstance {
                             opponent_trophies_for_pricing: opponent_trophies,
                             h2h: h2h_match,
                             h2h_pair_matches_today: self.ranking.h2h_pair_matches_today,
+                            own_h2h_bonus_fights_today: self.ranking.bonus_fights_today(slot),
                         },
                     ),
                 );
@@ -2603,6 +2604,7 @@ impl MatchInstance {
                 opponent_trophies_for_pricing: opponent_trophies,
                 h2h: h2h_match,
                 h2h_pair_matches_today: self.ranking.h2h_pair_matches_today,
+                own_h2h_bonus_fights_today: self.ranking.bonus_fights_today(slot),
             };
             let trophy_delta = no_cups_in_test_fight(
                 test_fight,
@@ -8187,6 +8189,29 @@ pub(in crate::arena::combat) mod tests {
         assert_eq!(got, 588 + 40 + 50);
     }
 
+    /// #949: under the 8000 rule the card pays the human's own daily bonus count
+    /// (slot 0), not the pair's: +32 for a 2-0 win, +15 while under 3 fights.
+    #[test]
+    fn h2h_8000_rule_pays_the_slots_own_daily_bonus() {
+        let ctx = |own_today: usize| crate::arena::ranking::MatchRankingContext {
+            config: crate::arena::ranking::RankingConfig {
+                cups_rule: crate::arena::ranking::CupsRule::Haudrauf8000,
+                ..Default::default()
+            },
+            h2h_pair_matches_today: 0,
+            h2h_bonus_fights_today: vec![own_today, 0],
+            ..Default::default()
+        };
+        let opp = || opponent_loadout("Meryl Andra", Some(455));
+        assert_eq!(human_post_trophies_after_match(opp(), 2, 588, true, ctx(2)), 588 + 47);
+        assert_eq!(human_post_trophies_after_match(opp(), 2, 588, true, ctx(3)), 588 + 32);
+        assert_eq!(human_post_trophies_after_match(opp(), 2, 8000, false, ctx(0)), 8000 - 12);
+        // An AI copy is an AI opponent: +24 for the 2-0, no bonus.
+        let mut bot = opp();
+        bot.display_name = "Meryl Andra (AI)".into();
+        assert_eq!(human_post_trophies_after_match(bot, 1, 588, true, ctx(0)), 588 + 24);
+    }
+
     #[test]
     fn h2h_flat_final_trophies_still_floor_at_zero() {
         let got = human_post_trophies_after_match(
@@ -8198,6 +8223,7 @@ pub(in crate::arena::combat) mod tests {
                 config: crate::arena::ranking::RankingConfig::default(),
                 h2h_pair_matches_today: 3,
                 realm: crate::realm::Realm::Real,
+                ..Default::default()
             },
         );
         assert_eq!(got, 0);
