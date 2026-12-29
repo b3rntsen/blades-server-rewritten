@@ -14,7 +14,8 @@
 //! * Rungs 50 and 360 grant a CHEST and are fully deterministic: the tier never
 //!   varies within a rung (22 and 50 observations), and the chest's level is the
 //!   character's own level in 72 of 72 observations. No table, just the rule.
-//! * Every other rung grants a stackable item — or gear, at rung 260 — drawn
+//! * Every other rung grants a stackable item — or gear, at rung 260, which #964
+//!   pays as a smithing material instead (see `abyss_smithing`) — drawn
 //!   from a pool. Those are whole observed results with counts, the same shape
 //!   as `enemy_loot.json` and for the same reason: a result is what retail
 //!   produced, kept whole.
@@ -864,6 +865,12 @@ fn borrow_from_above<'a>(
 /// and seeds with its own score, so 970 and 1450 are separate draws (#424).
 fn rung_reward(rung: &Rung, at: u32, real_level: u64, run_seed: i64) -> RewardGrant {
     let mut grant = rung_reward_drawn(rung, at, real_level, run_seed);
+    // Smithing materials instead of the rung-260 armour (#964), before #438 sizes them.
+    crate::features::abyss_smithing::pay_rung(
+        &mut grant,
+        real_level,
+        mix((run_seed as u64) ^ u64::from(at).rotate_left(17) ^ 0x0964_7E40),
+    );
     // The three best soul gems at 45-48 (owner-approved deviation from retail, #388).
     crate::features::beginner_economy::top_soul_gems(
         &mut grant.stackable_items,
@@ -1176,14 +1183,17 @@ mod tests {
         );
     }
 
-    /// Gear at rung 260 must come out as a real item with a fresh instance id.
+    /// Gear at rung 260 must come out as a real item with a fresh instance id. Since
+    /// #964 the paid rung is a smithing stack instead ([`crate::features::abyss_smithing`]);
+    /// the draw underneath it, which `ENABLED = false` pays again, still mints gear.
     #[test]
     fn gear_rungs_mint_an_instance_id() {
         let mut ids = std::collections::HashSet::new();
         let mut with_gear = 0;
         for seed in 0..60i64 {
-            let (score, grant) = next_future_reward(259.0, 50, seed).unwrap();
+            let (score, _) = next_future_reward(259.0, 50, seed).unwrap();
             assert_eq!(score, 260);
+            let grant = rung_reward_drawn(rung_at(260).unwrap(), 260, 50, seed);
             for item in &grant.items {
                 with_gear += 1;
                 assert!(!item.item.item_template_id.is_nil());
@@ -1193,6 +1203,34 @@ mod tests {
         }
         assert!(with_gear > 0, "rung 260 granted no gear at all");
         assert!(ids.len() > 1, "every run was handed the same instance id");
+    }
+
+    /// #964 replaces every rung item, which is right only while the rung corpus
+    /// holds weapons, armour and shields alone — no jewellery to keep.
+    #[test]
+    fn every_rung_item_is_a_weapon_armour_or_shield() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static/parsed.json");
+        let game_data: crate::game_data::GameData =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read parsed.json"))
+                .expect("parse game data");
+        let mut seen = 0;
+        for rung in &corpus().rungs {
+            for result in &rung.results {
+                for item in &result.reward.items {
+                    seen += 1;
+                    assert!(
+                        crate::features::abyss_smithing::is_replaced_gear(
+                            &game_data,
+                            &item.item_template_id
+                        ),
+                        "rung {}: {} is not a weapon, armour or shield",
+                        rung.score,
+                        item.item_template_id
+                    );
+                }
+            }
+        }
+        assert!(seen > 0, "the rung corpus holds no gear: the test is vacuous");
     }
 
     /// The thin rungs are recorded as thin. If an observation count silently
@@ -1432,7 +1470,9 @@ mod tests {
         }
         // A band without its own observation borrows the nearest one in level: a
         // level-50 character's rung 260 is the level-66/81 Glass gear, not Hide.
-        let gear = future_reward_for_rung(260, 50, 1).unwrap();
+        // (The draw before #964 replaces the gear with a smithing stack.)
+        let gear = rung_reward_drawn(rung_at(260).unwrap(), 260, 50, 1);
+        assert!(!gear.items.is_empty());
         let hide_helmet = uuid("4a9fd901-aaf8-40bd-941e-971febf4daf8");
         assert!(
             gear.items

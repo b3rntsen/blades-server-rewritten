@@ -4553,8 +4553,14 @@ mod tests {
     /// The gear rung's instance id is a function of the per-character seed, so a
     /// second run advertises the same id. Paying it must not overwrite the copy the
     /// player already holds.
+    /// Pinned before #964, which pays smithing materials for gear: run with it off
+    /// ([`blades_lib::features::abyss_smithing::without`]).
     #[test]
     fn a_held_gear_id_is_reminted_not_overwritten() {
+        blades_lib::features::abyss_smithing::without(a_held_gear_id_is_reminted_not_overwritten_before_964)
+    }
+
+    fn a_held_gear_id_is_reminted_not_overwritten_before_964() {
         let (mut run, mut player) = gauge_fixture();
         let gear = abyss_rewards::future_reward_for_rung(260, 40, run.seed).unwrap();
         assert_eq!(gear.items.len(), 1, "rung 260 grants one piece of gear");
@@ -6028,6 +6034,56 @@ mod tests {
             .collect()
     }
 
+    /// #964 (smithing materials instead of weapons and armour) moves rung 260 and
+    /// nothing else a run pays: the same score schedule, every other rung and `/end`
+    /// exactly as before, for the level-7 run from floor 1 AND the level-100 run from
+    /// floor 149 (an Abyss change once fixed one and broke the other). Rung 260 pays
+    /// one smithing stack and no gear; at level 100 it is a floor-80 material.
+    #[test]
+    fn smithing_964_moves_only_rung_260_at_low_and_deep_floors() {
+        use blades_lib::features::abyss_smithing::{
+            MATERIAL_LEVEL_CAP, candidate_materials, is_smithing_material, without,
+        };
+        for (level, start, count, kills) in [
+            (7u32, 1u32, 30usize, MIXED_KILLS),
+            (50, 40, 30, MIXED_KILLS),
+            (100, 149, 4, DEEP_FLOOR_KILLS),
+        ] {
+            let before = without(|| payouts(level, start, count, kills));
+            let after = payouts(level, start, count, kills);
+            let at_cap: Vec<Uuid> = candidate_materials(i64::from(MATERIAL_LEVEL_CAP))
+                .into_iter()
+                .map(|(m, _)| m)
+                .collect();
+            let mut rung_260 = 0;
+            for (was, now) in before.iter().zip(&after) {
+                assert_eq!(now.1, was.1, "L{level}: /end moved");
+                let rungs = |p: &Payout| p.0.iter().map(|(r, _)| *r).collect::<Vec<_>>();
+                assert_eq!(rungs(now), rungs(was), "L{level}: the rung schedule moved");
+                for ((rung, g0), (_, g1)) in was.0.iter().zip(&now.0) {
+                    if *rung != 260 {
+                        assert_eq!(g1, g0, "L{level}: rung {rung} moved");
+                        continue;
+                    }
+                    rung_260 += 1;
+                    assert!(!g0.items.is_empty(), "L{level}: rung 260 had no gear before");
+                    assert!(g1.items.is_empty(), "L{level}: rung 260 still pays gear");
+                    let added: Vec<&Uuid> = g1
+                        .stackable_items
+                        .keys()
+                        .filter(|id| !g0.stackable_items.contains_key(id))
+                        .collect();
+                    assert_eq!(added.len(), 1, "L{level}: {:?}", g1.stackable_items);
+                    assert!(is_smithing_material(added[0]));
+                    if level >= 45 {
+                        assert!(at_cap.contains(added[0]), "L{level}: above the cap");
+                    }
+                }
+            }
+            assert!(rung_260 > 0, "L{level} from {start}: no run reached rung 260");
+        }
+    }
+
     fn rung_draw(run: &Payout, rung: u32) -> Option<&RewardGrant> {
         run.0.iter().find(|(r, _)| *r == rung).map(|(_, g)| g)
     }
@@ -6041,8 +6097,14 @@ mod tests {
     /// level-100 pools hold 16, 9 and 13 results and the same seed lands elsewhere.
     /// What it may land on is pinned by `level_92_and_95_runs_from_floor_149_*` below;
     /// levels 7 and 45 keep their digests.
+    /// Pinned before #964, which pays smithing materials for gear: run with it off
+    /// ([`blades_lib::features::abyss_smithing::without`]).
     #[test]
     fn a_level_100_run_from_floor_149_is_unchanged_by_383() {
+        blades_lib::features::abyss_smithing::without(a_level_100_run_from_floor_149_is_unchanged_by_383_before_964)
+    }
+
+    fn a_level_100_run_from_floor_149_is_unchanged_by_383_before_964() {
         let runs = payouts(100, 149, 4, DEEP_FLOOR_KILLS);
         for run in &runs {
             let rungs: Vec<u32> = run.0.iter().map(|(r, _)| *r).collect();
@@ -6079,8 +6141,14 @@ mod tests {
     const LEVEL_100_FROM_149_DIGEST: u64 = 0xcf8b_4b70_b467_bfb6;
 
     /// Level 7 from floor 1: unchanged, rung by rung, for the same seeds.
+    /// Pinned before #964, which pays smithing materials for gear: run with it off
+    /// ([`blades_lib::features::abyss_smithing::without`]).
     #[test]
     fn a_level_7_run_from_floor_1_is_unchanged_by_383() {
+        blades_lib::features::abyss_smithing::without(a_level_7_run_from_floor_1_is_unchanged_by_383_before_964)
+    }
+
+    fn a_level_7_run_from_floor_1_is_unchanged_by_383_before_964() {
         let runs = payouts(7, 1, 30, MIXED_KILLS);
         assert!(
             runs.iter().all(|r| rung_draw(r, 70).is_some()),
@@ -6151,8 +6219,14 @@ mod tests {
     /// blind digests were taken on the commit before them); every `/end` material is
     /// 20. The level-45 run (0xd5bd_df6a_7c49_1cb9, every soul gem one of the three
     /// best) left this test with #432: it now pays level 100's.
+    /// Pinned before #964, which pays smithing materials for gear: run with it off
+    /// ([`blades_lib::features::abyss_smithing::without`]).
     #[test]
     fn abyss_runs_move_only_what_388_moves() {
+        blades_lib::features::abyss_smithing::without(abyss_runs_move_only_what_388_moves_before_964)
+    }
+
+    fn abyss_runs_move_only_what_388_moves_before_964() {
         use blades_lib::features::beginner_economy::{
             ABYSS_END_MATERIAL_STACK, is_crafting_material,
         };
@@ -6237,8 +6311,14 @@ mod tests {
     /// soul-gem count (the blind digests were taken on the commit before it), and
     /// every `/end` soul-gem stack is 3 to 7. The level-45 run (0x74c9_d235_fd2a_9a71)
     /// left this test with #432: it now pays level 100's.
+    /// Pinned before #964, which pays smithing materials for gear: run with it off
+    /// ([`blades_lib::features::abyss_smithing::without`]).
     #[test]
     fn abyss_runs_move_only_what_407_moves() {
+        blades_lib::features::abyss_smithing::without(abyss_runs_move_only_what_407_moves_before_964)
+    }
+
+    fn abyss_runs_move_only_what_407_moves_before_964() {
         let soul_gems = blades_lib::features::beginner_economy::SOUL_GEMS;
         for (level, start, count, kills, blind) in [
             (7u32, 1u32, 30usize, MIXED_KILLS, 0x2f20_6b6d_cfe3_5242_u64),
@@ -6736,7 +6816,14 @@ mod tests {
     /// and with it, so the bonus is measured as exactly the difference, and every
     /// corpse is checked: retail's gold and gear untouched, the bonus exactly the pure
     /// draw and something retail paid at the character's level, never gear.
+    ///
+    /// Measured with #964 off: it replaces retail's corpse gear, which this tally
+    /// pins as untouched by the bonus.
     fn abyss_bonus_tally(level: u32, start: u32) -> BonusTally {
+        blades_lib::features::abyss_smithing::without(|| abyss_bonus_tally_before_964(level, start))
+    }
+
+    fn abyss_bonus_tally_before_964(level: u32, start: u32) -> BonusTally {
         use blades_lib::util::dungeon::{
             ENCHANTING_INGREDIENTS, TOWN_MATERIALS, abyss_bonus_candidates, abyss_bonus_material,
         };
@@ -7188,8 +7275,14 @@ mod tests {
     /// bonus (within 3 points), Deathbell included, at the stack sizes the level's
     /// candidates list. Every corpse is generated with and without the bonus: gold,
     /// gear and retail's own stackables are the same, the bonus is the only addition.
+    /// Pinned before #964, which pays smithing materials for gear: run with it off
+    /// ([`blades_lib::features::abyss_smithing::without`]).
     #[test]
     fn abyss_runs_draw_each_effect_ingredient_equally() {
+        blades_lib::features::abyss_smithing::without(abyss_runs_draw_each_effect_ingredient_equally_before_964)
+    }
+
+    fn abyss_runs_draw_each_effect_ingredient_equally_before_964() {
         use blades_lib::util::dungeon::{
             EFFECT_INGREDIENTS, abyss_bonus_as_paid, abyss_bonus_candidates,
         };

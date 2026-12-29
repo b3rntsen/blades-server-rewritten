@@ -353,7 +353,8 @@ fn event_fixed_rewards_digest(ctx: &Ctx, levels: std::ops::RangeInclusive<i64>) 
 #[test]
 fn levels_below_45_are_unchanged() {
     assert_eq!(
-        digests(1..=44),
+        // Pinned before #964 (Abyss gear paid as smithing materials), so with it off.
+        blades_lib::features::abyss_smithing::without(|| digests(1..=44)),
         PINNED_BELOW_45.to_vec(),
         "a source moved for a character below level 45"
     );
