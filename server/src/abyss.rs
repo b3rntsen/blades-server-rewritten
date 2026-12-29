@@ -5915,12 +5915,14 @@ mod tests {
     /// the level 20-59 band's retail packages are all materials. Driven the same way
     /// as the level-100 and level-7 runs above, from his deepest floor (149) and from
     /// his own level (floor 48): `/end` still pays the floors' gold and one package
-    /// stack, and about half of those stacks are Grand Soul Gems ("from level 39
-    /// to 45, 3 Grand at the end"; 3-7 of them since #407), never Glorious or Transcendent.
+    /// stack, and about half of those stacks are soul gems ("from level 39 to 45, 3
+    /// Grand at the end"; 3-7 of them since #407). Since board item 48 (HauDrauf,
+    /// 2026-12-29) they are Elevated, as in a chest at level 43, at every floor
+    /// (#490's deep-floor mix starts at level 45): never Grand or above.
     #[test]
     fn a_level_43_run_is_paid_soul_gems_at_end_sometimes() {
         const SEPHORIS: &str = "f7817aa6-5892-4794-871e-9b51a475a606";
-        const GRAND: &str = "68d7941e-8c8d-47bf-9f66-becb058f1817";
+        const GRAND: &str = "a3351353-f613-4368-bac7-05783f857b07"; // Elevated
         const GLORIOUS: &str = "bafe6ed5-6473-4a4c-aef5-421d3af5c8cb";
         let ipl = initial_player_level(&real_job_pools(), 43);
         assert_eq!(ipl, 48);
@@ -5954,10 +5956,11 @@ mod tests {
                         "start {start}: {count} gems"
                     );
                 }
-                if !deep {
-                    assert_ne!(tid, abyss_rewards::TRANSCENDENT_SOUL_GEM);
-                    assert_ne!(tid, GLORIOUS);
-                }
+                // Level 43: Elevated at every floor, never Grand or above.
+                let _ = deep;
+                assert_ne!(tid, abyss_rewards::TRANSCENDENT_SOUL_GEM);
+                assert_ne!(tid, GLORIOUS);
+                assert_ne!(tid, "68d7941e-8c8d-47bf-9f66-becb058f1817", "Grand at 43");
             }
             assert!(
                 (20..=44).contains(&gem_ends),
