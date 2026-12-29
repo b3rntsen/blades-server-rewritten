@@ -205,6 +205,12 @@ pub(crate) fn window_for(
         if let Some(live) = existing.filter(|w| w.is_live(now)) {
             let mut w = live.clone();
             w.expire_buybacks(now);
+            // #966: a window rolled before an item was taken off sale stops
+            // offering it too.
+            crate::removed_from_shop::strip_window_bundles(
+                &mut w.bundles,
+                &app_state.static_data.shop_bundles,
+            );
             return w;
         }
     }
@@ -244,6 +250,10 @@ pub(crate) fn window_for(
         if !bundles.is_empty() {
             window.template_id = type_id;
             window.bundles = bundles.into_iter().map(|b| (b.id, b.quantity)).collect();
+            crate::removed_from_shop::strip_window_bundles(
+                &mut window.bundles,
+                &app_state.static_data.shop_bundles,
+            );
             shop_gen::stock_effect_ingredients_by_the_stack(
                 &mut window.bundles,
                 &app_state.static_data.shop_bundles,
@@ -281,6 +291,10 @@ pub(crate) fn window_for(
         .into_iter()
         .map(|b| (b.id, b.quantity))
         .collect();
+    crate::removed_from_shop::strip_window_bundles(
+        &mut window.bundles,
+        &app_state.static_data.shop_bundles,
+    );
     shop_gen::stock_effect_ingredients_by_the_stack(
         &mut window.bundles,
         &app_state.static_data.shop_bundles,
