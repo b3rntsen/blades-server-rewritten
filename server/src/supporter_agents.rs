@@ -26,6 +26,24 @@
 //! character. Guild shopping additionally checks the town's owner is in the
 //! player's guild.
 //!
+//! # Parked alts
+//!
+//! A request may name `altUuid`, one of the account's own alts that is NOT the
+//! one being played. The agent then works on that alt's newest kept version
+//! (`character_versions`, the row a switch to it restores) instead of the live
+//! row: [`load_for`] / [`write_for`]. The live row is locked first, as a switch
+//! locks it, so an agent on a parked alt and a switch to it queue rather than
+//! interleave, and a switch always restores the version with the agent's work
+//! in it. Keys of `server_state` the typed [`ServerState`] does not model (the
+//! quests, events, rows and guild removals a switch restores) are kept. An alt
+//! locked to a developer's device is live on its child account, so it is
+//! refused. Its guild is its own seat's (`guild_alt_seats`). The slow-sell queue
+//! is worked off only for live characters, so queueing is refused for a parked
+//! alt. The game-open rule stays per account: the game reports activity per
+//! account, and a running game may switch alts at login.
+//!
+//! [`ServerState`]: blades_lib::server_state::ServerState
+//!
 //! # The game must be closed
 //!
 //! The server is authoritative per action — the client never uploads its whole
@@ -52,7 +70,7 @@ use blades_lib::features::supporter_agents::{
     QueuedSale, SellLine, StackExpectation, StackLine, UndoRefusal,
 };
 use blades_lib::user_data::{InventoryChangeTracker, Item};
-use diesel::QueryableByName;
+use diesel::{OptionalExtension, QueryableByName};
 use diesel_async::{
     AsyncConnection, AsyncPgConnection, RunQueryDsl, scoped_futures::ScopedFutureExt,
 };
@@ -62,7 +80,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    BladeApiError, ServerGlobal, admin::check_import_token, models::CharacterDbEntryShop, shop,
+    BladeApiError, ServerGlobal, admin::check_import_token, json_db::JsonDbWrapper,
+    models::CharacterDbEntryShop, shop,
 };
 
 /// How recently the account must have been active for its game to count as open.
@@ -362,6 +381,208 @@ async fn load_row(
         .ok_or(AgentError::NotFound("character"))
 }
 
+// ---------------------------------------------------------------------------
+// Which character: the live row, or a parked alt's newest kept version
+// ---------------------------------------------------------------------------
+
+/// Where the character an agent works on is kept.
+pub(crate) enum Home {
+    /// The account's live `characters` row.
+    Live,
+    /// A parked alt: its newest `character_versions` row. The raw JSON columns
+    /// are kept so what the typed structs do not model survives the write.
+    Parked {
+        alt: Uuid,
+        version_id: Uuid,
+        raw: RawColumns,
+    },
+}
+
+impl Home {
+    /// The parked alt, if this is one.
+    pub(crate) fn parked_alt(&self) -> Option<Uuid> {
+        match self {
+            Home::Live => None,
+            Home::Parked { alt, .. } => Some(*alt),
+        }
+    }
+}
+
+pub(crate) struct RawColumns {
+    character: Value,
+    wallet: Value,
+    inventory: Value,
+    server_state: Value,
+}
+
+#[derive(QueryableByName)]
+struct VersionRow {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    id: Uuid,
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    character_id: Uuid,
+    #[diesel(sql_type = diesel::sql_types::Jsonb)]
+    character: Value,
+    #[diesel(sql_type = diesel::sql_types::Jsonb)]
+    wallet: Value,
+    #[diesel(sql_type = diesel::sql_types::Jsonb)]
+    inventory: Value,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Jsonb>)]
+    town: Option<Value>,
+    #[diesel(sql_type = diesel::sql_types::Jsonb)]
+    server_state: Value,
+}
+
+/// The newest kept version of an alt: what a switch to it would restore
+/// (`admin::apply_switch_alt` orders the same way).
+const NEWEST_VERSION_SQL: &str = r#"
+SELECT id, character_id, "character", wallet, inventory, town, server_state
+  FROM character_versions
+ WHERE user_id = $1 AND source_alt_uuid = $2
+ ORDER BY saved_at DESC, id DESC
+ LIMIT 1
+"#;
+
+#[derive(QueryableByName)]
+struct LiveAlt {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
+    source_alt_uuid: Option<Uuid>,
+}
+
+fn unreadable(_: serde_json::Error) -> AgentError {
+    AgentError::Refused(json!({"reason": "altUnreadable"}))
+}
+
+/// Load the character a request names: the live row, or, with `alt`, that
+/// parked alt's newest kept version. `character_id` (when given) must be the
+/// account's live row either way — an alt's versions hang off it — so a
+/// request can still only reach the caller's own characters.
+pub(crate) async fn load_for(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    character_id: Option<Uuid>,
+    alt: Option<Uuid>,
+    lock: bool,
+) -> Result<(CharacterDbEntryShop, Home), AgentError> {
+    // The live row first, locked as a switch locks it.
+    let live = load_row(conn, user_id, character_id, lock).await?;
+    let Some(alt) = alt else {
+        return Ok((live, Home::Live));
+    };
+    let playing: Option<Uuid> =
+        diesel::sql_query("SELECT source_alt_uuid FROM characters WHERE id = $1")
+            .bind::<diesel::sql_types::Uuid, _>(live.id)
+            .get_result::<LiveAlt>(conn)
+            .await?
+            .source_alt_uuid;
+    if playing == Some(alt) {
+        return Ok((live, Home::Live));
+    }
+    // Locked to a developer's device: that alt is live on its child account.
+    if let Err(e) = crate::dev_alt_lock::refuse_if_alt_locked(conn, user_id, Some(alt)).await {
+        return Err(
+            if actix_web::ResponseError::status_code(&e) == StatusCode::CONFLICT {
+                AgentError::Refused(json!({"reason": "altLocked"}))
+            } else {
+                AgentError::Api(e)
+            },
+        );
+    }
+    let sql = if lock {
+        format!("{NEWEST_VERSION_SQL} FOR UPDATE")
+    } else {
+        NEWEST_VERSION_SQL.to_string()
+    };
+    let v: VersionRow = diesel::sql_query(sql)
+        .bind::<diesel::sql_types::Uuid, _>(user_id)
+        .bind::<diesel::sql_types::Uuid, _>(alt)
+        .get_result(conn)
+        .await
+        .optional()?
+        .ok_or(AgentError::NotFound("alt"))?;
+    if v.character_id != live.id {
+        return Err(AgentError::NotFound("alt"));
+    }
+    let entry = CharacterDbEntryShop {
+        id: live.id,
+        user_id,
+        character: JsonDbWrapper(serde_json::from_value(v.character.clone()).map_err(unreadable)?),
+        wallet: JsonDbWrapper(serde_json::from_value(v.wallet.clone()).map_err(unreadable)?),
+        inventory: JsonDbWrapper(serde_json::from_value(v.inventory.clone()).map_err(unreadable)?),
+        town: v.town.map(JsonDbWrapper),
+        server_state: JsonDbWrapper(
+            serde_json::from_value(v.server_state.clone()).map_err(unreadable)?,
+        ),
+    };
+    let raw = RawColumns {
+        character: v.character,
+        wallet: v.wallet,
+        inventory: v.inventory,
+        server_state: v.server_state,
+    };
+    Ok((
+        entry,
+        Home::Parked {
+            alt,
+            version_id: v.id,
+            raw,
+        },
+    ))
+}
+
+/// `typed`'s top-level keys over `raw`: what the agent changed replaces the old
+/// value, every key the typed struct does not know stays.
+fn merge_into(mut raw: Value, typed: Value) -> Value {
+    match (raw.as_object_mut(), typed) {
+        (Some(obj), Value::Object(t)) => {
+            for (k, v) in t {
+                obj.insert(k, v);
+            }
+            raw
+        }
+        (_, typed) => typed,
+    }
+}
+
+/// Write the character back where [`load_for`] found it.
+pub(crate) async fn write_for(
+    conn: &mut AsyncPgConnection,
+    entry: CharacterDbEntryShop,
+    home: Home,
+) -> Result<(), AgentError> {
+    let (version_id, raw) = match home {
+        Home::Live => {
+            shop::write_back(conn, entry).await?;
+            return Ok(());
+        }
+        Home::Parked {
+            version_id, raw, ..
+        } => (version_id, raw),
+    };
+    let character = merge_into(raw.character, json_of(&entry.character.0)?);
+    let wallet = merge_into(raw.wallet, json_of(&entry.wallet.0)?);
+    let inventory = merge_into(raw.inventory, json_of(&entry.inventory.0)?);
+    let server_state = merge_into(raw.server_state, json_of(&entry.server_state.0)?);
+    use diesel::sql_types::{Jsonb, Nullable, Uuid as SqlUuid};
+    diesel::sql_query(
+        "UPDATE character_versions SET \"character\" = $2, wallet = $3, inventory = $4, \
+         town = $5, server_state = $6 WHERE id = $1",
+    )
+    .bind::<SqlUuid, _>(version_id)
+    .bind::<Jsonb, _>(character)
+    .bind::<Jsonb, _>(wallet)
+    .bind::<Jsonb, _>(inventory)
+    .bind::<Nullable<Jsonb>, _>(entry.town.map(|t| t.0))
+    .bind::<Jsonb, _>(server_state)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+fn json_of<T: Serialize>(v: &T) -> Result<Value, AgentError> {
+    serde_json::to_value(v).map_err(|_| AgentError::BadRequest("unserialisable character"))
+}
+
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct PropWire {
@@ -451,6 +672,9 @@ struct CharacterWire {
 #[serde(rename_all = "camelCase")]
 struct StateResponse {
     character: CharacterWire,
+    /// The parked alt this state is of; absent for the live character.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alt_uuid: Option<Uuid>,
     game_open: Option<String>,
     gold: u64,
     items: Vec<ItemWire>,
@@ -626,6 +850,7 @@ fn build_state(
         can_undo: a.undone_at_ms.is_none() && now <= a.undoable_until(),
     });
     StateResponse {
+        alt_uuid: None,
         character: CharacterWire {
             id: entry.id,
             user_id: entry.user_id,
@@ -655,6 +880,9 @@ fn build_state(
 #[serde(rename_all = "camelCase")]
 pub struct UserQuery {
     pub user_id: Uuid,
+    /// A parked alt of this account to look at instead of the live character.
+    #[serde(default)]
+    pub alt_uuid: Option<Uuid>,
 }
 
 /// `GET /dev/v1/supporter-agents/state?userId=` — the live character as the
@@ -677,8 +905,10 @@ pub async fn get_state(
             .get()
             .await
             .map_err(|_| AgentError::NotFound("db"))?;
-        let mut entry = load_row(&mut conn, user_id, None, false).await?;
-        Ok::<_, AgentError>(build_state(&globals, &mut entry, open, now_ms()))
+        let (mut entry, home) = load_for(&mut conn, user_id, None, query.alt_uuid, false).await?;
+        let mut state = build_state(&globals, &mut entry, open, now_ms());
+        state.alt_uuid = home.parked_alt();
+        Ok::<_, AgentError>(state)
     }
     .await;
     respond(r)
@@ -693,6 +923,10 @@ pub async fn get_state(
 pub struct LinesRequest {
     pub user_id: Uuid,
     pub character_id: Uuid,
+    /// A parked alt of this account to act on instead of the live character
+    /// ([`load_for`]).
+    #[serde(default)]
+    pub alt_uuid: Option<Uuid>,
     #[serde(default)]
     pub request_id: Option<Uuid>,
     #[serde(default)]
@@ -775,9 +1009,16 @@ pub(crate) async fn quote_core(
     req: &LinesRequest,
     now: i64,
 ) -> Result<QuoteResponse, AgentError> {
-    let mut entry = load_row(conn, req.user_id, Some(req.character_id), true).await?;
+    let (mut entry, home) = load_for(
+        conn,
+        req.user_id,
+        Some(req.character_id),
+        req.alt_uuid,
+        true,
+    )
+    .await?;
     let q = quote_on(globals, &mut entry, req, now)?;
-    shop::write_back(conn, entry).await?;
+    write_for(conn, entry, home).await?;
     Ok(q)
 }
 
@@ -846,7 +1087,14 @@ pub(crate) async fn sell_core(
     now: i64,
 ) -> Result<ActionResponse, AgentError> {
     let rid = request_id(req)?;
-    let mut entry = load_row(conn, req.user_id, Some(req.character_id), true).await?;
+    let (mut entry, home) = load_for(
+        conn,
+        req.user_id,
+        Some(req.character_id),
+        req.alt_uuid,
+        true,
+    )
+    .await?;
     if let Some(r) = replayed(&entry, rid) {
         return Ok(r);
     }
@@ -886,7 +1134,7 @@ pub(crate) async fn sell_core(
         summary.stackable_units,
         summary.gold_received
     );
-    shop::write_back(conn, entry).await?;
+    write_for(conn, entry, home).await?;
     Ok(ActionResponse {
         action: summary,
         undoable_until_ms: until,
@@ -995,7 +1243,14 @@ pub(crate) async fn salvage_core(
     if !req.stackables.is_empty() {
         return Err(AgentError::BadRequest("only gear can be salvaged"));
     }
-    let mut entry = load_row(conn, req.user_id, Some(req.character_id), true).await?;
+    let (mut entry, home) = load_for(
+        conn,
+        req.user_id,
+        Some(req.character_id),
+        req.alt_uuid,
+        true,
+    )
+    .await?;
     if let Some(r) = replayed(&entry, rid) {
         return Ok(r);
     }
@@ -1029,7 +1284,7 @@ pub(crate) async fn salvage_core(
         entry.id,
         summary.items
     );
-    shop::write_back(conn, entry).await?;
+    write_for(conn, entry, home).await?;
     Ok(ActionResponse {
         action: summary,
         undoable_until_ms: until,
@@ -1083,6 +1338,10 @@ pub async fn post_salvage(
 pub struct UndoRequest {
     pub user_id: Uuid,
     pub character_id: Uuid,
+    /// A parked alt of this account to act on instead of the live character
+    /// ([`load_for`]).
+    #[serde(default)]
+    pub alt_uuid: Option<Uuid>,
     pub action_id: Uuid,
 }
 
@@ -1091,7 +1350,14 @@ pub(crate) async fn undo_core(
     req: &UndoRequest,
     now: i64,
 ) -> Result<ActionResponse, AgentError> {
-    let mut entry = load_row(conn, req.user_id, Some(req.character_id), true).await?;
+    let (mut entry, home) = load_for(
+        conn,
+        req.user_id,
+        Some(req.character_id),
+        req.alt_uuid,
+        true,
+    )
+    .await?;
     let e = &mut entry;
     let st = &mut e.server_state.0;
     let Some(mut action) = st.supporter_agents.last_action.clone() else {
@@ -1128,7 +1394,7 @@ pub(crate) async fn undo_core(
         e.id,
         summary.id
     );
-    shop::write_back(conn, entry).await?;
+    write_for(conn, entry, home).await?;
     Ok(ActionResponse {
         action: summary,
         undoable_until_ms: until,
@@ -1187,7 +1453,19 @@ pub(crate) async fn queue_core(
     now: i64,
 ) -> Result<QueueResponse, AgentError> {
     let rid = request_id(req)?;
-    let mut entry = load_row(conn, req.user_id, Some(req.character_id), true).await?;
+    let (mut entry, home) = load_for(
+        conn,
+        req.user_id,
+        Some(req.character_id),
+        req.alt_uuid,
+        true,
+    )
+    .await?;
+    // The queue is worked off only on live rows (`run_queue_pass`): a line on a
+    // parked alt would wait until it is played again, so it is refused.
+    if home.parked_alt().is_some() {
+        return Err(AgentError::Refused(json!({"reason": "parkedAlt"})));
+    }
     let st = &entry.server_state.0.supporter_agents;
     if st.queue.iter().any(|l| l.line_id == rid) {
         return Ok(QueueResponse {
@@ -1287,7 +1565,7 @@ pub(crate) async fn queue_core(
         .iter()
         .filter(|l| l.is_open())
         .count();
-    shop::write_back(conn, entry).await?;
+    write_for(conn, entry, home).await?;
     Ok(QueueResponse {
         queued: adding,
         open_lines,
@@ -1389,6 +1667,10 @@ pub async fn post_queue(
 pub struct CancelRequest {
     pub user_id: Uuid,
     pub character_id: Uuid,
+    /// A parked alt of this account to act on instead of the live character
+    /// ([`load_for`]).
+    #[serde(default)]
+    pub alt_uuid: Option<Uuid>,
     /// Lines to cancel; empty = every open line.
     #[serde(default)]
     pub line_ids: Vec<Uuid>,
@@ -1401,7 +1683,14 @@ pub(crate) async fn cancel_core(
     conn: &mut AsyncPgConnection,
     req: &CancelRequest,
 ) -> Result<QueueResponse, AgentError> {
-    let mut entry = load_row(conn, req.user_id, Some(req.character_id), true).await?;
+    let (mut entry, home) = load_for(
+        conn,
+        req.user_id,
+        Some(req.character_id),
+        req.alt_uuid,
+        true,
+    )
+    .await?;
     let queue = &mut entry.server_state.0.supporter_agents.queue;
     let mut cancelled = 0;
     for l in queue.iter_mut().filter(|l| l.is_open()) {
@@ -1414,7 +1703,7 @@ pub(crate) async fn cancel_core(
         queue.retain(|l| l.is_open());
     }
     let open_lines = queue.iter().filter(|l| l.is_open()).count();
-    shop::write_back(conn, entry).await?;
+    write_for(conn, entry, home).await?;
     Ok(QueueResponse {
         queued: cancelled,
         open_lines,
@@ -1563,6 +1852,41 @@ pub(crate) async fn guildmates(
         .await?)
 }
 
+/// A parked alt's guildmates: the live members of the guild its own seat is in
+/// (`guild_alt_seats`; seats stay with their alt across switches), never the
+/// account's own characters. `alt_key` is compared as text, as the seat table's
+/// column type has differed between databases.
+const ALT_GUILDMATES_SQL: &str = r#"
+WITH me AS (
+    SELECT guild_id FROM guild_alt_seats
+     WHERE user_id = $1 AND alt_key::text = $2
+     LIMIT 1
+)
+SELECT c.id AS character_id, c.user_id, COALESCE(c."character"->>'name', '') AS name
+  FROM guild_members gm
+  JOIN me ON me.guild_id = gm.guild_id
+  JOIN characters c ON c.id = gm.character_id
+ WHERE c.user_id <> $1
+ ORDER BY name, c.id
+"#;
+
+/// The guildmates of the character an agent works on: the live character's, or
+/// a parked alt's own guild's.
+pub(crate) async fn guildmates_for(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    parked_alt: Option<Uuid>,
+) -> Result<Vec<Guildmate>, AgentError> {
+    let Some(alt) = parked_alt else {
+        return guildmates(conn, user_id).await;
+    };
+    Ok(diesel::sql_query(ALT_GUILDMATES_SQL)
+        .bind::<diesel::sql_types::Uuid, _>(user_id)
+        .bind::<diesel::sql_types::Text, _>(alt.to_string())
+        .load(conn)
+        .await?)
+}
+
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct GoodsWire {
@@ -1701,7 +2025,7 @@ pub async fn get_guild_stock(
             .get()
             .await
             .map_err(|_| AgentError::NotFound("db"))?;
-        guild_stock_core(&mut conn, &globals, user_id, now_ms()).await
+        guild_stock_core(&mut conn, &globals, user_id, query.alt_uuid, now_ms()).await
     }
     .await;
     respond(r)
@@ -1711,11 +2035,13 @@ async fn guild_stock_core(
     conn: &mut AsyncPgConnection,
     globals: &ServerGlobal,
     user_id: Uuid,
+    alt: Option<Uuid>,
     now: i64,
 ) -> Result<GuildStockResponse, AgentError> {
-    let me = load_row(conn, user_id, None, false).await?;
-    let mates = guildmates(conn, user_id).await?;
-    let in_guild = !mates.is_empty() || in_any_guild(conn, user_id).await?;
+    let (me, home) = load_for(conn, user_id, None, alt, false).await?;
+    let parked = home.parked_alt();
+    let mates = guildmates_for(conn, user_id, parked).await?;
+    let in_guild = !mates.is_empty() || in_any_guild(conn, user_id, parked).await?;
     let mut towns = Vec::new();
     for m in mates {
         let Ok(owner) = load_row(conn, m.user_id, Some(m.character_id), false).await else {
@@ -1764,11 +2090,25 @@ async fn guild_stock_core(
     })
 }
 
-async fn in_any_guild(conn: &mut AsyncPgConnection, user_id: Uuid) -> Result<bool, AgentError> {
+async fn in_any_guild(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    parked_alt: Option<Uuid>,
+) -> Result<bool, AgentError> {
     #[derive(QueryableByName)]
     struct N {
         #[diesel(sql_type = diesel::sql_types::BigInt)]
         n: i64,
+    }
+    if let Some(alt) = parked_alt {
+        let r: N = diesel::sql_query(
+            "SELECT count(*) AS n FROM guild_alt_seats WHERE user_id = $1 AND alt_key::text = $2",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(user_id)
+        .bind::<diesel::sql_types::Text, _>(alt.to_string())
+        .get_result(conn)
+        .await?;
+        return Ok(r.n > 0);
     }
     let r: N = diesel::sql_query(
         "SELECT count(*) AS n FROM guild_members gm LEFT JOIN characters c ON c.id = gm.character_id \
@@ -1785,6 +2125,10 @@ async fn in_any_guild(conn: &mut AsyncPgConnection, user_id: Uuid) -> Result<boo
 pub struct ScoutRequest {
     pub user_id: Uuid,
     pub character_id: Uuid,
+    /// A parked alt of this account to act on instead of the live character
+    /// ([`load_for`]).
+    #[serde(default)]
+    pub alt_uuid: Option<Uuid>,
 }
 
 #[derive(Serialize, Debug)]
@@ -1802,11 +2146,13 @@ pub(crate) async fn scout_one(
     globals: &ServerGlobal,
     visitor_user: Uuid,
     visitor_char: Uuid,
+    visitor_alt: Option<Uuid>,
     mate: &Guildmate,
     now: i64,
 ) -> Result<(usize, usize), AgentError> {
     let mut owner = shop::load_visited_owner(conn, mate.character_id, mate.user_id).await?;
-    let mut visitor = load_row(conn, visitor_user, Some(visitor_char), true).await?;
+    let (mut visitor, home) =
+        load_for(conn, visitor_user, Some(visitor_char), visitor_alt, true).await?;
     let town = match &owner {
         shop::VisitedOwner::Live(row) => row.town.as_ref().map(|t| t.0.clone()),
         shop::VisitedOwner::Parked { town, .. } => town.clone(),
@@ -1831,7 +2177,7 @@ pub(crate) async fn scout_one(
     if let (true, shop::VisitedOwner::Live(row)) = (owner_dirty, owner) {
         shop::write_server_state(conn, row.id, row.server_state).await?;
     }
-    shop::write_back(conn, visitor).await?;
+    write_for(conn, visitor, home).await?;
     Ok((visited, restocked))
 }
 
@@ -1857,16 +2203,34 @@ pub async fn post_guild_scout(
                 .await
                 .map_err(|_| AgentError::NotFound("db"))?;
             // The character must be the player's own, before anything else.
-            load_row(&mut conn, body.user_id, Some(body.character_id), false).await?;
-            guildmates(&mut conn, body.user_id).await?
+            let (_, home) = load_for(
+                &mut conn,
+                body.user_id,
+                Some(body.character_id),
+                body.alt_uuid,
+                false,
+            )
+            .await?;
+            guildmates_for(&mut conn, body.user_id, home.parked_alt()).await?
         };
         let (mut visited, mut restocked) = (0, 0);
         for m in mates {
             let g = globals.clone();
             let b = body.clone();
             let out = in_tx(&globals, move |conn| {
-                async move { scout_one(conn, &g, b.user_id, b.character_id, &m, now_ms()).await }
-                    .scope_boxed()
+                async move {
+                    scout_one(
+                        conn,
+                        &g,
+                        b.user_id,
+                        b.character_id,
+                        b.alt_uuid,
+                        &m,
+                        now_ms(),
+                    )
+                    .await
+                }
+                .scope_boxed()
             })
             .await;
             match out {
@@ -1897,6 +2261,10 @@ pub struct BuyLine {
 pub struct BuyRequest {
     pub user_id: Uuid,
     pub character_id: Uuid,
+    /// A parked alt of this account to act on instead of the live character
+    /// ([`load_for`]).
+    #[serde(default)]
+    pub alt_uuid: Option<Uuid>,
     pub request_id: Uuid,
     pub owner_user_id: Uuid,
     pub owner_character_id: Uuid,
@@ -1919,8 +2287,21 @@ pub(crate) async fn buy_core(
     if req.bundles.len() > 50 {
         return Err(Mismatch::TooMany { max: 50 }.into());
     }
+    // Which character is buying decides whose guild counts. Only the live row
+    // is locked here; the alt's version is locked below, after the owner's row,
+    // in the game's own lock order.
+    let parked = load_for(
+        conn,
+        req.user_id,
+        Some(req.character_id),
+        req.alt_uuid,
+        false,
+    )
+    .await?
+    .1
+    .parked_alt();
     // Only a guildmate's town.
-    let mates = guildmates(conn, req.user_id).await?;
+    let mates = guildmates_for(conn, req.user_id, parked).await?;
     if !mates
         .iter()
         .any(|m| m.user_id == req.owner_user_id && m.character_id == req.owner_character_id)
@@ -1933,7 +2314,14 @@ pub(crate) async fn buy_core(
     // Owner first, then visitor: the lock order the game's own route uses.
     let mut owner =
         shop::load_visited_owner(conn, req.owner_character_id, req.owner_user_id).await?;
-    let mut visitor = load_row(conn, req.user_id, Some(req.character_id), true).await?;
+    let (mut visitor, home) = load_for(
+        conn,
+        req.user_id,
+        Some(req.character_id),
+        req.alt_uuid,
+        true,
+    )
+    .await?;
     if let Some(r) = replayed(&visitor, req.request_id) {
         return Ok(r);
     }
@@ -2070,7 +2458,7 @@ pub(crate) async fn buy_core(
         req.owner_character_id,
         summary.gold_spent
     );
-    shop::write_back(conn, visitor).await?;
+    write_for(conn, visitor, home).await?;
     Ok(ActionResponse {
         action: summary,
         undoable_until_ms: until,

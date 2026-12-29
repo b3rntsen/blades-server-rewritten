@@ -254,6 +254,12 @@ async fn fixture() -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
         "CREATE TABLE guild_alt_seats (guild_id TEXT, user_id UUID, member_id UUID, \
          rank TEXT, join_date BIGINT, alt_key TEXT)"
             .into(),
+        "CREATE TABLE character_versions (id UUID PRIMARY KEY, character_id UUID NOT NULL, \
+         user_id UUID NOT NULL, source_alt_uuid UUID, name TEXT NOT NULL DEFAULT '', \
+         level INT NOT NULL DEFAULT 0, character JSONB NOT NULL, data JSONB NOT NULL DEFAULT '{}', \
+         inventory JSONB NOT NULL, wallet JSONB NOT NULL, town JSONB, \
+         server_state JSONB NOT NULL, reason TEXT NOT NULL DEFAULT '', saved_at BIGINT NOT NULL)"
+            .into(),
     ] {
         diesel::sql_query(stmt).execute(&mut conn).await.unwrap();
     }
@@ -315,6 +321,7 @@ fn sell_req(items: Vec<ItemExpectation>, stacks: Vec<StackExpectation>) -> Lines
     LinesRequest {
         user_id: USER,
         character_id: CHAR,
+        alt_uuid: None,
         request_id: Some(Uuid::new_v4()),
         items,
         stackables: stacks,
@@ -381,6 +388,7 @@ async fn supporter_agents_sell_now_pays_what_the_game_pays_once_and_undoes() {
     let undo = UndoRequest {
         user_id: USER,
         character_id: CHAR,
+        alt_uuid: None,
         action_id: sold.action.id,
     };
     undo_core(&mut conn, &undo, NOW + 20).await.unwrap();
@@ -481,6 +489,7 @@ async fn supporter_agents_only_ever_touch_the_players_own_character() {
     let undo = UndoRequest {
         user_id: OTHER_USER,
         character_id: CHAR,
+        alt_uuid: None,
         action_id: Uuid::nil(),
     };
     assert!(matches!(
@@ -527,6 +536,7 @@ async fn supporter_agents_salvage_uses_the_game_table_and_undo_cannot_reroll() {
         &UndoRequest {
             user_id: USER,
             character_id: CHAR,
+            alt_uuid: None,
             action_id: first.action.id,
         },
         NOW + 1,
@@ -552,6 +562,7 @@ async fn supporter_agents_salvage_uses_the_game_table_and_undo_cannot_reroll() {
         &UndoRequest {
             user_id: USER,
             character_id: CHAR,
+            alt_uuid: None,
             action_id: second.action.id,
         },
         NOW + 2 + agents::SALVAGE_UNDO_WINDOW_MS + 1,
@@ -613,6 +624,7 @@ async fn supporter_agents_undo_refuses_when_the_gold_is_spent() {
         &UndoRequest {
             user_id: USER,
             character_id: CHAR,
+            alt_uuid: None,
             action_id: sold.action.id,
         },
         NOW + 5,
@@ -709,6 +721,7 @@ async fn supporter_agents_queue_waits_for_full_price_and_can_be_cancelled() {
         &CancelRequest {
             user_id: USER,
             character_id: CHAR,
+            alt_uuid: None,
             line_ids: vec![],
             clear_finished: false,
         },
@@ -737,6 +750,7 @@ fn buy_req(qty: u64, catalog: Uuid) -> BuyRequest {
     BuyRequest {
         user_id: USER,
         character_id: CHAR,
+        alt_uuid: None,
         request_id: Uuid::new_v4(),
         owner_user_id: MATE_USER,
         owner_character_id: MATE_CHAR,
@@ -755,7 +769,9 @@ async fn supporter_agents_guild_shopping_follows_the_merchants_rules() {
     let Some((g, mut conn)) = fixture().await else {
         return;
     };
-    let stock = guild_stock_core(&mut conn, &g, USER, NOW).await.unwrap();
+    let stock = guild_stock_core(&mut conn, &g, USER, None, NOW)
+        .await
+        .unwrap();
     assert!(stock.in_guild);
     assert_eq!(stock.towns.len(), 1);
     let offer = &stock.towns[0].merchants[0].offers[0];
@@ -799,6 +815,7 @@ async fn supporter_agents_guild_shopping_follows_the_merchants_rules() {
         &UndoRequest {
             user_id: USER,
             character_id: CHAR,
+            alt_uuid: None,
             action_id: bought.action.id,
         },
         NOW + 1,
@@ -808,7 +825,7 @@ async fn supporter_agents_guild_shopping_follows_the_merchants_rules() {
     let me = row(&mut conn, USER, CHAR).await;
     assert_eq!(me.wallet.0.balance(GOLD), 1_000);
     assert_eq!(me.inventory.0.backpack.stackable_items.count(SALT), 0);
-    let stock = guild_stock_core(&mut conn, &g, USER, NOW + 2)
+    let stock = guild_stock_core(&mut conn, &g, USER, None, NOW + 2)
         .await
         .unwrap();
     assert_eq!(stock.towns[0].merchants[0].offers[0].remaining, 3);
@@ -873,4 +890,248 @@ fn vendor_buildings_finds_only_trading_merchants() {
     let v = vendor_buildings(&t);
     assert_eq!(v.len(), 2, "the non-merchant building is not listed");
     assert_eq!(v.iter().filter(|v| v.state == "NORMAL").count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Parked alts (board item 45: "Meine Alts erscheinen nicht in der Liste")
+// ---------------------------------------------------------------------------
+
+const LIVE_ALT: Uuid = Uuid::from_u128(0xA17_0001);
+const PARKED_ALT: Uuid = Uuid::from_u128(0xA17_0002);
+const OTHER_ALT: Uuid = Uuid::from_u128(0xA17_0003);
+const NEWEST: Uuid = Uuid::from_u128(0x7E5_0002);
+const OLDER: Uuid = Uuid::from_u128(0x7E5_0001);
+
+/// A kept version of an alt, with `server_state` carrying keys the typed
+/// struct does not model (what a switch restores).
+async fn insert_version(
+    conn: &mut AsyncPgConnection,
+    id: Uuid,
+    user: Uuid,
+    character_id: Uuid,
+    alt: Uuid,
+    gold: u64,
+    saved_at: i64,
+) {
+    let character = CompleteCharacter {
+        name: format!("alt-{}", alt.simple()),
+        level: 12,
+        ..CompleteCharacter::default()
+    };
+    let mut wallet = CompleteWallet::default();
+    wallet.credit(GOLD, gold);
+    let mut state = serde_json::to_value(ServerState::default()).unwrap();
+    state["parkedQuests"] = json!([{"id": "q1"}]);
+    state["parkedGuildRemovals"] = json!(["g-old"]);
+    diesel::sql_query(
+        "INSERT INTO character_versions (id, character_id, user_id, source_alt_uuid, character, \
+         inventory, wallet, town, server_state, saved_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(id)
+    .bind::<diesel::sql_types::Uuid, _>(character_id)
+    .bind::<diesel::sql_types::Uuid, _>(user)
+    .bind::<diesel::sql_types::Uuid, _>(alt)
+    .bind::<diesel::sql_types::Jsonb, _>(serde_json::to_value(character).unwrap())
+    .bind::<diesel::sql_types::Jsonb, _>(serde_json::to_value(inventory()).unwrap())
+    .bind::<diesel::sql_types::Jsonb, _>(serde_json::to_value(wallet).unwrap())
+    .bind::<diesel::sql_types::Jsonb, _>(town(&[]))
+    .bind::<diesel::sql_types::Jsonb, _>(state)
+    .bind::<diesel::sql_types::BigInt, _>(saved_at)
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+async fn version(conn: &mut AsyncPgConnection, id: Uuid) -> (u64, u64, Value) {
+    #[derive(QueryableByName)]
+    struct V {
+        #[diesel(sql_type = diesel::sql_types::Jsonb)]
+        wallet: Value,
+        #[diesel(sql_type = diesel::sql_types::Jsonb)]
+        inventory: Value,
+        #[diesel(sql_type = diesel::sql_types::Jsonb)]
+        server_state: Value,
+    }
+    let v: V = diesel::sql_query(
+        "SELECT wallet, inventory, server_state FROM character_versions WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(id)
+    .get_result(conn)
+    .await
+    .unwrap();
+    let wallet: CompleteWallet = serde_json::from_value(v.wallet).unwrap();
+    let inv: CompleteInventory = serde_json::from_value(v.inventory).unwrap();
+    (
+        wallet.balance(GOLD),
+        inv.backpack.stackable_items.count(SALT),
+        v.server_state,
+    )
+}
+
+/// The player plays LIVE_ALT; PARKED_ALT has two kept versions (the newest is
+/// what a switch restores) and a seat in the guild; another account has an alt.
+async fn alt_fixture() -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
+    let (g, mut conn) = fixture().await?;
+    diesel::sql_query("UPDATE characters SET source_alt_uuid = $1 WHERE id = $2")
+        .bind::<diesel::sql_types::Uuid, _>(LIVE_ALT)
+        .bind::<diesel::sql_types::Uuid, _>(CHAR)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    insert_version(&mut conn, OLDER, USER, CHAR, PARKED_ALT, 5, NOW - 2_000).await;
+    insert_version(
+        &mut conn,
+        NEWEST,
+        USER,
+        CHAR,
+        PARKED_ALT,
+        2_000,
+        NOW - 1_000,
+    )
+    .await;
+    insert_version(
+        &mut conn,
+        Uuid::from_u128(0x7E5_0009),
+        OTHER_USER,
+        OTHER_CHAR,
+        OTHER_ALT,
+        9_999,
+        NOW,
+    )
+    .await;
+    diesel::sql_query(
+        "INSERT INTO guild_alt_seats (guild_id, user_id, member_id, rank, join_date, alt_key) \
+         VALUES ('g1', $1, $2, 'MEMBER', 0, $3)",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(USER)
+    .bind::<diesel::sql_types::Uuid, _>(Uuid::from_u128(0x5EA7))
+    .bind::<diesel::sql_types::Text, _>(PARKED_ALT.to_string())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    Some((g, conn))
+}
+
+fn alt_buy(qty: u64) -> BuyRequest {
+    BuyRequest {
+        alt_uuid: Some(PARKED_ALT),
+        ..buy_req(qty, MATE_CATALOG)
+    }
+}
+
+#[actix_web::test]
+async fn supporter_agents_find_a_parked_alt_only_among_the_players_own() {
+    let Some((_g, mut conn)) = alt_fixture().await else {
+        return;
+    };
+    // The newest kept version, never an older one.
+    let (entry, home) = load_for(&mut conn, USER, Some(CHAR), Some(PARKED_ALT), false)
+        .await
+        .unwrap();
+    assert_eq!(home.parked_alt(), Some(PARKED_ALT));
+    assert_eq!(entry.wallet.0.balance(GOLD), 2_000);
+    assert_eq!(entry.id, CHAR);
+    // Naming the alt that is being played is the live row.
+    let (entry, home) = load_for(&mut conn, USER, Some(CHAR), Some(LIVE_ALT), false)
+        .await
+        .unwrap();
+    assert_eq!(home.parked_alt(), None);
+    assert_eq!(entry.wallet.0.balance(GOLD), 1_000);
+    // Another account's alt, or another account's character, is not found.
+    assert!(matches!(
+        load_for(&mut conn, USER, Some(CHAR), Some(OTHER_ALT), true).await,
+        Err(AgentError::NotFound(_))
+    ));
+    assert!(matches!(
+        load_for(&mut conn, USER, Some(OTHER_CHAR), Some(OTHER_ALT), true).await,
+        Err(AgentError::NotFound(_))
+    ));
+    assert!(matches!(
+        load_for(
+            &mut conn,
+            OTHER_USER,
+            Some(OTHER_CHAR),
+            Some(PARKED_ALT),
+            true
+        )
+        .await,
+        Err(AgentError::NotFound(_))
+    ));
+}
+
+#[actix_web::test]
+async fn supporter_agents_shop_for_a_parked_alt_in_its_version_and_keep_what_a_switch_restores() {
+    let Some((g, mut conn)) = alt_fixture().await else {
+        return;
+    };
+    let stock = guild_stock_core(&mut conn, &g, USER, Some(PARKED_ALT), NOW)
+        .await
+        .unwrap();
+    assert!(stock.in_guild);
+    assert_eq!(stock.gold, 2_000);
+    assert_eq!(stock.towns.len(), 1);
+
+    let bought = buy_core(&mut conn, &g, &alt_buy(2), NOW).await.unwrap();
+    assert_eq!(bought.action.gold_spent, 600);
+    assert_eq!(bought.gold, 1_400);
+    let (gold, salts, state) = version(&mut conn, NEWEST).await;
+    assert_eq!((gold, salts), (1_400, 10));
+    // What the typed state does not model is still there for the next switch.
+    assert_eq!(state["parkedQuests"], json!([{"id": "q1"}]));
+    assert_eq!(state["parkedGuildRemovals"], json!(["g-old"]));
+    // The live character and the older version are untouched.
+    let me = row(&mut conn, USER, CHAR).await;
+    assert_eq!(me.wallet.0.balance(GOLD), 1_000);
+    assert_eq!(me.inventory.0.backpack.stackable_items.count(SALT), 0);
+    assert_eq!(version(&mut conn, OLDER).await.0, 5);
+    // Its own ledger: the parked alt's purchase used up the shelf for it, not
+    // for the live character.
+    let stock = guild_stock_core(&mut conn, &g, USER, Some(PARKED_ALT), NOW)
+        .await
+        .unwrap();
+    assert_eq!(stock.towns[0].merchants[0].offers[0].remaining, 1);
+    let stock = guild_stock_core(&mut conn, &g, USER, None, NOW)
+        .await
+        .unwrap();
+    assert_eq!(stock.towns[0].merchants[0].offers[0].remaining, 3);
+
+    // Undo on the alt gives its gold and stock back.
+    undo_core(
+        &mut conn,
+        &UndoRequest {
+            user_id: USER,
+            character_id: CHAR,
+            alt_uuid: Some(PARKED_ALT),
+            action_id: bought.action.id,
+        },
+        NOW + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(version(&mut conn, NEWEST).await.0, 2_000);
+}
+
+#[actix_web::test]
+async fn supporter_agents_refuse_a_parked_alts_queue_and_an_alt_without_a_guild_seat() {
+    let Some((g, mut conn)) = alt_fixture().await else {
+        return;
+    };
+    let mut q = sell_req(vec![exp(sword(0), SWORD)], vec![]);
+    q.alt_uuid = Some(PARKED_ALT);
+    let e = queue_core(&mut conn, &g, &q, false, NOW).await.unwrap_err();
+    assert_eq!(refusal(e)["reason"], "parkedAlt");
+
+    // Without a seat the alt is in no guild, whatever the live character is in.
+    diesel::sql_query("DELETE FROM guild_alt_seats")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let stock = guild_stock_core(&mut conn, &g, USER, Some(PARKED_ALT), NOW)
+        .await
+        .unwrap();
+    assert!(!stock.in_guild);
+    assert!(stock.towns.is_empty());
+    let e = buy_core(&mut conn, &g, &alt_buy(1), NOW).await.unwrap_err();
+    assert_eq!(refusal(e)["reason"], "notAGuildmate");
+    assert_eq!(version(&mut conn, NEWEST).await.0, 2_000);
 }
