@@ -8843,6 +8843,25 @@ pub fn on_tick(combat: &mut MatchCombat, now: Instant, debug_hold: bool) -> Vec<
         // goes on to its attack decision instead.
         if snapshot.state == BotObservedState::Charging && combat.fighters[bot].can_block(now) {
             let f = &mut combat.fighters[bot];
+            // Report #960: the guard rises only from a state that may turn into one,
+            // the same gate a human's held block waits on (#652,
+            // `Fighter::guard_gate`): never out of the bot's own AutoAttack or
+            // FollowThrough, and out of its Recovery only after `recoveryToBlockTime`.
+            // Retail: 0 of 3,269 captured guard raises came from a swing state. The
+            // bot used to jump straight to Blocking ~0.21 s after its own swing,
+            // cutting the swing's animation short ("high block on its back swing") and
+            // stunning the player who answered the swing. Wait for the gate and decide
+            // again there; the opponent may no longer be charging by then.
+            if f.actor_state() != ActorStateType::Blocking {
+                match f.guard_gate(now) {
+                    super::state::GuardGate::Open => {}
+                    super::state::GuardGate::OpensAt(at) => {
+                        f.bot_ai.next_decision_at = Some(at);
+                        continue;
+                    }
+                    super::state::GuardGate::Closed => continue,
+                }
+            }
             if f.actor_state() != ActorStateType::Blocking && f.block_phase(now).is_none() {
                 f.clear_scheduled_states();
                 f.set_actor_state(ActorStateType::Blocking, now);
@@ -22475,6 +22494,63 @@ mod report_31_high_block_stun {
                 "a bot must not guard under Reckless Fury"
             );
         }
+    }
+
+    /// Report #960 (Dagmar: "How do opponents high block on their back swing?"). Prod
+    /// match 4bdd5689: the AI copy swung, and 211 ms later, still in its own swing,
+    /// raised a high guard against her answering charge and stunned her (three times
+    /// in one match). A guard rises only from a state that may turn into one
+    /// (`Fighter::guard_gate`, #652): never from AutoAttack or FollowThrough, and from
+    /// Recovery only after `recoveryToBlockTime`. The control is the same fight a
+    /// moment later: once the gate is open the bot still guards the live charge.
+    #[test]
+    fn report_960_a_bot_raises_no_guard_inside_its_own_swing() {
+        let now = Instant::now();
+        let mut c = combat(now, 1);
+        // The bot's decision is due inside its own swing, as on prod.
+        c.fighters[1].bot_ai.next_decision_at = Some(now + Duration::from_millis(1));
+        let _ = super::resolve_swing(&mut c, 1, 0, 1.0, now);
+        assert_eq!(
+            c.fighters[1].actor_state(),
+            ActorStateType::PlayerAutoAttack
+        );
+        c.fighters[0].set_actor_state(ActorStateType::Charging, now);
+        let gate =
+            Duration::from_secs_f32(c.fighters[1].loadout.charge_params().recovery_to_block_time);
+        let mut recovery_at = None;
+        let mut guard_at = None;
+        let mut t = now;
+        while t < now + Duration::from_secs(3) && guard_at.is_none() {
+            t += Duration::from_millis(5);
+            let before = c.fighters[1].actor_state();
+            super::on_tick(&mut c, t, false);
+            let after = c.fighters[1].actor_state();
+            if after == ActorStateType::PlayerRecovery && recovery_at.is_none() {
+                recovery_at = Some(c.fighters[1].state_entered);
+            }
+            if after == ActorStateType::Blocking {
+                assert!(
+                    !matches!(
+                        before,
+                        ActorStateType::PlayerAutoAttack | ActorStateType::PlayerFollowThrough
+                    ),
+                    "the bot raised its guard out of its own swing ({before:?})"
+                );
+                guard_at = Some(t);
+            }
+        }
+        let recovery_at = recovery_at.expect("the swing reaches Recovery");
+        let guard_at = guard_at.expect("control: the bot still guards the live charge");
+        assert!(
+            guard_at >= recovery_at + gate,
+            "guard {:?} after Recovery began; recoveryToBlockTime is {gate:?}",
+            guard_at.saturating_duration_since(recovery_at),
+        );
+        assert!(
+            guard_at <= recovery_at + gate + Duration::from_millis(20),
+            "the guard rises at the gate, not a whole reaction later: {:?}",
+            guard_at.saturating_duration_since(recovery_at),
+        );
     }
 
     /// Every actor-state frame (gmid, stateId, tick) the bot's avatar put on viewer 0's
