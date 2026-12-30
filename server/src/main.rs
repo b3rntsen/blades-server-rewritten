@@ -52,6 +52,7 @@ mod character_names;
 mod character_ops;
 mod character_report;
 mod chest_autosell;
+mod hidden_items;
 mod chests;
 mod community_hunt;
 mod craft;
@@ -1136,6 +1137,8 @@ async fn main() -> Result<()> {
                     .service(arena::fair_play::get_fair_play_matches)
                     .service(admin::rebuild_arena_h2h_ratings)
                     .service(admin::get_current_character)
+                    .service(hidden_items::get_hidden_items_state)
+                    .service(hidden_items::post_hidden_items)
                     .service(supporter_agents::get_state)
                     .service(supporter_agents::post_quote)
                     .service(supporter_agents::post_sell)

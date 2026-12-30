@@ -340,6 +340,16 @@ pub struct ServerState {
         skip_serializing_if = "crate::features::supporter_agents::SupporterAgentsState::is_empty"
     )]
     pub supporter_agents: crate::features::supporter_agents::SupporterAgentsState,
+    /// Gear the player hid from the client on the website (td-board19, a
+    /// supporter feature): the choice and the items taken out of the backpack.
+    /// Here, not in a table, so it travels with the alt (see
+    /// [`crate::features::hidden_items`]). MUST stay modelled: a handler that
+    /// writes this struct back would otherwise drop the stored items.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::features::hidden_items::HiddenItems::is_empty"
+    )]
+    pub hidden_items: crate::features::hidden_items::HiddenItems,
 }
 
 #[cfg(test)]

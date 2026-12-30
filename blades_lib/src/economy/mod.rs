@@ -307,6 +307,9 @@ pub fn held_item_templates(
 ) -> std::collections::HashSet<Uuid> {
     let mut held = inventory.item_templates();
     held.extend(state.crafting_item_templates());
+    // Hidden gear is still the character's (td-board19): a hidden artifact
+    // must not be granted a second time.
+    held.extend(state.hidden_items.templates());
     held
 }
 

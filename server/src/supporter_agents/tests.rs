@@ -20,18 +20,18 @@ use blades_lib::user_data::{
 };
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 
-const USER: Uuid = Uuid::from_u128(0xA11CE);
-const CHAR: Uuid = Uuid::from_u128(0xA11CE_C);
-const OTHER_USER: Uuid = Uuid::from_u128(0xB0B);
+pub(crate) const USER: Uuid = Uuid::from_u128(0xA11CE);
+pub(crate) const CHAR: Uuid = Uuid::from_u128(0xA11CE_C);
+pub(crate) const OTHER_USER: Uuid = Uuid::from_u128(0xB0B);
 const OTHER_CHAR: Uuid = Uuid::from_u128(0xB0B_C);
 const MATE_USER: Uuid = Uuid::from_u128(0xCA7);
 const MATE_CHAR: Uuid = Uuid::from_u128(0xCA7_C);
 
 /// An ordinary sellable sword (100 gold to a merchant with the gold).
-const SWORD: Uuid = Uuid::from_u128(0x5_0000);
+pub(crate) const SWORD: Uuid = Uuid::from_u128(0x5_0000);
 /// A real APK template with a salvage recipe (Captain Kordan's Saber: level 0
 /// yields 2-3 and 1-2 of two materials).
-const SABER: Uuid = uuid::uuid!("ebea463a-8084-400c-b583-6fab3fab0258");
+pub(crate) const SABER: Uuid = uuid::uuid!("ebea463a-8084-400c-b583-6fab3fab0258");
 const POTION: Uuid = Uuid::from_u128(0x6_0000);
 const SALT: Uuid = Uuid::from_u128(0x7_0000);
 
@@ -41,12 +41,12 @@ const MATE_ENCH: Uuid = Uuid::from_u128(0xF2);
 const SALT_BUNDLE: Uuid = Uuid::from_u128(0xB_0001);
 const MATE_CATALOG: Uuid = Uuid::from_u128(0xCA7A);
 
-const NOW: i64 = 1_800_000_000_000;
+pub(crate) const NOW: i64 = 1_800_000_000_000;
 
-fn sword(n: u128) -> Uuid {
+pub(crate) fn sword(n: u128) -> Uuid {
     Uuid::from_u128(0x1_0000 + n)
 }
-fn saber(n: u128) -> Uuid {
+pub(crate) fn saber(n: u128) -> Uuid {
     Uuid::from_u128(0x2_0000 + n)
 }
 
@@ -61,7 +61,7 @@ fn item(t: Uuid, temper: u64) -> Item {
     }
 }
 
-fn exp(id: Uuid, t: Uuid) -> ItemExpectation {
+pub(crate) fn exp(id: Uuid, t: Uuid) -> ItemExpectation {
     ItemExpectation {
         id,
         template_id: t,
@@ -195,7 +195,7 @@ async fn insert_character(
     .unwrap();
 }
 
-fn inventory() -> CompleteInventory {
+pub(crate) fn inventory() -> CompleteInventory {
     let mut inv = CompleteInventory {
         backpack: Backpack::default(),
         loadout: Loadout::default(),
@@ -227,7 +227,7 @@ fn inventory() -> CompleteInventory {
 /// A private schema with the tables the agents read, the player (two
 /// merchants: 150 + 60 gold), another player, and a guildmate whose Enchanter
 /// stocks salts.
-async fn fixture() -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
+pub(crate) async fn fixture() -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("SKIP: TEST_DATABASE_URL unset — supporter agents NOT verified");
         return None;
@@ -316,11 +316,18 @@ async fn fixture() -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
     Some((g, conn))
 }
 
-async fn row(conn: &mut AsyncPgConnection, user: Uuid, id: Uuid) -> CharacterDbEntryShop {
+pub(crate) async fn row(
+    conn: &mut AsyncPgConnection,
+    user: Uuid,
+    id: Uuid,
+) -> CharacterDbEntryShop {
     load_row(conn, user, Some(id), false).await.unwrap()
 }
 
-fn sell_req(items: Vec<ItemExpectation>, stacks: Vec<StackExpectation>) -> LinesRequest {
+pub(crate) fn sell_req(
+    items: Vec<ItemExpectation>,
+    stacks: Vec<StackExpectation>,
+) -> LinesRequest {
     LinesRequest {
         user_id: USER,
         character_id: CHAR,
@@ -332,7 +339,7 @@ fn sell_req(items: Vec<ItemExpectation>, stacks: Vec<StackExpectation>) -> Lines
     }
 }
 
-fn refusal(e: AgentError) -> Value {
+pub(crate) fn refusal(e: AgentError) -> Value {
     match e {
         AgentError::Refused(v) => v,
         other => panic!("expected a refusal, got {other:?}"),
@@ -899,15 +906,15 @@ fn vendor_buildings_finds_only_trading_merchants() {
 // Parked alts (board item 45: "Meine Alts erscheinen nicht in der Liste")
 // ---------------------------------------------------------------------------
 
-const LIVE_ALT: Uuid = Uuid::from_u128(0xA17_0001);
-const PARKED_ALT: Uuid = Uuid::from_u128(0xA17_0002);
+pub(crate) const LIVE_ALT: Uuid = Uuid::from_u128(0xA17_0001);
+pub(crate) const PARKED_ALT: Uuid = Uuid::from_u128(0xA17_0002);
 const OTHER_ALT: Uuid = Uuid::from_u128(0xA17_0003);
-const NEWEST: Uuid = Uuid::from_u128(0x7E5_0002);
+pub(crate) const NEWEST: Uuid = Uuid::from_u128(0x7E5_0002);
 const OLDER: Uuid = Uuid::from_u128(0x7E5_0001);
 
 /// A kept version of an alt, with `server_state` carrying keys the typed
 /// struct does not model (what a switch restores).
-async fn insert_version(
+pub(crate) async fn insert_version(
     conn: &mut AsyncPgConnection,
     id: Uuid,
     user: Uuid,
@@ -945,7 +952,7 @@ async fn insert_version(
     .unwrap();
 }
 
-async fn version(conn: &mut AsyncPgConnection, id: Uuid) -> (u64, u64, Value) {
+pub(crate) async fn version(conn: &mut AsyncPgConnection, id: Uuid) -> (u64, u64, Value) {
     #[derive(QueryableByName)]
     struct V {
         #[diesel(sql_type = diesel::sql_types::Jsonb)]
@@ -973,7 +980,7 @@ async fn version(conn: &mut AsyncPgConnection, id: Uuid) -> (u64, u64, Value) {
 
 /// The player plays LIVE_ALT; PARKED_ALT has two kept versions (the newest is
 /// what a switch restores) and a seat in the guild; another account has an alt.
-async fn alt_fixture() -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
+pub(crate) async fn alt_fixture() -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
     let (g, mut conn) = fixture().await?;
     diesel::sql_query("UPDATE characters SET source_alt_uuid = $1 WHERE id = $2")
         .bind::<diesel::sql_types::Uuid, _>(LIVE_ALT)

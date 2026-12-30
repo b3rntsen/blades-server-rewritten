@@ -107,7 +107,7 @@ fn building_name(type_id: Uuid) -> &'static str {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -152,7 +152,7 @@ impl From<UndoRefusal> for AgentError {
 }
 
 impl AgentError {
-    fn response(self) -> HttpResponse {
+    pub(crate) fn response(self) -> HttpResponse {
         match self {
             AgentError::Api(e) => actix_web::ResponseError::error_response(&e),
             AgentError::Db(diesel::result::Error::NotFound) => {
@@ -177,7 +177,29 @@ impl AgentError {
     }
 }
 
-fn respond<T: Serialize>(r: Result<T, AgentError>) -> HttpResponse {
+/// Refuse a request naming gear the player hid, or ticked to hide
+/// (td-board19). A moved item already fails `check_request`; this catches the
+/// one still waiting for the next inventory fetch.
+fn refuse_hidden(
+    entry: &CharacterDbEntryShop,
+    items: &[ItemExpectation],
+) -> Result<(), AgentError> {
+    let hidden = &entry.server_state.0.hidden_items;
+    let named: Vec<Uuid> = items
+        .iter()
+        .map(|i| i.id)
+        .filter(|id| hidden.is_hidden_or_pending(id))
+        .collect();
+    if named.is_empty() {
+        Ok(())
+    } else {
+        Err(AgentError::Refused(
+            json!({"reason": "hidden", "items": named}),
+        ))
+    }
+}
+
+pub(crate) fn respond<T: Serialize>(r: Result<T, AgentError>) -> HttpResponse {
     match r {
         Ok(v) => HttpResponse::Ok().json(v),
         Err(e) => e.response(),
@@ -688,7 +710,7 @@ struct StateResponse {
     game_open_grace_secs: u64,
 }
 
-fn template_name(globals: &ServerGlobal, t: Uuid) -> Option<String> {
+pub(crate) fn template_name(globals: &ServerGlobal, t: Uuid) -> Option<String> {
     globals
         .game_data
         .items_template
@@ -696,7 +718,7 @@ fn template_name(globals: &ServerGlobal, t: Uuid) -> Option<String> {
         .map(|i| i.name.clone())
 }
 
-fn template_type(globals: &ServerGlobal, t: Uuid) -> Option<u64> {
+pub(crate) fn template_type(globals: &ServerGlobal, t: Uuid) -> Option<u64> {
     globals.game_data.items_template.get(&t).map(|i| i.r#type)
 }
 
@@ -974,6 +996,7 @@ fn quote_on(
     now: i64,
 ) -> Result<QuoteResponse, AgentError> {
     agents::check_request(&entry.inventory.0, &req.items, &req.stackables)?;
+    refuse_hidden(&entry, &req.items)?;
     let merchants = own_merchants(globals, entry, now, true);
     if merchants.is_empty() {
         return Err(AgentError::Refused(json!({"reason": "noMerchants"})));
@@ -1158,7 +1181,7 @@ macro_rules! guarded {
 }
 
 /// Run `f` in one transaction on a pooled connection.
-async fn in_tx<T, F>(globals: &Arc<ServerGlobal>, f: F) -> Result<T, AgentError>
+pub(crate) async fn in_tx<T, F>(globals: &Arc<ServerGlobal>, f: F) -> Result<T, AgentError>
 where
     T: Send + 'static,
     F: for<'c> FnOnce(
@@ -1255,6 +1278,7 @@ pub(crate) async fn salvage_core(
         return Ok(r);
     }
     agents::check_request(&entry.inventory.0, &req.items, &[])?;
+    refuse_hidden(&entry, &req.items)?;
     let mut action = new_action(AgentActionKind::Salvage, rid, now);
     let mut tracker = InventoryChangeTracker::default();
     let received = {
@@ -1476,6 +1500,7 @@ pub(crate) async fn queue_core(
         });
     }
     agents::check_request(&entry.inventory.0, &req.items, &req.stackables)?;
+    refuse_hidden(&entry, &req.items)?;
     // An item or stack already waiting in the queue is refused, not doubled.
     for l in st.queue.iter().filter(|l| l.is_open()) {
         if let Some(i) = &l.item {
@@ -1596,9 +1621,15 @@ fn queue_pass_on(
     let merchants = own_merchants(globals, entry, now, true);
     let e = entry;
     let mut queue = std::mem::take(&mut e.server_state.0.supporter_agents.queue);
+    // Plan against what the player has not hidden (td-board19): an item ticked
+    // while the game was open is still in the backpack until the next fetch.
+    let visible = blades_lib::features::hidden_items::visible_inventory(
+        &e.inventory.0,
+        &e.server_state.0.hidden_items,
+    );
     let step = agents::plan_queue_step(
         &globals.sell_prices,
-        &e.inventory.0,
+        &visible,
         &budgets(&merchants),
         &mut queue,
     );
@@ -2548,4 +2579,4 @@ pub async fn post_guild_buy(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
