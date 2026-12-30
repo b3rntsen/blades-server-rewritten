@@ -324,10 +324,7 @@ pub(crate) async fn row(
     load_row(conn, user, Some(id), false).await.unwrap()
 }
 
-pub(crate) fn sell_req(
-    items: Vec<ItemExpectation>,
-    stacks: Vec<StackExpectation>,
-) -> LinesRequest {
+pub(crate) fn sell_req(items: Vec<ItemExpectation>, stacks: Vec<StackExpectation>) -> LinesRequest {
     LinesRequest {
         user_id: USER,
         character_id: CHAR,
