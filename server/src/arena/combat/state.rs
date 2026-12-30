@@ -1871,6 +1871,16 @@ impl Default for BotAiState {
     }
 }
 
+/// The aim call on one swing release, as logged on the swing's `outcome=accepted`
+/// line (report #970): `call` is `body`, `above_head` or `not_judged:<reason>`, with
+/// the pointer y and the opponent head line it was judged from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwingAimNote {
+    pub call: &'static str,
+    pub y: Option<f32>,
+    pub head: Option<f32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Fighter {
     pub slot: usize,
@@ -2082,6 +2092,10 @@ pub struct Fighter {
     /// The swing being committed was released above the opponent's head: it animates
     /// but deals no damage. Set by the gmid-46 release, consumed by the swing commit.
     pub swing_aimed_above_head: bool,
+    /// How the release behind the swing being committed was aimed, for the
+    /// `outcome=accepted` log line (report #970). Set with
+    /// [`Self::swing_aimed_above_head`], consumed by the swing commit.
+    pub swing_aim_note: Option<SwingAimNote>,
     /// When [`Self::last_input_x`] was recorded. A sample older than
     /// `SIDE_CLASSIFY_SAMPLE_TTL` is treated as stale and ignored.
     pub last_input_at: Option<Instant>,
@@ -2719,6 +2733,7 @@ impl Fighter {
             last_input_y: None,
             last_input_head_y: None,
             swing_aimed_above_head: false,
+            swing_aim_note: None,
             last_input_at: None,
             pending_manual_attack: None,
             active_manual_attack: None,
@@ -5511,6 +5526,7 @@ impl MatchCombat {
             f.last_input_y = None;
             f.last_input_head_y = None;
             f.swing_aimed_above_head = false;
+            f.swing_aim_note = None;
             f.last_input_at = None;
             f.pending_manual_attack = None;
             f.active_manual_attack = None;

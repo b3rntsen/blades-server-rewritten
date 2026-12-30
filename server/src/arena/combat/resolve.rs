@@ -627,14 +627,22 @@ fn aimed_above_opponent_head(
     fighter: &super::state::Fighter,
     press_at: Option<Instant>,
 ) -> AimCall {
-    let (Some(press), Some(at), Some(y), Some(head)) = (
-        press_at,
-        fighter.last_input_at,
-        fighter.last_input_y,
-        fighter.last_input_head_y,
-    ) else {
-        return AimCall::NotJudged;
+    use NotJudged::*;
+    let Some(press) = press_at else {
+        return AimCall::NotJudged(NoPress);
     };
+    let Some(at) = fighter.last_input_at else {
+        return AimCall::NotJudged(NoSample);
+    };
+    let Some(y) = fighter.last_input_y else {
+        return AimCall::NotJudged(NoSample);
+    };
+    let Some(head) = fighter.last_input_head_y else {
+        return AimCall::NotJudged(NoHead);
+    };
+    if at < press {
+        return AimCall::NotJudged(SampleBeforePress);
+    }
     let after_last_maneuver = fighter
         .executions
         .iter()
@@ -642,8 +650,14 @@ fn aimed_above_opponent_head(
         .map(|e| e.until)
         .max()
         .is_none_or(|end| at >= end);
-    if at < press || !after_last_maneuver || !y.is_finite() || y <= head {
-        return AimCall::NotJudged;
+    if !after_last_maneuver {
+        return AimCall::NotJudged(SampleBeforeManeuverEnd);
+    }
+    if !y.is_finite() {
+        return AimCall::NotJudged(BadY);
+    }
+    if y <= head {
+        return AimCall::Body;
     }
     AimCall::Whiff
 }
@@ -651,10 +665,48 @@ fn aimed_above_opponent_head(
 /// What [`aimed_above_opponent_head`] decided about one release.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AimCall {
-    /// No usable sample, or aimed at the body: the swing is not a whiff.
-    NotJudged,
-    /// Above the head line: the swing whiffs.
+    /// Judged: released at or below the head line, so the swing can connect.
+    Body,
+    /// Judged: above the head line, so the swing whiffs.
     Whiff,
+    /// Not judged: the swing is treated as aimed at the body.
+    NotJudged(NotJudged),
+}
+
+/// Why [`aimed_above_opponent_head`] could not judge a release (report #970: the
+/// log must say whether a swing that landed was aimed low or simply not judged).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NotJudged {
+    /// No recorded press (a bot or unstructured swing).
+    NoPress,
+    /// No pointer sample (x/y) from the client.
+    NoSample,
+    /// The client reported no opponent head position (zero head byte).
+    NoHead,
+    /// The newest sample predates this press: it belongs to an earlier touch.
+    SampleBeforePress,
+    /// The newest sample predates the end of the last maneuver: a skill's touch.
+    SampleBeforeManeuverEnd,
+    /// The sample's y is not a finite number.
+    BadY,
+}
+
+impl AimCall {
+    /// The `aim=` token of the `outcome=accepted` swing line.
+    fn log_token(self) -> &'static str {
+        match self {
+            AimCall::Body => "body",
+            AimCall::Whiff => "above_head",
+            AimCall::NotJudged(NotJudged::NoPress) => "not_judged:no_press",
+            AimCall::NotJudged(NotJudged::NoSample) => "not_judged:no_sample",
+            AimCall::NotJudged(NotJudged::NoHead) => "not_judged:no_head",
+            AimCall::NotJudged(NotJudged::SampleBeforePress) => "not_judged:sample_before_press",
+            AimCall::NotJudged(NotJudged::SampleBeforeManeuverEnd) => {
+                "not_judged:sample_before_maneuver_end"
+            }
+            AimCall::NotJudged(NotJudged::BadY) => "not_judged:bad_y",
+        }
+    }
 }
 
 /// Compare the server-measured hold against the client-reported one and log a
@@ -1589,6 +1641,11 @@ pub fn on_c2s_input(
             combat.fighters[sender].charge_press_at,
         );
         combat.fighters[sender].swing_aimed_above_head = aim == AimCall::Whiff;
+        combat.fighters[sender].swing_aim_note = Some(super::state::SwingAimNote {
+            call: aim.log_token(),
+            y: combat.fighters[sender].last_input_y,
+            head: combat.fighters[sender].last_input_head_y,
+        });
         combat.fighters[sender].charge_press_at = None;
         charge_cross_check(sender, server_hold, act.client_charge);
         // Report #689: a press held for the Recovery gate bounds the client clock by
@@ -1756,6 +1813,7 @@ fn resolve_swing_with_side(
     let manual_attack = combat.fighters[sender].pending_manual_attack.take();
     // Taken here for the same reason: a throttled release must not leave it set.
     let whiff = std::mem::take(&mut combat.fighters[sender].swing_aimed_above_head);
+    let aim_note = combat.fighters[sender].swing_aim_note.take();
     if manual_attack.is_some() {
         // Measurement for #171: one line per committed swing whose hold carried a
         // START-flagged path. Compare against `outcome=accepted` swing lines.
@@ -1820,7 +1878,7 @@ fn resolve_swing_with_side(
         .last_swing
         .map(|last| now.saturating_duration_since(last).as_secs_f32() * 1000.0);
     info!(
-        "combat attack_input: gsid={} input={} slot={sender} actor={} outcome=accepted elapsed_ms={elapsed_ms:?} required_ms={:.1} swing_factor={swing_factor:.3} side={decoded_side:?}",
+        "combat attack_input: gsid={} input={} slot={sender} actor={} outcome=accepted elapsed_ms={elapsed_ms:?} required_ms={:.1} swing_factor={swing_factor:.3} side={decoded_side:?} aim={} y={:?} head={:?}",
         combat.game_session_id,
         if sender >= combat.expected_peers {
             "bot"
@@ -1829,6 +1887,9 @@ fn resolve_swing_with_side(
         },
         combat.fighters[sender].loadout.display_name,
         cooldown.as_secs_f32() * 1000.0,
+        aim_note.map_or("none", |n| n.call),
+        aim_note.and_then(|n| n.y),
+        aim_note.and_then(|n| n.head),
     );
     combat.fighters[sender].last_swing = Some(now);
 
@@ -15763,9 +15824,89 @@ mod phase4_tests {
         });
         assert_eq!(
             aimed_above_opponent_head(&f, Some(press)),
-            AimCall::NotJudged,
+            AimCall::NotJudged(NotJudged::SampleBeforeManeuverEnd),
             "a sample older than the maneuver's end must not decide the swing"
         );
+    }
+
+    /// Report #970: every release that is not judged says why, so a swing that
+    /// landed on a guard can be told apart from one aimed at the body.
+    #[test]
+    fn report_970_each_not_judged_reason_is_reported() {
+        let now = Instant::now();
+        let press = now;
+        let base = {
+            let mut f = live_combat(now).fighters[0].clone();
+            f.last_input_at = Some(now + Duration::from_millis(100));
+            f.last_input_y = Some(0.50);
+            f.last_input_head_y = Some(0.60);
+            f
+        };
+        assert_eq!(aimed_above_opponent_head(&base, Some(press)), AimCall::Body);
+        assert_eq!(
+            aimed_above_opponent_head(&base, Some(press)).log_token(),
+            "body"
+        );
+        assert_eq!(
+            aimed_above_opponent_head(&base, None),
+            AimCall::NotJudged(NotJudged::NoPress)
+        );
+        let mut f = base.clone();
+        f.last_input_at = None;
+        assert_eq!(
+            aimed_above_opponent_head(&f, Some(press)),
+            AimCall::NotJudged(NotJudged::NoSample)
+        );
+        let mut f = base.clone();
+        f.last_input_y = None;
+        assert_eq!(
+            aimed_above_opponent_head(&f, Some(press)),
+            AimCall::NotJudged(NotJudged::NoSample)
+        );
+        let mut f = base.clone();
+        f.last_input_head_y = None;
+        assert_eq!(
+            aimed_above_opponent_head(&f, Some(press)),
+            AimCall::NotJudged(NotJudged::NoHead)
+        );
+        assert_eq!(
+            aimed_above_opponent_head(&f, Some(press)).log_token(),
+            "not_judged:no_head"
+        );
+        let mut f = base.clone();
+        f.last_input_at = Some(now);
+        assert_eq!(
+            aimed_above_opponent_head(&f, Some(now + Duration::from_millis(1))),
+            AimCall::NotJudged(NotJudged::SampleBeforePress)
+        );
+        let mut f = base.clone();
+        f.last_input_y = Some(f32::NAN);
+        assert_eq!(
+            aimed_above_opponent_head(&f, Some(press)),
+            AimCall::NotJudged(NotJudged::BadY)
+        );
+        let mut f = base.clone();
+        f.last_input_y = Some(0.70);
+        assert_eq!(
+            aimed_above_opponent_head(&f, Some(press)).log_token(),
+            "above_head"
+        );
+    }
+
+    /// Report #970: the release records the aim call, and the swing commit consumes
+    /// it, so the `outcome=accepted` line carries the aim of its own release.
+    #[test]
+    fn report_970_the_swing_commit_consumes_the_aim_note() {
+        let now = Instant::now();
+        let mut c = live_combat(now);
+        let hp = c.fighters[1].health;
+        // head byte 176 = 0.690: y 0.40 is below the head line.
+        swing_aimed(&mut c, 0.40, 176, now + Duration::from_millis(900));
+        assert!(
+            c.fighters[0].swing_aim_note.is_none(),
+            "the commit takes the note"
+        );
+        assert!(c.fighters[1].health < hp, "control: a body swing lands");
     }
 
     /// The head byte is the low byte of prop 8, under the three flag bits.
