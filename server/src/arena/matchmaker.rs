@@ -11036,8 +11036,19 @@ mod low_level_ai_copies_tests {
             .collect()
     }
 
+    /// Intent (td-board7): before the 8 copies, a level-20 player's draw had to
+    /// leave the `comfort_window` band and never met anyone within 5 levels; with
+    /// them, every draw is inside the band. Under #945 (`AI_PICK`) the draw does not take the
+    /// TIGHTEST window that offers a choice: with no window reaching
+    /// `pool_target`, it takes the WIDEST window up to `comfort_window` that
+    /// offers `MIN_BOT_POOL` — here ±10, which holds all 8 new copies plus the
+    /// level-28 and level-30 ones.
     #[test]
-    fn a_level_20_player_had_no_tight_bracket_before_and_has_one_now() {
+    fn a_level_20_player_left_the_comfort_band_before_and_stays_inside_it_now() {
+        let comfort = AI_PICK.comfort_window;
+        let gap = |r: &CharacterDbEntryCharacterWalletInventory| {
+            (r.character.0.level as i32 - LEVEL_20.level).abs()
+        };
         let prod_roster = || -> Vec<_> {
             PROD_ROSTER_LEVELS
                 .iter()
@@ -11046,37 +11057,49 @@ mod low_level_ai_copies_tests {
                 .collect()
         };
         let before = prod_roster();
+        let mut widest_before = 0;
         for d in draws(&before) {
-            assert_ne!(
-                d.step,
-                Some(BRACKET_STEPS[0]),
-                "precondition: nobody within 5 levels"
-            );
-            assert!(
-                (before[d.index].character.0.level as i32 - 20).abs() > 5,
-                "precondition: every draw was more than 5 levels away"
-            );
+            let g = gap(&before[d.index]);
+            assert!(g > 5, "precondition: nobody within 5 levels, got gap {g}");
+            assert_ne!(d.step, Some(BRACKET_STEPS[0]));
+            widest_before = widest_before.max(g);
         }
+        // Only 28 and 30 sat within ±10 — fewer than MIN_BOT_POOL — so the draw
+        // had to widen past the comfort band (±15: levels 5, 5, 28, 30, 31, 34).
+        assert!(
+            widest_before > comfort,
+            "precondition: the draw left the comfort band (widest gap {widest_before})"
+        );
 
         let mut after = prod_roster();
         after.extend(ADDED_LEVELS.iter().map(|&l| row(&format!("new{l}"), l)));
         let mut drawn = std::collections::HashSet::new();
+        let mut drawn_new = std::collections::HashSet::new();
         for d in draws(&after) {
-            assert_eq!(
-                d.step,
-                Some(BRACKET_STEPS[0]),
-                "the tightest step now has a choice"
-            );
             let picked = &after[d.index];
             assert!(
-                picked.character.0.name.starts_with("new"),
-                "{}",
-                picked.character.0.name
+                gap(picked) <= comfort,
+                "every draw is now inside the comfort band: {} (level {})",
+                picked.character.0.name,
+                picked.character.0.level
             );
-            assert!((picked.character.0.level as i32 - 20).abs() <= 5);
+            assert!(
+                d.step.is_some_and(|s| s.0 <= comfort),
+                "reported as an in-bracket draw: {:?}",
+                d.step
+            );
             drawn.insert(picked.id);
+            if picked.character.0.name.starts_with("new") {
+                drawn_new.insert(picked.id);
+            }
         }
-        // Variety, not one opponent for ever (MIN_BOT_POOL): 15, 16, 17, 20, 22.
+        // The new copies are what made the band reachable, and every one of them
+        // is in rotation — variety, not one opponent for ever (MIN_BOT_POOL).
+        assert_eq!(
+            drawn_new.len(),
+            ADDED_LEVELS.len(),
+            "every new copy is drawn"
+        );
         assert!(drawn.len() >= MIN_BOT_POOL, "drew {} distinct", drawn.len());
     }
 
@@ -11224,11 +11247,17 @@ mod low_level_ai_copies_tests {
         );
 
         let mut seen = std::collections::HashSet::new();
+        // #945: no window reaches `pool_target`, so the draw rotates through the
+        // widest window up to `comfort_window` (±10) — all 8 copies, never the 90.
         for d in draws(&roster) {
-            assert_eq!(d.step, Some(BRACKET_STEPS[0]));
+            assert!(
+                d.step.is_some_and(|s| s.0 <= AI_PICK.comfort_window),
+                "{:?}",
+                d.step
+            );
             let picked = &roster[d.index];
             let (name, level) = names.get(&picked.id).expect("one of the added copies");
-            assert!((*level as i32 - 20).abs() <= 5);
+            assert!((*level as i32 - LEVEL_20.level).abs() <= AI_PICK.comfort_window);
             // The copy is an AI-copy account, so every bot path names it "(AI)".
             assert!(
                 crate::character_names::is_ai_copy_user(&mut conn, picked.user_id)
@@ -11245,7 +11274,11 @@ mod low_level_ai_copies_tests {
             assert_eq!(lo.character_uuid, picked.id.to_string());
             seen.insert(picked.id);
         }
-        assert!(seen.len() >= MIN_BOT_POOL);
+        assert_eq!(
+            seen.len(),
+            ADDED_LEVELS.len(),
+            "every added copy is in rotation"
+        );
     }
 
     #[derive(diesel::QueryableByName)]
