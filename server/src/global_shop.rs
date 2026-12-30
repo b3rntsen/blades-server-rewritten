@@ -644,14 +644,17 @@ fn catalog_with_switches(
     if sigil_rotation {
         apply_sigil_rotation(&mut replayed, static_data, now);
     }
-    apply_level_up_offer_price(
+    let mut catalog = apply_level_up_offer_price(
         uncap_sigil_materials(apply_raised_window_caps(apply_authored(
             replayed,
             &static_data.global_shop_authored,
         ))),
         &static_data.level_up_offers,
         &static_data.global_shop_grants,
-    )
+    );
+    // #966: nothing taken off sale is listed, whatever the calendar says.
+    crate::removed_from_shop::strip_global_catalog(static_data, &mut catalog);
+    catalog
 }
 
 /// The Sigil currency id: the price of every Sigil-shop offer.
@@ -2495,6 +2498,18 @@ pub async fn purchase_global_shop(
         now,
     )
     .map_err(map_purchase_err)?;
+    // #966: an offer taken off sale is refused even if a client still shows it
+    // (a stale store page), with the refusal shape the client handles.
+    if crate::removed_from_shop::global_product_is_removed(
+        &app_state.static_data,
+        &body.global_shop_product_id,
+    ) {
+        log::info!(
+            "[shop] refusing product {}: it sells an item taken off sale (#966)",
+            body.global_shop_product_id
+        );
+        return Err(map_purchase_err(PurchaseError::InvalidPrice));
+    }
 
     let product_id = body.global_shop_product_id;
     let prices = body.expected_prices;
@@ -6497,12 +6512,14 @@ mod raised_window_cap_tests {
         let replayed = replay_calendar(&sd.global_shop_windows, now)
             .unwrap_or_else(|| shift_to_now(&sd.global_shop_overrides, now));
         // The level-up offer repricing (d33) is its own deviation with its own
-        // test; this one isolates the raised caps.
-        apply_level_up_offer_price(
+        // test; this one isolates the raised caps. So is #966's off-sale strip.
+        let mut catalog = apply_level_up_offer_price(
             apply_authored(replayed, &sd.global_shop_authored),
             &sd.level_up_offers,
             &sd.global_shop_grants,
-        )
+        );
+        crate::removed_from_shop::strip_global_catalog(sd, &mut catalog);
+        catalog
     }
 
     /// One hour into `product`'s next (or current) window after `after`.

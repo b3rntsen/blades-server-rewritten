@@ -635,6 +635,16 @@ async fn start_craft(
         // That is tracker #940: the client sends no `itemId` for gear it holds as
         // a stackable (a Hero's item paid before the clone registry was loaded).
         // Refuse with the shape the client is known to handle; nothing is charged.
+        // #966: the three Abyss decorations are kept back as future trophies, so
+        // the Workshop does not make them. Same refusal shape as above; nothing
+        // is charged, and one a character already owns stays where it is.
+        if crate::removed_from_shop::is_removed_craft_recipe(&recipe_id) {
+            log::info!(
+                "[craft] refusing recipe {recipe_id} for character {character_id}: \
+                 its decoration is taken off sale (#966)"
+            );
+            return Err(BladeApiError::new(StatusCode::BAD_REQUEST, 20001, 3));
+        }
         if is_item_mod_recipe(
             recipe_id,
             plain_recipe.as_ref(),
@@ -7732,6 +7742,51 @@ mod tests {
                 n(&before, "b94c2028-dba7-44bd-b6f9-6f85ab0195b6")
                     - n(&spent, "b94c2028-dba7-44bd-b6f9-6f85ab0195b6"),
                 25
+            );
+        }
+
+        /// Tracker #966: the Workshop refuses the three Abyss decorations even with
+        /// every input in hand — nothing charged, no job — and the Abyssal Altar the
+        /// character already owns stays in the backpack.
+        #[tokio::test]
+        async fn the_abyss_decorations_are_not_crafted_and_an_owned_one_stays() {
+            const ALTAR: &str = "9a239d75-a7be-4c34-8ab0-874101aff147";
+            let mut conn = db!();
+            let sd = static_data_from_deploy();
+            let rd = repair_data_from_deploy();
+            let s = seed(&mut conn, 1_000_000).await;
+            let recipes: Vec<String> = crate::removed_from_shop::REMOVED_CRAFT_RECIPES
+                .iter()
+                .map(Uuid::to_string)
+                .collect();
+            let recipes: Vec<&str> = recipes.iter().map(String::as_str).collect();
+            stock_inputs(&mut conn, &s, &recipes).await;
+            let mut row = stored(&mut conn, &s).await;
+            row.inventory.0.backpack.stackable_items.add(uuid(ALTAR), 1);
+            write_back(&mut conn, row).await.unwrap();
+            let before = stored(&mut conn, &s).await;
+
+            for recipe in &recipes {
+                let err = start_craft(
+                    &mut conn,
+                    &sd,
+                    rd,
+                    deploy_items(),
+                    s.user_id,
+                    s.character_id,
+                    plain_request(recipe),
+                )
+                .await;
+                assert!(err.is_err(), "{recipe} must be refused");
+            }
+            let after = stored(&mut conn, &s).await;
+            assert_eq!(gold_of(&after), gold_of(&before));
+            assert_eq!(counts(&after.inventory.0), counts(&before.inventory.0));
+            assert!(after.server_state.0.craft_jobs.is_empty());
+            assert_eq!(
+                after.inventory.0.backpack.stackable_items.count(uuid(ALTAR)),
+                1,
+                "the owned Altar stays"
             );
         }
 

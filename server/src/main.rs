@@ -86,6 +86,7 @@ pub mod models;
 mod player_activity;
 mod quest;
 mod realm;
+mod removed_from_shop;
 mod repair;
 mod route_registration;
 mod salvage;
