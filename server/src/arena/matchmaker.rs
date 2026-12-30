@@ -1800,6 +1800,19 @@ async fn load_bot_loadout(
     lo
 }
 
+/// The checkbox-managed AI roster: every character listed in `arena_ai_mimics`
+/// (each an isolated copy, see `ai_mimic_alt`). Split out so a database test
+/// can prove what the matchmaker actually loads, not a re-spelling of it.
+async fn load_managed_roster(
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<CharacterDbEntryCharacterWalletInventory>, diesel::result::Error> {
+    characters::table
+        .inner_join(arena_ai_mimics::table)
+        .select(CharacterDbEntryCharacterWalletInventory::as_select())
+        .load(conn)
+        .await
+}
+
 async fn pick_bot_loadout(
     db: &Option<DbPool>,
     human_char_uuid: &str,
@@ -1829,12 +1842,7 @@ async fn pick_bot_loadout(
         });
     let source = roster_source(managed, !config.bot_user_ids.is_empty());
     let mut rows: Vec<CharacterDbEntryCharacterWalletInventory> = match source {
-        BotRosterSource::Managed => characters::table
-            .inner_join(arena_ai_mimics::table)
-            .select(CharacterDbEntryCharacterWalletInventory::as_select())
-            .load(&mut conn)
-            .await
-            .unwrap_or_default(),
+        BotRosterSource::Managed => load_managed_roster(&mut conn).await.unwrap_or_default(),
         BotRosterSource::LegacyEnv => characters::table
             .filter(characters::user_id.eq_any(config.bot_user_ids.clone()))
             .select(CharacterDbEntryCharacterWalletInventory::as_select())
@@ -6022,7 +6030,10 @@ async fn resolve(
         for (slot, t) in tickets.iter().enumerate() {
             hides_guffaw[slot] = tokio::time::timeout(
                 Duration::from_millis(1500),
-                crate::realm::scope(t.realm, crate::arena::hide_guffaw::hides_guffaw(db, t.user_id)),
+                crate::realm::scope(
+                    t.realm,
+                    crate::arena::hide_guffaw::hides_guffaw(db, t.user_id),
+                ),
             )
             .await
             // A timed-out read falls back to the default, which is hidden.
@@ -10877,8 +10888,10 @@ mod realm_separation_tests {
         ));
         let (rms_a, mut recv_a) = unbounded_channel();
         let (rms_b, mut recv_b) = unbounded_channel();
-        tx.send(MatchmakerCommand::Enqueue(ticket(a, rms_a))).unwrap();
-        tx.send(MatchmakerCommand::Enqueue(ticket(b, rms_b))).unwrap();
+        tx.send(MatchmakerCommand::Enqueue(ticket(a, rms_a)))
+            .unwrap();
+        tx.send(MatchmakerCommand::Enqueue(ticket(b, rms_b)))
+            .unwrap();
         let window = Duration::from_millis(1500);
         let ra = resolved_within(&mut recv_a, window).await;
         let rb = resolved_within(&mut recv_b, window).await;
@@ -10892,7 +10905,10 @@ mod realm_separation_tests {
 
     #[tokio::test]
     async fn two_new_app_tickets_are_paired_with_each_other() {
-        assert_eq!(two_tickets(Realm::NewApp, Realm::NewApp).await, (true, true));
+        assert_eq!(
+            two_tickets(Realm::NewApp, Realm::NewApp).await,
+            (true, true)
+        );
     }
 
     #[tokio::test]
@@ -10932,5 +10948,309 @@ mod realm_separation_tests {
         let window = Duration::from_millis(3500);
         assert!(!resolved_within(&mut recv_a, window).await);
         assert!(!resolved_within(&mut recv_b, Duration::from_millis(200)).await);
+    }
+}
+
+/// Decision td-board7 (owner, 2026-12-29): the AI roster had nobody at level
+/// 10-27, so a mid-level player drew from the widest bracket or the "nearest
+/// three" fallback. Copies of real level 11-26 players are added through the
+/// "Mimic as AI" route (`script/board7_lowlevel_ai_copies.sh`); these tests pin
+/// that such copies (a) carry "(AI)", (b) are copies with their own ids, and
+/// (c) are what a level-20 player now draws, at the tightest bracket step.
+#[cfg(test)]
+mod low_level_ai_copies_tests {
+    use super::*;
+    use crate::ai_mimic_alt::{ArenaAltAiMimicRequest, apply_arena_alt_ai_mimic};
+    use crate::json_db::JsonDbWrapper;
+    use diesel_async::{AsyncConnection, SimpleAsyncConnection};
+
+    /// The roster's level shape on production when td-board7 was decided: 40 at
+    /// 50+, 8 at 40-49, 4 at 28-34 and 9 below 10 (61 copies).
+    const PROD_ROSTER_LEVELS: [u16; 61] = [
+        1, 1, 1, 1, 1, 1, 5, 5, 9, 28, 30, 31, 34, 40, 42, 44, 45, 46, 47, 48, 49, 50, 52, 55, 58,
+        60, 62, 64, 66, 68, 70, 71, 72, 73, 74, 75, 76, 78, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+        90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 100, 100,
+    ];
+    /// The levels of the copies the script adds (Zyrus .. LtVictory).
+    const ADDED_LEVELS: [u16; 8] = [11, 12, 15, 16, 17, 20, 22, 26];
+
+    fn equipped() -> blades_lib::user_data::Loadout {
+        let slot = Uuid::new_v4();
+        let item: blades_lib::user_data::SingleEquippedItem =
+            serde_json::from_value(serde_json::json!({
+                "id": Uuid::new_v4(), "slot": slot, "itemTemplateId": Uuid::new_v4(),
+            }))
+            .unwrap();
+        let mut lo = blades_lib::user_data::Loadout::default();
+        lo.equipped_items.0.insert(slot, item);
+        lo
+    }
+
+    fn row(name: &str, level: u16) -> CharacterDbEntryCharacterWalletInventory {
+        let mut c = blades_lib::user_data::CompleteCharacter::default();
+        c.name = name.to_string();
+        c.level = level;
+        let id = Uuid::new_v4();
+        CharacterDbEntryCharacterWalletInventory {
+            id,
+            user_id: Uuid::new_v4(),
+            character: JsonDbWrapper(c),
+            data: JsonDbWrapper(blades_lib::user_data::CompleteCharacterData {
+                customization: serde_json::json!({"CharacterUID": id.to_string()}),
+                new_flags: serde_json::json!({}),
+                dialog: serde_json::json!({}),
+            }),
+            wallet: JsonDbWrapper(Default::default()),
+            inventory: JsonDbWrapper(blades_lib::user_data::CompleteInventory {
+                backpack: Default::default(),
+                loadout: equipped(),
+                treasury: Default::default(),
+                overflow_treasury: Default::default(),
+                backpack_version: 1,
+                treasury_version: 0,
+            }),
+            server_state: JsonDbWrapper(Default::default()),
+        }
+    }
+
+    const LEVEL_20: Skill = Skill {
+        level: 20,
+        trophies: 0,
+    };
+
+    /// Every draw a level-20 player can get (one per gsid seed byte).
+    fn draws(rows: &[CharacterDbEntryCharacterWalletInventory]) -> Vec<BotDraw> {
+        let candidates: Vec<BotCandidate> = rows.iter().map(candidate_of_row).collect();
+        (0u8..=255)
+            .map(|b| {
+                let mut gsid = [0u8; 16];
+                gsid[0] = b;
+                pick_bot_index(
+                    &candidates,
+                    &Uuid::new_v4().to_string(),
+                    Some(LEVEL_20),
+                    Uuid::from_bytes(gsid),
+                )
+                .expect("a draw")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_level_20_player_had_no_tight_bracket_before_and_has_one_now() {
+        let prod_roster = || -> Vec<_> {
+            PROD_ROSTER_LEVELS
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| row(&format!("old{i}"), l))
+                .collect()
+        };
+        let before = prod_roster();
+        for d in draws(&before) {
+            assert_ne!(
+                d.step,
+                Some(BRACKET_STEPS[0]),
+                "precondition: nobody within 5 levels"
+            );
+            assert!(
+                (before[d.index].character.0.level as i32 - 20).abs() > 5,
+                "precondition: every draw was more than 5 levels away"
+            );
+        }
+
+        let mut after = prod_roster();
+        after.extend(ADDED_LEVELS.iter().map(|&l| row(&format!("new{l}"), l)));
+        let mut drawn = std::collections::HashSet::new();
+        for d in draws(&after) {
+            assert_eq!(
+                d.step,
+                Some(BRACKET_STEPS[0]),
+                "the tightest step now has a choice"
+            );
+            let picked = &after[d.index];
+            assert!(
+                picked.character.0.name.starts_with("new"),
+                "{}",
+                picked.character.0.name
+            );
+            assert!((picked.character.0.level as i32 - 20).abs() <= 5);
+            drawn.insert(picked.id);
+        }
+        // Variety, not one opponent for ever (MIN_BOT_POOL): 15, 16, 17, 20, 22.
+        assert!(drawn.len() >= MIN_BOT_POOL, "drew {} distinct", drawn.len());
+    }
+
+    const SCHEMA: &str = "
+        CREATE TABLE users (id UUID PRIMARY KEY, secret_id UUID UNIQUE NOT NULL, data JSONB NOT NULL);
+        CREATE TABLE characters (
+            id UUID PRIMARY KEY, user_id UUID NOT NULL UNIQUE REFERENCES users(id),
+            character JSONB NOT NULL, data JSONB NOT NULL, inventory JSONB NOT NULL,
+            wallet JSONB NOT NULL, town JSONB, server_state JSONB NOT NULL DEFAULT '{}'::jsonb,
+            source_alt_uuid UUID);
+        CREATE TABLE character_versions (
+            id UUID PRIMARY KEY, character_id UUID NOT NULL, user_id UUID NOT NULL,
+            source_alt_uuid UUID, name TEXT NOT NULL DEFAULT '', level INTEGER NOT NULL DEFAULT 0,
+            character JSONB NOT NULL, data JSONB NOT NULL, inventory JSONB NOT NULL,
+            wallet JSONB NOT NULL, town JSONB, server_state JSONB NOT NULL,
+            reason TEXT NOT NULL DEFAULT 'import', saved_at BIGINT NOT NULL);
+        CREATE TABLE device_bindings (
+            device_id TEXT PRIMARY KEY, user_id UUID, last_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+            bound_at TIMESTAMPTZ, active_alt_uuid UUID);
+    ";
+
+    async fn fixture() -> Option<AsyncPgConnection> {
+        let url = std::env::var("TEST_DATABASE_URL").ok()?;
+        let mut conn = AsyncPgConnection::establish(&url)
+            .await
+            .expect("TEST_DATABASE_URL is set but unreachable");
+        conn.begin_test_transaction().await.unwrap();
+        let schema = format!("t{}", Uuid::new_v4().simple());
+        conn.batch_execute(&format!(
+            "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema};"
+        ))
+        .await
+        .unwrap();
+        conn.batch_execute(SCHEMA).await.unwrap();
+        crate::testchar::apply_migration_for_tests(&mut conn).await;
+        for ddl in [
+            include_str!("../../../migrations/2026-09-12-000000-0000_add_arena_ai_mimics/up.sql"),
+            include_str!(
+                "../../../migrations/2026-11-16-000000-0000_unique_character_names/up.sql"
+            ),
+            include_str!(
+                "../../../migrations/2026-11-16-000001-0000_unique_names_holder_check/up.sql"
+            ),
+            include_str!("../../../migrations/2026-11-16-000002-0000_ai_copy_users/up.sql"),
+        ] {
+            conn.batch_execute(ddl).await.unwrap();
+        }
+        Some(conn)
+    }
+
+    /// A real player's live row holding `alt`, built from the same structs the
+    /// matchmaker deserialises, so the copy loads back as a full roster row.
+    async fn seed_player(
+        conn: &mut AsyncPgConnection,
+        name: &str,
+        level: u16,
+    ) -> (Uuid, Uuid, Uuid) {
+        let r = row(name, level);
+        let alt = Uuid::new_v4();
+        let j = |v: serde_json::Value| v.to_string().replace('\'', "''");
+        conn.batch_execute(&format!(
+            "INSERT INTO users VALUES ('{u}', '{s}', '{{}}');
+             INSERT INTO characters (id, user_id, character, data, inventory, wallet, server_state, source_alt_uuid)
+             VALUES ('{id}', '{u}', '{c}', '{d}', '{i}', '{w}', '{{}}', '{alt}');",
+            u = r.user_id,
+            s = Uuid::new_v4(),
+            id = r.id,
+            c = j(serde_json::to_value(&r.character.0).unwrap()),
+            d = j(serde_json::to_value(&r.data.0).unwrap()),
+            i = j(serde_json::to_value(&r.inventory.0).unwrap()),
+            w = j(serde_json::to_value(&r.wallet.0).unwrap()),
+        ))
+        .await
+        .unwrap();
+        (r.user_id, r.id, alt)
+    }
+
+    #[tokio::test]
+    async fn the_added_copies_are_marked_copies_a_level_20_player_draws() {
+        let Some(mut conn) = fixture().await else {
+            eprintln!("SKIP: TEST_DATABASE_URL unset — td-board7 AI copies NOT verified");
+            return;
+        };
+        // One high-level copy already on the roster, as on production.
+        let (old_owner, _, old_alt) = seed_player(&mut conn, "Veteran", 90).await;
+        apply_arena_alt_ai_mimic(
+            &mut conn,
+            &[],
+            &ArenaAltAiMimicRequest {
+                owner_user_id: old_owner,
+                alt_uuid: old_alt,
+                mimic_user_id: Uuid::new_v4(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut live_ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashMap::new();
+        for (i, &level) in ADDED_LEVELS.iter().enumerate() {
+            let name = format!("Player{i}");
+            let (owner, live_id, alt) = seed_player(&mut conn, &name, level).await;
+            let before: String = diesel::sql_query(
+                "SELECT character::text || data::text || inventory::text AS t FROM characters WHERE id = $1",
+            )
+            .bind::<diesel::sql_types::Uuid, _>(live_id)
+            .get_result::<TextRow>(&mut conn)
+            .await
+            .unwrap()
+            .t;
+            let out = apply_arena_alt_ai_mimic(
+                &mut conn,
+                &[],
+                &ArenaAltAiMimicRequest {
+                    owner_user_id: owner,
+                    alt_uuid: alt,
+                    mimic_user_id: Uuid::new_v4(),
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+            let copy_id = out.character_id.unwrap();
+            assert_ne!(copy_id, live_id, "a copy, never the live row");
+            let after: String = diesel::sql_query(
+                "SELECT character::text || data::text || inventory::text AS t FROM characters WHERE id = $1",
+            )
+            .bind::<diesel::sql_types::Uuid, _>(live_id)
+            .get_result::<TextRow>(&mut conn)
+            .await
+            .unwrap()
+            .t;
+            assert_eq!(before, after, "the player's row is untouched");
+            live_ids.insert(live_id);
+            names.insert(copy_id, (name, level));
+        }
+
+        // What the matchmaker loads for the managed roster.
+        let roster = load_managed_roster(&mut conn).await.unwrap();
+        assert_eq!(roster.len(), ADDED_LEVELS.len() + 1);
+        assert!(
+            roster.iter().all(|r| !live_ids.contains(&r.id)),
+            "no live row is listed"
+        );
+
+        let mut seen = std::collections::HashSet::new();
+        for d in draws(&roster) {
+            assert_eq!(d.step, Some(BRACKET_STEPS[0]));
+            let picked = &roster[d.index];
+            let (name, level) = names.get(&picked.id).expect("one of the added copies");
+            assert!((*level as i32 - 20).abs() <= 5);
+            // The copy is an AI-copy account, so every bot path names it "(AI)".
+            assert!(
+                crate::character_names::is_ai_copy_user(&mut conn, picked.user_id)
+                    .await
+                    .unwrap()
+            );
+            let mut lo = loadout_from_row(picked);
+            mark_loadout_as_bot(&mut lo);
+            assert_eq!(lo.display_name, format!("{name} (AI)"));
+            assert!(is_bot_loadout(&lo));
+            let profile: serde_json::Value =
+                serde_json::from_str(&lo.profile_character_json).unwrap();
+            assert_eq!(profile["name"], format!("{name} (AI)"));
+            assert_eq!(lo.character_uuid, picked.id.to_string());
+            seen.insert(picked.id);
+        }
+        assert!(seen.len() >= MIN_BOT_POOL);
+    }
+
+    #[derive(diesel::QueryableByName)]
+    struct TextRow {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        t: String,
     }
 }
