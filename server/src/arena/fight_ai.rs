@@ -5,7 +5,7 @@
 //! > fights."
 //!
 //! With the flag off the matchmaker never hands that player an AI opponent: the
-//! ticket waits — past every fallback tier and the humans-first safety valve —
+//! ticket waits — past every fallback tier and the one-wait cap (#887) —
 //! until another human queues, and is then paired like any other ticket (FIFO).
 //! The default (no row) is `true`, today's behaviour.
 //!

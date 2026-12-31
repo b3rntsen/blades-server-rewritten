@@ -712,12 +712,12 @@ pub struct MatchRegistry {
     debug_hold_expires_at: Option<Instant>,
     /// When the most recent human-vs-human match (two peer slots, both of which
     /// connected) left the registry — finished, swept, or emptied. The matchmaker's
-    /// humans-first gate keeps AI fallback closed for
-    /// `ArenaConfig::humans_first_cooldown_secs` after this (owner, 2026-11-15).
+    /// one-wait rule (#887) keeps AI fallback closed for
+    /// `ArenaConfig::recent_window_secs` after this (one-wait rule, #887).
     last_pvp_end: Mutex<Option<Instant>>,
     /// When each recently retired match left the registry, by game session id —
     /// any match, bot or human. The matchmaker knows who played in which match, so
-    /// this is how it learns when another player's fight ended (humans first: their
+    /// this is how it learns when another player's fight ended (the one-wait rule: their
     /// end starts the cooldown). Pruned to the last hour.
     ended: Mutex<HashMap<Uuid, Instant>>,
     /// #871 diagnostics: per-address state for peers whose match is past its final
@@ -2436,7 +2436,7 @@ impl MatchRegistry {
     /// Human-vs-human matches in progress: two (or more) peer slots, every one of
     /// which connected at least once, not yet through the post-match walk.
     ///
-    /// The humans-first gate's "people are fighting each other" signal. Distinct from
+    /// The one-wait rule (#887)'s "people are fighting each other" signal. Distinct from
     /// [`live_human_count`](Self::live_human_count), which also counts a human in a bot
     /// match. An allocated pair whose opponent never connected is not counted — it is a
     /// reservation, not a fight, and the sweep reclaims it. Nor is a match with a
@@ -2465,7 +2465,7 @@ impl MatchRegistry {
         *self.last_pvp_end.lock().unwrap()
     }
 
-    /// Record a retiring match's end for the humans-first cooldown. Only a real
+    /// Record a retiring match's end for the one-wait rule (#887). Only a real
     /// human-vs-human fight counts; a solo-vs-bot match or a never-joined pair does not.
     fn note_retired(&self, m: &Match, now: Instant) {
         for p in &m.players {
@@ -4890,7 +4890,7 @@ mod tests {
         assert_eq!(
             reg.last_pvp_end(),
             Some(t0 + Duration::from_secs(20)),
-            "the conceded h2h match starts the humans-first cooldown"
+            "the conceded h2h match counts as a human seen lately"
         );
         assert!(reg.match_ended_at(gsid).is_some());
     }

@@ -271,13 +271,9 @@ services:
       # held before the player is told, and how long the arena must stay full before a
       # new search is refused with the in-game "matchmaking offline" dialog.
       ARENA_FULL_GRACE_SECS: ${ARENA_FULL_GRACE_SECS:-15}
-      # Humans-first matchmaking (fork #610). Defaults = the code's own; set in arena.env to tune.
-      ARENA_HUMANS_FIRST_COOLDOWN_SECS: ${ARENA_HUMANS_FIRST_COOLDOWN_SECS:-60}
-      ARENA_HUMANS_FIRST_MAX_WAIT_SECS: ${ARENA_HUMANS_FIRST_MAX_WAIT_SECS:-300}
-      ARENA_HUMANS_FIRST_ACTIVE_COOLDOWN_SECS: ${ARENA_HUMANS_FIRST_ACTIVE_COOLDOWN_SECS:-180}
-      ARENA_HUMANS_FIRST_ACTIVE_MAX_WAIT_SECS: ${ARENA_HUMANS_FIRST_ACTIVE_MAX_WAIT_SECS:-600}
-      ARENA_ACTIVE_MIN_H2H: ${ARENA_ACTIVE_MIN_H2H:-10}
-      ARENA_ACTIVE_WINDOW_DAYS: ${ARENA_ACTIVE_WINDOW_DAYS:-28}
+      # One wait rule (#887): the longest anyone waits for a human before the AI
+      # (60 s; 0 = off). Replaces the humans-first knobs. Set in arena.env to tune.
+      ARENA_HUMAN_WAIT_MAX_SECS: ${ARENA_HUMAN_WAIT_MAX_SECS:-60}
       ARENA_BOT_USER_IDS: ${ARENA_BOT_USER_IDS:-}
       # Test accounts that only ever fight the AI (fork #750). Named here or it never
       # reaches the process; empty = no change for anyone.

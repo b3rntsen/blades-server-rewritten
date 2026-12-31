@@ -1,34 +1,19 @@
 //! Per-account "AI opponent after a short wait" (tracker #783, HauDrauf-approved
-//! on #827, 2026-12-11).
+//! on #827, 2026-12-11) — **RETIRED by the one-wait rule (#887)**.
 //!
-//! > Dagmar: "I'd rather just fight AI than wait more than a minute."
+//! Matchmaking no longer reads this switch: every player now waits at most
+//! [`ArenaConfig::human_wait_max_secs`](crate::arena::config::ArenaConfig) (60 s) for
+//! a human, then gets the AI, so a per-account shortcut has nothing left to cut.
+//! Players who want humans only keep using "Fight AI: off"
+//! ([`crate::arena::fight_ai`]).
 //!
-//! With it ON, a ticket that has not been paired with a real player within
-//! [`QUICK_AI_SECS`] gets an AI opponent, whatever the ordinary fallback would
-//! have done: the humans-first hold (60–600 s), the busy tier (230 s), the recent
-//! tier (30 s) and the randomised bot delay (#496, up to 35 s) are all cut to that
-//! cap. Nothing is made LONGER: if the ordinary deadline is already earlier (a
-//! lone player's 4 s), that one applies.
+//! What is left, on purpose, so the retirement is non-breaking:
 //!
-//! A HUMAN STILL COMES FIRST. The cap only moves the deadline; what happens at the
-//! deadline is unchanged. Last call ([`crate::arena::matchmaker`]) looks at the
-//! queue first and pairs with any human standing in it, so two players queued
-//! together (opted in or not) meet each other rather than two bots. A compatible
-//! pair is still made the moment the second ticket arrives.
-//!
-//! WHAT IT DOES NOT OVERRIDE. The alt's "Fight AI" switch
-//! ([`crate::arena::fight_ai`]) off, or an open arena event window (#526), still
-//! mean no AI at all: those are refusals, this is a wait. The AI itself is the
-//! ordinary one — a copy of a real character, named "(AI)", priced at the
-//! player's own cups — because it is minted by the same `resolve` path.
-//!
-//! STORAGE. `arena_quick_ai_opponent (user_id)`: per ACCOUNT, like Guffaw, since
-//! how long a person is willing to wait does not change with the alt they play.
-//! Its own table so that writing it never creates an `arena_account_preferences`
-//! row (a row there means "has chosen about Guffaw", #773). No row = OFF.
-//!
-//! READ once at enqueue, like Fight AI, so the matchmaker actor never waits on the
-//! database. A change applies from the next search.
+//! - STORAGE. `arena_quick_ai_opponent (user_id)` stays as it is — no migration,
+//!   nothing dropped. Stored choices are kept but ignored.
+//! - ROUTES. `GET`/`POST …/dev/v1/arena/quick-ai` still answer, so a website that
+//!   still shows the old toggle keeps working while the two deploys land in either
+//!   order. They can be deleted once the website no longer calls them.
 
 use actix_web::{
     HttpRequest, get,
@@ -42,7 +27,7 @@ use diesel::{
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
@@ -94,28 +79,6 @@ pub async fn set_quick_ai(
         .execute(conn)
         .await
         .map(|_| ())
-}
-
-/// The ticket's cap for a player queueing now: `Some(15 s)` when they opted in,
-/// `None` (matchmaking exactly as before) otherwise.
-pub fn cap_for(enabled: bool) -> Option<Duration> {
-    enabled.then(|| Duration::from_secs(QUICK_AI_SECS))
-}
-
-/// Read once at enqueue. `None` (OFF, today's matchmaking) on ANY failure — no
-/// database, a missing table on a box whose migration has not run. Losing the
-/// switch degrades to the ordinary wait; nothing is ever made longer.
-pub async fn quick_ai_cap(pool: &crate::DbPool, user_id: Uuid) -> Option<Duration> {
-    let Ok(mut conn) = pool.get().await else {
-        return None;
-    };
-    match get_quick_ai(&mut conn, user_id).await {
-        Ok(enabled) => cap_for(enabled),
-        Err(e) => {
-            log::warn!("quick-ai: lookup for user {user_id} failed ({e}) — ordinary wait");
-            None
-        }
-    }
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -239,13 +202,6 @@ mod tests {
         assert!(!get_quick_ai(&mut c, other).await.unwrap());
         set_quick_ai(&mut c, me, false).await.unwrap();
         assert!(!get_quick_ai(&mut c, me).await.unwrap());
-    }
-
-    #[test]
-    fn the_cap_is_fifteen_seconds_and_only_for_the_opted_in() {
-        assert_eq!(QUICK_AI_SECS, 15, "the wait HauDrauf approved on #827");
-        assert_eq!(cap_for(true), Some(Duration::from_secs(15)));
-        assert_eq!(cap_for(false), None);
     }
 
     #[test]
