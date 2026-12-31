@@ -318,17 +318,9 @@ pub struct TicketRequest {
     /// unknown player is never blocked from matching, only from being used as a
     /// reason to block someone else.
     pub skill: Option<Skill>,
-    /// A regular human-vs-human player (`ArenaConfig::active_min_h2h`)? They wait
-    /// longer for a human before an AI (humans first).
-    pub active: bool,
     /// The alt's "Fight AI" setting ([`crate::arena::fight_ai`]). `false` = never an AI
     /// opponent: the ticket waits for a human however long that takes.
     pub fights_ai: bool,
-    /// "AI opponent after a short wait" ([`crate::arena::quick_ai`], #783): `Some(cap)`
-    /// = the ticket gets an opponent by `since + cap` — the human standing in the
-    /// queue if there is one (last call), else the AI. `None` = the ordinary wait.
-    /// Never overrides Fight AI off or an arena event window.
-    pub quick_ai: Option<Duration>,
 }
 
 /// A queued player's strength, read once at enqueue.
@@ -561,7 +553,7 @@ fn pairing_round_avoiding(
     pairs
 }
 
-/// What OTHER humans have been doing, for the humans-first gate: is one of them in a
+/// What OTHER humans have been doing, for the one-wait rule (#887): is one of them in a
 /// match right now (bot or human — they will be free soon), and when were they last
 /// seen otherwise (their latest queue, or the end of their latest match)?
 ///
@@ -598,57 +590,58 @@ fn others_activity(
     (live, last.max(registry.last_pvp_end()))
 }
 
-/// **Humans first** (owner, 2026-11-15): while humans are matching, nobody gets an AI.
-/// *"We want to optimise for human vs human fights. Active players will want a bit
-/// longer wait instead of getting AI."*
-///
-/// "Matching" is another human in a match right now (`others_live`), or another human
-/// seen — queueing, or finishing a match — less than the cooldown ago. The cooldown is
-/// [`ArenaConfig::humans_first_cooldown_secs`] (60 s) for a casual player and
-/// [`ArenaConfig::humans_first_active_cooldown_secs`] (180 s) for an `active` one. A
-/// second human standing in the queue needs no gate: the pairing round or last call
-/// pairs them.
-///
-/// Returns `Some(t)` while an AI is not allowed — re-check no earlier than `t` — and
-/// `None` when the ordinary tiered fallback may proceed. Never holds a ticket past the
-/// safety valve (`humans_first_max_wait_secs` 300 s / `…_active_…` 600 s; 0 = none).
-fn humans_matching_until(
-    config: &ArenaConfig,
-    active: bool,
-    others_live: bool,
-    last_other_activity: Option<Instant>,
-    since: Instant,
+/// Is another human around — in a match right now (against a human or an AI), or
+/// seen queueing or finishing a match inside `window`? The one-wait rule (#887) holds
+/// a waiting player for them; with nobody around the AI comes after the ordinary bot
+/// delay. The player's own queues and matches do not count.
+fn someone_else_around(
+    arrivals: &[(Uuid, Instant)],
+    match_users: &std::collections::HashMap<Uuid, Vec<Uuid>>,
+    registry: &MatchRegistry,
+    me: Uuid,
+    window: Duration,
     now: Instant,
-) -> Option<Instant> {
-    let (cooldown, max_wait) = if active {
-        (
-            config.humans_first_active_cooldown_secs,
-            config.humans_first_active_max_wait_secs,
-        )
-    } else {
-        (
-            config.humans_first_cooldown_secs,
-            config.humans_first_max_wait_secs,
-        )
-    };
-    if cooldown == 0 {
-        return None;
+) -> bool {
+    let (fighting, seen) = others_activity(arrivals, match_users, registry, me);
+    fighting
+        || registry.live_human_count() > 0
+        || seen.is_some_and(|t| now.saturating_duration_since(t) <= window)
+}
+
+/// **One wait rule** (tracker #887, HauDrauf 2026-12-19): when a lone ticket that
+/// started waiting at `since` may be handed the AI. Only asked while nobody else is
+/// standing in the queue — a queued human is paired at `floor` (last call) instead.
+///
+/// - Another human around ([`someone_else_around`]): exactly
+///   [`ArenaConfig::human_wait_max_secs`] (60 s) after `since`, for everyone.
+/// - Nobody around: the ordinary deadline — the solo tier and the randomised bot
+///   delay (#496, 4-35 s) — and never later than that cap either.
+///
+/// `human_wait_max_secs == 0` turns the rule off: the ordinary deadline, uncapped.
+fn human_wait_deadline(
+    config: &ArenaConfig,
+    someone_around: bool,
+    floor: Instant,
+    bot_at: Instant,
+    since: Instant,
+) -> Instant {
+    let ordinary = floor.max(bot_at);
+    if config.human_wait_max_secs == 0 {
+        return ordinary;
     }
-    let valve = (max_wait > 0).then(|| since + Duration::from_secs(max_wait));
-    if valve.is_some_and(|v| now >= v) {
-        return None;
-    }
-    let until = if others_live {
-        // Nobody knows when a fight ends; look again shortly.
-        now + FALLBACK_REEVALUATE
+    let cap = since + Duration::from_secs(config.human_wait_max_secs);
+    if someone_around {
+        cap
     } else {
-        let open = last_other_activity? + Duration::from_secs(cooldown);
-        if now >= open {
-            return None;
-        }
-        open
-    };
-    Some(valve.map_or(until, |v| until.min(v)))
+        ordinary.min(cap)
+    }
+}
+
+/// Has this ticket waited the one-wait cap (#887)? Then neither the randomised bot
+/// floor nor another human being around may push its AI back again at the moment of
+/// handing it out. Always `false` with the rule off.
+fn human_wait_due(config: &ArenaConfig, since: Instant, now: Instant) -> bool {
+    config.human_wait_max_secs > 0 && now >= since + Duration::from_secs(config.human_wait_max_secs)
 }
 
 /// Whether this ticket may be handed an AI opponent at `unix_secs`: its alt's
@@ -678,27 +671,6 @@ fn no_ai_deadline(
     } else {
         now + FALLBACK_REEVALUATE
     }
-}
-
-/// **AI opponent after a short wait** (per account, [`crate::arena::quick_ai`], #783):
-/// the queue's next deadline when its oldest ticket opted in.
-///
-/// The cap only ever brings a deadline FORWARD, to `since + cap`; an earlier ordinary
-/// deadline (a lone player's 4 s) is kept. What happens AT the deadline is unchanged:
-/// last call pairs with any human standing in the queue first, so a searching human
-/// is still preferred to the AI. `None` (the switch off) returns `deadline` untouched.
-fn quick_ai_deadline(cap: Option<Duration>, since: Instant, deadline: Instant) -> Instant {
-    match cap {
-        Some(cap) => deadline.min(since + cap),
-        None => deadline,
-    }
-}
-
-/// Has an opted-in ticket waited its cap? Then neither the randomised bot floor (#496)
-/// nor the humans-first gate may push its AI back again at the moment of handing it
-/// out. Always `false` with the switch off.
-fn quick_ai_due(cap: Option<Duration>, since: Instant, now: Instant) -> bool {
-    cap.is_some_and(|cap| now >= since + cap)
 }
 
 /// Status of a recorded matchmaking ticket, for the web /arena activity feed.
@@ -2102,12 +2074,7 @@ mod human_priority_tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         }
     }
@@ -2987,12 +2954,7 @@ mod bot_pick_tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         // No DB pool → the function's first early return. `block_on` because the
@@ -4677,7 +4639,7 @@ fn humans_in_queue(config: &ArenaConfig, waiting: &[(TicketRequest, Instant)]) -
 }
 
 /// Hand an AI-only test account's ticket its bot now. Not recorded in `match_users`,
-/// so the humans-first gate never treats a test run as another human matching.
+/// so the one-wait rule (#887) never treats a test run as another human matching.
 async fn resolve_ai_only(
     req: TicketRequest,
     registry: &MatchRegistry,
@@ -4791,13 +4753,6 @@ fn fallback_deadline(
 /// somebody else is mid-match, and it is recomputed every pass — so if that player
 /// finishes and does not return, the deadline drops back to the solo one instead of
 /// stranding whoever is waiting.
-fn oldest_ticket_active(waiting: &[(TicketRequest, Instant)]) -> bool {
-    waiting
-        .iter()
-        .min_by_key(|(_, s)| *s)
-        .is_some_and(|(t, _)| t.active)
-}
-
 async fn matchmaker_loop(
     mut rx: UnboundedReceiver<MatchmakerCommand>,
     config: ArenaConfig,
@@ -4831,10 +4786,11 @@ async fn matchmaker_loop(
     // once, the first time the ticket's deadline is looked at, so it does not re-roll.
     let mut bot_floors: std::collections::HashMap<Uuid, Instant> = std::collections::HashMap::new();
     // Which users the matchmaker put into which match (game session id), so the
-    // humans-first gate can tell another player's fight from this player's own.
+    // one-wait rule (#887) can tell another player's fight from this player's own.
     let mut match_users: std::collections::HashMap<Uuid, Vec<Uuid>> =
         std::collections::HashMap::new();
-    // Tickets currently held by the humans-first gate, so its log line fires on change.
+    // Tickets currently held for a human by the one-wait rule (#887), so its log line
+    // fires on change.
     let mut gated: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     // The HTTP admission flag prevents normal arrivals during a deploy, while this
     // actor-owned flag closes the smaller race where a handler passed that check just
@@ -4849,13 +4805,9 @@ async fn matchmaker_loop(
         // keep quoting a player who left an hour ago.
         let window = Duration::from_secs(config.recent_window_secs);
         let cutoff = Instant::now();
-        // Keep arrivals as long as either reader needs them: the recent tier, or the
-        // humans-first cooldown (which can be longer for an active player).
-        let keep = window.max(Duration::from_secs(
-            config
-                .humans_first_cooldown_secs
-                .max(config.humans_first_active_cooldown_secs),
-        ));
+        // Keep arrivals as long as their readers need them: the recent tier and the
+        // one-wait rule's "someone else around" (#887) both look back `window`.
+        let keep = window;
         arrivals.retain(|(_, at)| cutoff.saturating_duration_since(*at) <= keep);
         match_users.retain(|gsid, _| {
             registry.has_match(*gsid)
@@ -4987,51 +4939,44 @@ async fn matchmaker_loop(
             let bot_at = *bot_floors
                 .entry(tid)
                 .or_insert_with(|| bot_floor(&config, since, immediate, rand::random::<f64>()));
-            // Humans first: while people are fighting each other (or just did), no AI.
-            // Only gates the bot; a human in the queue is still paired at `floor`.
-            let oldest_active = oldest_ticket_active(&waiting);
-            let (others_fighting, others_seen) = others_activity(
-                &arrivals,
-                &match_users,
-                &registry,
-                oldest_user.expect("waiting"),
-            );
-            let gate = if oldest_ai_only {
-                None
-            } else {
-                humans_matching_until(
-                    &config,
-                    oldest_active,
-                    others_fighting,
-                    others_seen,
-                    since,
+            // One wait rule (#887): with another human around, hold for them up to the
+            // cap (60 s); with nobody around, the bot delay. Only gates the AI; a human
+            // in the queue is still paired at `floor`.
+            let around = !oldest_ai_only
+                && someone_else_around(
+                    &arrivals,
+                    &match_users,
+                    &registry,
+                    oldest_user.expect("waiting"),
+                    window,
                     now,
-                )
-            };
-            if gate.is_some() != gated.contains(&tid) {
-                if gate.is_some() {
+                );
+            let holding = around && waiting_others == 0 && config.human_wait_max_secs > 0;
+            if holding != gated.contains(&tid) {
+                if holding {
                     gated.insert(tid);
                     info!(
-                        "matchmaker: holding ticket {tid} for a human — humans are matching \
-                         (other in a match: {others_fighting}, active player: {oldest_active}) — no AI",
+                        "matchmaker: holding ticket {tid} for a human — another human is around \
+                         (in a match or seen inside {}s) — AI after {}s at the latest",
+                        window.as_secs(),
+                        config.human_wait_max_secs,
                     );
                 } else {
                     gated.remove(&tid);
                     info!(
-                        "matchmaker: ticket {tid} — no other human seen inside the cooldown (or \
-                         past the max wait; active player: {oldest_active}); ordinary fallback applies",
+                        "matchmaker: ticket {tid} — no other human around; AI after the bot delay",
                     );
                 }
             }
             let deadline = if waiting_others == 0 {
-                floor.max(bot_at).max(gate.unwrap_or(floor))
+                if oldest_ai_only {
+                    floor.max(bot_at)
+                } else {
+                    human_wait_deadline(&config, around, floor, bot_at, since)
+                }
             } else {
                 floor
             };
-            // #783: an opted-in ticket gets its opponent by `since + cap` — the human in
-            // the queue at last call if there is one, else the AI.
-            let deadline =
-                quick_ai_deadline(oldest_ticket.and_then(|(t, _)| t.quick_ai), since, deadline);
             let oldest_fights_ai = oldest_ai_only
                 || oldest_ticket
                     .map(|(t, _)| ticket_fights_ai(t, crate::arena::arena_event::now_secs()))
@@ -5140,29 +5085,28 @@ async fn matchmaker_loop(
                 // The human we were going to pair with turned out to be gone. Too early
                 // for a bot (#496): back in the queue until the bot floor. No spin — the
                 // stale ticket is dropped, so the next pass waits on `bot_at`.
-                // #783: past an opted-in ticket's cap nothing holds the AI back any more.
-                let quick_due = quick_ai_due(lone.quick_ai, since, Instant::now());
-                if Instant::now() < bot_at && !quick_due {
+                // #887: past the one-wait cap nothing holds the AI back any more.
+                let cap_due = human_wait_due(&config, since, Instant::now());
+                if Instant::now() < bot_at && !cap_due {
                     waiting.push((lone, since));
                     continue;
                 }
-                // Humans first, re-checked at the moment of handing out the AI: the
-                // partner last call expected may have vanished while others still fight.
-                let (fighting_now, seen_last) =
-                    others_activity(&arrivals, &match_users, &registry, lone.user_id);
-                if !quick_due
-                    && humans_matching_until(
-                        &config,
-                        lone.active,
-                        fighting_now,
-                        seen_last,
-                        since,
+                // One wait rule, re-checked at the moment of handing out the AI: the
+                // partner last call expected may have vanished while another human is
+                // still around — then hold to the cap like anyone else.
+                if !cap_due
+                    && config.human_wait_max_secs > 0
+                    && someone_else_around(
+                        &arrivals,
+                        &match_users,
+                        &registry,
+                        lone.user_id,
+                        window,
                         Instant::now(),
                     )
-                    .is_some()
                 {
                     // No spin: with the stale partner dropped, the next pass sees
-                    // nobody waiting and folds the gate into the deadline.
+                    // nobody waiting and folds the cap into the deadline.
                     waiting.push((lone, since));
                     continue;
                 }
@@ -5172,8 +5116,8 @@ async fn matchmaker_loop(
                     lone.ticket_id,
                     waited.as_secs_f32(),
                     others_live,
-                    if quick_due {
-                        " [AI opponent after a short wait, #783]"
+                    if cap_due {
+                        " [one-wait cap reached, #887]"
                     } else {
                         ""
                     },
@@ -5293,14 +5237,6 @@ async fn matchmaker_loop(
             record_match_queued(&db, req.ticket_id, req.user_id),
         )
         .await;
-        if let Some(cap) = req.quick_ai.filter(|_| req.fights_ai) {
-            info!(
-                "matchmaker: ticket {} — AI opponent after a short wait is on: a human if one \
-                 is found within {}s, else the AI",
-                req.ticket_id,
-                cap.as_secs()
-            );
-        }
         if !req.fights_ai {
             info!(
                 "matchmaker: ticket {} — Fight AI is off for this alt: waits for a human, never an AI",
@@ -5483,7 +5419,7 @@ pub(crate) fn capacity_refusal(
     ))
 }
 
-/// Resolve a human pair and record who is in the match (humans first reads it).
+/// Resolve a human pair and record who is in the match (the one-wait rule reads it).
 async fn resolve_pair(
     first: TicketRequest,
     second: TicketRequest,
@@ -6157,50 +6093,6 @@ struct MatchTicket {
 const DRAIN_CREATE_WAIT: Duration = Duration::from_secs(5);
 const DRAIN_CREATE_POLL: Duration = Duration::from_millis(50);
 
-/// Paired (human-vs-human) tickets `user_id` queued in the last `days` days.
-async fn recent_h2h_tickets(
-    conn: &mut diesel_async::AsyncPgConnection,
-    user_id: Uuid,
-    days: u64,
-) -> u64 {
-    use diesel_async::RunQueryDsl;
-    #[derive(diesel::QueryableByName)]
-    struct CountRow {
-        #[diesel(sql_type = diesel::sql_types::BigInt)]
-        count: i64,
-    }
-    diesel::sql_query(
-        "SELECT COUNT(*) AS count FROM arena_matches \
-         WHERE user_id = $1 AND paired \
-           AND recorded_at > now() - make_interval(days => $2)",
-    )
-    .bind::<diesel::sql_types::Uuid, _>(user_id)
-    .bind::<diesel::sql_types::Integer, _>(days.min(3650) as i32)
-    .get_result::<CountRow>(conn)
-    .await
-    .map(|r| r.count.max(0) as u64)
-    .unwrap_or(0)
-}
-
-/// Is this player ACTIVE — a regular at human-vs-human fights? At least
-/// `ArenaConfig::active_min_h2h` paired tickets in the last `active_window_days`.
-/// Humans first gives an active player a longer wait for a human before an AI.
-///
-/// `arena_matches` is the human-only ticket log and is indexed on `recorded_at`, so
-/// the window bounds the scan. A failed lookup is "casual": the shorter wait, which is
-/// today's behaviour.
-async fn load_active(app_state: &Arc<ServerGlobal>, user_id: Uuid) -> bool {
-    let config = &app_state.arena.config;
-    if config.active_min_h2h == 0 {
-        return false;
-    }
-    let Ok(mut conn) = app_state.db_pool.get().await else {
-        return false;
-    };
-    let count = recent_h2h_tickets(&mut conn, user_id, config.active_window_days).await;
-    count >= config.active_min_h2h
-}
-
 /// The queueing player's level and trophies, for the pairing bracket.
 ///
 /// Returns `None` rather than an error on any failure — no character, no database,
@@ -6380,13 +6272,9 @@ pub async fn create_match(
     // where an account id belongs. We used to bind this body to `_body` and discard it.
     let character_id = body.player_id;
     let skill = load_skill(&app_state, session.session.user_id, character_id).await;
-    let active = load_active(&app_state, session.session.user_id).await;
     // The alt's "Fight AI" setting, read here for the same reason as the skill.
     let fights_ai =
         crate::arena::fight_ai::fights_ai(&app_state.db_pool, session.session.user_id).await;
-    // The account's "AI opponent after a short wait" switch (#783), same reason.
-    let quick_ai =
-        crate::arena::quick_ai::quick_ai_cap(&app_state.db_pool, session.session.user_id).await;
 
     let via_vpn = req.headers().get("X-Newblades-Device-Ip").is_some();
     let expected_udp_ip = trusted_client_ip(&req);
@@ -6402,7 +6290,6 @@ pub async fn create_match(
             user_id: session.session.user_id,
             character_id,
             rms: RmsHandle::Session(session.session.clone()),
-            active,
             skill,
             // The mitm addon stamps X-Newblades-Device-Ip from the client's
             // WireGuard peer IP; edge-nginx ERASES it on the public path
@@ -6416,7 +6303,6 @@ pub async fn create_match(
             via_vpn,
             expected_udp_ip,
             fights_ai,
-            quick_ai,
         }))
         .map_err(|_| {
             app_state
@@ -6581,12 +6467,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         }
     }
@@ -6703,12 +6584,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -6730,10 +6606,8 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_a),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
@@ -6744,10 +6618,8 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_b),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -6813,12 +6685,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -6842,10 +6709,8 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_a),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
@@ -6856,10 +6721,8 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_b),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -6936,12 +6799,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -6962,10 +6820,8 @@ mod tests {
             user_id: user,
             character_id: None,
             rms: RmsHandle::Direct(rms),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
         let deadline = tokio::time::Instant::now() + window;
@@ -7027,12 +6883,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -7055,10 +6906,8 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_a),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7109,12 +6958,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -7137,13 +6981,11 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_a),
-            active: false,
             skill: Some(Skill {
                 level: 62,
                 trophies: 610,
             }),
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7157,13 +6999,11 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_b),
-            active: false,
             skill: Some(Skill {
                 level: 44,
                 trophies: 210,
             }),
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7223,12 +7063,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -7249,13 +7084,11 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_a),
-            active: false,
             skill: Some(Skill {
                 level: 50,
                 trophies: 400,
             }),
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7272,13 +7105,11 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_b),
-            active: false,
             skill: Some(Skill {
                 level: 50,
                 trophies: 400,
             }),
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7325,12 +7156,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -7353,10 +7179,8 @@ mod tests {
             user_id: uid,
             character_id: None,
             rms: RmsHandle::Direct(rms),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7406,12 +7230,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -7433,10 +7252,8 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7479,12 +7296,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let active_tickets = Arc::new(ActiveTickets::default());
@@ -7517,10 +7329,8 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7592,12 +7402,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let active_tickets = Arc::new(ActiveTickets::default());
@@ -7623,10 +7428,8 @@ mod tests {
             user_id,
             character_id: None,
             rms: RmsHandle::Direct(rms_a),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
         tx.send(MatchmakerCommand::Enqueue(TicketRequest {
@@ -7637,10 +7440,8 @@ mod tests {
             user_id,
             character_id: None,
             rms: RmsHandle::Direct(rms_dup),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7791,12 +7592,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -7819,10 +7615,8 @@ mod tests {
             user_id: uid,
             character_id: None,
             rms: RmsHandle::Direct(rms),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -7880,12 +7674,7 @@ mod tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let ticket_id = Uuid::new_v4();
@@ -7898,10 +7687,8 @@ mod tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }];
 
         // No DB makes both load calls return starter(); the bot guard is what turns
@@ -8509,12 +8296,7 @@ mod no_show_375 {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         };
         let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
@@ -8535,10 +8317,8 @@ mod no_show_375 {
             user_id: a.user_id,
             character_id: None,
             rms: RmsHandle::Session(a),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
         tokio::time::sleep(StdDuration::from_millis(150)).await;
@@ -8553,10 +8333,8 @@ mod no_show_375 {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms_b),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
 
@@ -8978,12 +8756,7 @@ mod pre_fight_quits_496 {
             bot_delay_min_secs: bot_min,
             bot_delay_max_secs: bot_max,
             prefight_cancel_cooldown_secs: cooldown,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         }
     }
@@ -9005,10 +8778,8 @@ mod pre_fight_quits_496 {
                 user_id,
                 character_id: None,
                 rms: RmsHandle::Direct(tx),
-                active: false,
                 skill,
                 fights_ai: true,
-                quick_ai: None,
             },
             rx,
         )
@@ -9215,21 +8986,21 @@ mod pre_fight_quits_496 {
     }
 }
 
-/// Humans first (owner, 2026-11-15): "If there are other humans matching, then there
-/// should be no AI matches, give it a cool down of 1 minute after the last matching …
-/// make sure there is a fair chance for the one that have not yet matched."
+/// One wait rule (tracker #887, HauDrauf 2026-12-19), which replaced humans first
+/// (owner, 2026-11-15) and the "AI opponent after a short wait" switch (#783).
 ///
-/// On prod that morning Flappety was handed three AIs in a row right after a human
-/// match. These pin the rule: no AI while a human-vs-human match runs or for
-/// `humans_first_cooldown_secs` after one ends; the longest waiter is the next partner.
+/// These pin it: a second human in the queue is paired at once; otherwise, with
+/// another human around, everyone waits at most `human_wait_max_secs` (60 s) for a
+/// human, then gets the AI; with nobody around, the AI comes after the bot delay. The
+/// longest waiter is still the next partner, and nobody starves.
 #[cfg(test)]
-mod humans_first_tests {
+mod one_wait_rule_tests {
     use super::*;
     use crate::arena::combat::Loadout;
     use std::net::SocketAddr;
     use std::time::Duration as StdDuration;
 
-    fn config(cooldown: u64, max_wait: u64) -> ArenaConfig {
+    fn config(cap: u64) -> ArenaConfig {
         ArenaConfig {
             public_advertise_host: None,
             advertise_host: "127.0.0.1".into(),
@@ -9242,19 +9013,14 @@ mod humans_first_tests {
             bot_user_ids: Vec::new(),
             immediate_bot_users: Vec::new(),
             ai_only_users: Vec::new(),
-            // Every ordinary tier is short, so any hold seen here is the gate's.
+            // Every ordinary tier is short, so any hold seen here is the one-wait rule's.
             busy_fallback_secs: 1,
             recent_fallback_secs: 1,
             recent_window_secs: 300,
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: cooldown,
-            humans_first_max_wait_secs: max_wait,
-            humans_first_active_cooldown_secs: cooldown,
-            humans_first_active_max_wait_secs: max_wait,
-            active_min_h2h: 10,
-            active_window_days: 28,
+            human_wait_max_secs: cap,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         }
     }
@@ -9276,13 +9042,11 @@ mod humans_first_tests {
                 user_id,
                 character_id: None,
                 rms: RmsHandle::Direct(tx),
-                active: false,
                 skill: Some(Skill {
                     level: 50,
                     trophies,
                 }),
                 fights_ai: true,
-                quick_ai: None,
             },
             rx,
         )
@@ -9395,68 +9159,78 @@ mod humans_first_tests {
         );
     }
 
-    // ---- the gate, as a pure rule -------------------------------------------------
+    // ---- the rule, as a pure function ----------------------------------------------
 
+    /// With another human around, everyone's deadline is exactly the cap — whatever
+    /// the old tiers said (busy 230 s, humans-first valves 300/600 s, recent 30 s).
     #[test]
-    fn the_gate_closes_for_a_live_match_and_for_the_cooldown_after_it() {
-        let c = config(60, 300);
+    fn with_someone_around_everyone_waits_exactly_the_cap() {
+        let c = config(60);
         let since = Instant::now();
-        let now = since + StdDuration::from_secs(10);
-        assert!(
-            humans_matching_until(&c, false, true, None, since, now).is_some(),
-            "live h2h"
-        );
-        let ended = now - StdDuration::from_secs(20);
+        let at = |s: u64| since + StdDuration::from_secs(s);
+        for (floor, bot) in [(230, 35), (300, 4), (600, 0), (30, 20), (1, 1)] {
+            assert_eq!(
+                human_wait_deadline(&c, true, at(floor), at(bot), since),
+                at(60),
+                "floor {floor} s, bot delay {bot} s"
+            );
+        }
+    }
+
+    /// With nobody around, the AI comes at the ordinary deadline — the solo tier and
+    /// the randomised bot delay (4-35 s) — unchanged, and never later than the cap.
+    #[test]
+    fn with_nobody_around_the_bot_delay_decides() {
+        let c = config(60);
+        let since = Instant::now();
+        let at = |s: u64| since + StdDuration::from_secs(s);
+        assert_eq!(human_wait_deadline(&c, false, at(4), at(35), since), at(35));
+        assert_eq!(human_wait_deadline(&c, false, at(4), at(4), since), at(4));
+        assert_eq!(human_wait_deadline(&c, false, at(4), at(17), since), at(17));
         assert_eq!(
-            humans_matching_until(&c, false, false, Some(ended), since, now),
-            Some(ended + StdDuration::from_secs(60)),
-            "ended 20 s ago: closed until 60 s after the end"
-        );
-        let long_ago = now - StdDuration::from_secs(61);
-        assert_eq!(
-            humans_matching_until(&c, false, false, Some(long_ago), since, now),
-            None
-        );
-        assert_eq!(
-            humans_matching_until(&c, false, false, None, since, now),
-            None,
-            "never fought"
+            human_wait_deadline(&config(30), false, at(4), at(35), since),
+            at(30),
+            "a 30 s cap also bounds the bot delay"
         );
     }
 
     #[test]
-    fn the_safety_valve_opens_the_gate_after_the_max_wait() {
-        let c = config(60, 300);
+    fn a_zero_cap_turns_the_rule_off() {
+        let c = config(0);
         let since = Instant::now();
-        let now = since + StdDuration::from_secs(301);
+        let at = |s: u64| since + StdDuration::from_secs(s);
         assert_eq!(
-            humans_matching_until(&c, false, true, None, since, now),
-            None
+            human_wait_deadline(&c, true, at(230), at(35), since),
+            at(230)
         );
-        // And it never holds a waiter past the valve.
-        let early = since + StdDuration::from_secs(290);
-        let until = humans_matching_until(&c, false, false, Some(early), since, early).unwrap();
-        assert_eq!(until, since + StdDuration::from_secs(300));
+        assert!(!human_wait_due(&c, since, at(10_000)));
     }
 
     #[test]
-    fn a_zero_cooldown_turns_the_gate_off() {
-        let c = config(0, 300);
-        let now = Instant::now();
-        assert_eq!(
-            humans_matching_until(&c, false, true, Some(now), now, now),
-            None
-        );
-        assert_eq!(
-            ArenaConfig::from_env().humans_first_cooldown_secs,
-            60,
-            "default"
-        );
-        assert_eq!(
-            ArenaConfig::from_env().humans_first_max_wait_secs,
-            300,
-            "default"
-        );
+    fn the_cap_is_due_at_sixty_seconds_by_default() {
+        let c = config(60);
+        let since = Instant::now();
+        assert!(!human_wait_due(
+            &c,
+            since,
+            since + StdDuration::from_secs(59)
+        ));
+        assert!(human_wait_due(
+            &c,
+            since,
+            since + StdDuration::from_secs(60)
+        ));
+        assert_eq!(ArenaConfig::from_env().human_wait_max_secs, 60, "default");
+    }
+
+    /// The per-account "AI opponent after a short wait" switch (#783) is gone from
+    /// matchmaking: the ticket has no field for it and enqueue no longer reads it, so
+    /// a stored "on" changes nothing. Pinned on the source so it cannot creep back.
+    #[test]
+    fn the_quick_ai_switch_is_not_read_by_matchmaking() {
+        let src = include_str!("matchmaker.rs");
+        assert!(!src.contains(concat!("quick_ai", "::")));
+        assert!(!src.contains(concat!("quick_ai", "_cap")));
     }
 
     // ---- FIFO -----------------------------------------------------------------------
@@ -9580,30 +9354,6 @@ mod humans_first_tests {
 
     // ---- humans first, generalised: any other human's recent activity ----------------
 
-    #[test]
-    fn an_active_player_waits_longer_than_a_casual_one() {
-        let mut c = config(60, 300);
-        c.humans_first_active_cooldown_secs = 180;
-        c.humans_first_active_max_wait_secs = 600;
-        let since = Instant::now();
-        let now = since + StdDuration::from_secs(10);
-        let seen = now - StdDuration::from_secs(70);
-        assert_eq!(
-            humans_matching_until(&c, false, false, Some(seen), since, now),
-            None
-        );
-        assert_eq!(
-            humans_matching_until(&c, true, false, Some(seen), since, now),
-            Some(seen + StdDuration::from_secs(180))
-        );
-        let late = since + StdDuration::from_secs(400);
-        assert_eq!(
-            humans_matching_until(&c, false, true, None, since, late),
-            None
-        );
-        assert!(humans_matching_until(&c, true, true, None, since, late).is_some());
-    }
-
     /// Another player's queue or fight counts; your own does not, and neither does a
     /// match whose only human is you.
     #[test]
@@ -9646,13 +9396,11 @@ mod humans_first_tests {
     }
 
     /// The 2026-11-15 08:16-08:21 case. LagorPing queues and is handed an AI (nobody
-    /// else around). RonnieRaider — an active player — queues while LagorPing fights it,
-    /// and LagorPing re-queues a little later: the two humans are paired, not two AIs.
+    /// else around). RonnieRaider queues while LagorPing fights it, and LagorPing
+    /// re-queues a little later: the two humans are paired, not two AIs.
     #[tokio::test]
     async fn two_regulars_searching_apart_are_paired_instead_of_two_ais() {
-        let mut c = config(1, 0);
-        c.humans_first_active_cooldown_secs = 6;
-        let tx = spawn(c, MatchRegistry::new(8));
+        let tx = spawn(config(6), MatchRegistry::new(8));
         let (l1, mut rx_l1) = ticket(Uuid::new_v4(), 1600);
         let lagor = l1.user_id;
         tx.send(MatchmakerCommand::Enqueue(l1)).unwrap();
@@ -9660,12 +9408,11 @@ mod humans_first_tests {
             resolved(&mut rx_l1, StdDuration::from_millis(2500)).await,
             "L alone: AI"
         );
-        let (mut r, mut rx_r) = ticket(Uuid::new_v4(), 1700);
-        r.active = true;
+        let (r, mut rx_r) = ticket(Uuid::new_v4(), 1700);
         tx.send(MatchmakerCommand::Enqueue(r)).unwrap();
         assert!(
             !resolved(&mut rx_r, StdDuration::from_millis(2500)).await,
-            "R (active) handed an AI seconds after another human searched"
+            "R handed an AI seconds after another human searched"
         );
         let (l2, mut rx_l2) = ticket(lagor, 1600);
         tx.send(MatchmakerCommand::Enqueue(l2)).unwrap();
@@ -9676,40 +9423,63 @@ mod humans_first_tests {
         );
     }
 
-    /// The same, for a casual player: the short cooldown runs out and they get the AI
-    /// before the other comes back.
+    /// The same, but the other never comes back: R gets the AI at the cap — the same
+    /// cap for every player (no "active player" tier any more).
     #[tokio::test]
-    async fn a_casual_player_keeps_the_short_wait() {
-        let mut c = config(1, 0);
-        c.humans_first_active_cooldown_secs = 6;
-        let tx = spawn(c, MatchRegistry::new(8));
+    async fn the_waiter_gets_the_ai_at_the_cap_when_nobody_comes() {
+        let tx = spawn(config(2), MatchRegistry::new(8));
         let (l1, mut rx_l1) = ticket(Uuid::new_v4(), 1600);
         tx.send(MatchmakerCommand::Enqueue(l1)).unwrap();
         assert!(resolved(&mut rx_l1, StdDuration::from_millis(2500)).await);
         let (r, mut rx_r) = ticket(Uuid::new_v4(), 1700);
         tx.send(MatchmakerCommand::Enqueue(r)).unwrap();
-        assert!(resolved(&mut rx_r, StdDuration::from_millis(2500)).await);
-    }
-
-    #[test]
-    fn active_defaults() {
-        let c = ArenaConfig::from_env();
-        assert_eq!(
-            (
-                c.humans_first_active_cooldown_secs,
-                c.humans_first_active_max_wait_secs,
-                c.active_min_h2h,
-                c.active_window_days
-            ),
-            (180, 600, 10, 28)
+        assert!(
+            !resolved(&mut rx_r, StdDuration::from_millis(1500)).await,
+            "not before the cap while another human is around"
+        );
+        assert!(
+            resolved(&mut rx_r, StdDuration::from_millis(2500)).await,
+            "the AI at the cap"
         );
     }
 
+    /// Nobody else around at all: the AI after the randomised bot delay (here pinned
+    /// to 1 s), not the cap.
+    #[tokio::test]
+    async fn a_lone_player_with_nobody_around_gets_the_ai_after_the_bot_delay() {
+        let mut c = config(60);
+        c.bot_delay_min_secs = 1;
+        c.bot_delay_max_secs = 1;
+        let tx = spawn(c, MatchRegistry::new(8));
+        let (t, mut rx) = ticket(Uuid::new_v4(), 400);
+        tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
+        assert!(
+            !resolved(&mut rx, StdDuration::from_millis(700)).await,
+            "not before the bot delay"
+        );
+        assert!(
+            resolved(&mut rx, StdDuration::from_millis(2500)).await,
+            "the AI after the bot delay, long before the 60 s cap"
+        );
+    }
+
+    /// A second human searching is paired at once, cap or not.
+    #[tokio::test]
+    async fn a_second_searching_human_is_paired_immediately() {
+        let tx = spawn(config(60), MatchRegistry::new(8));
+        let (a, mut rx_a) = ticket(Uuid::new_v4(), 400);
+        let (b, mut rx_b) = ticket(Uuid::new_v4(), 410);
+        tx.send(MatchmakerCommand::Enqueue(a)).unwrap();
+        tx.send(MatchmakerCommand::Enqueue(b)).unwrap();
+        assert!(resolved(&mut rx_a, StdDuration::from_millis(500)).await);
+        assert!(resolved(&mut rx_b, StdDuration::from_millis(500)).await);
+    }
+
     /// A queued human who has waited past their deadline beats the bracket: that is
-    /// last call, and the humans-first gate is what kept them there.
+    /// last call, and the one-wait rule (#887) is what kept them there.
     #[test]
     fn a_waiter_held_for_a_human_is_paired_at_their_deadline() {
-        let c = config(60, 0);
+        let c = config(60);
         let since = Instant::now();
         let registry = MatchRegistry::new(4);
         // Inherited a long busy floor before the second human arrived.
@@ -9728,7 +9498,7 @@ mod humans_first_tests {
     async fn no_ai_while_a_human_match_is_running() {
         let registry = MatchRegistry::new(8);
         let _fight = start_pvp(&registry, 5100);
-        let tx = spawn(config(60, 0), registry.clone());
+        let tx = spawn(config(60), registry.clone());
         let (t, mut rx) = ticket(Uuid::new_v4(), 400);
         tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
         assert!(
@@ -9737,38 +9507,45 @@ mod humans_first_tests {
         );
     }
 
+    /// A human match ended a moment ago: that human is around, so the waiter is held
+    /// to the cap, then gets the AI.
     #[tokio::test]
-    async fn no_ai_within_the_cooldown_then_ai_after_it() {
+    async fn someone_seen_lately_holds_the_waiter_to_the_cap_then_ai() {
         let registry = MatchRegistry::new(8);
         registry.set_last_pvp_end_for_test(Some(Instant::now()));
-        let tx = spawn(config(3, 0), registry.clone());
+        let tx = spawn(config(3), registry.clone());
         let (t, mut rx) = ticket(Uuid::new_v4(), 400);
         tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
         assert!(
             !resolved(&mut rx, StdDuration::from_millis(2000)).await,
-            "handed an AI inside the cooldown after a human match"
+            "handed an AI before the cap while another human was around"
         );
         assert!(
             resolved(&mut rx, StdDuration::from_millis(3500)).await,
-            "after the cooldown with nobody around, the ordinary fallback applies"
+            "the AI at the cap"
         );
     }
 
+    /// Seen longer ago than the recent window: nobody is around, the AI comes promptly.
     #[tokio::test]
-    async fn ai_comes_promptly_once_nobody_has_fought_for_the_cooldown() {
+    async fn ai_comes_promptly_once_nobody_has_been_seen_inside_the_window() {
         let registry = MatchRegistry::new(8);
         registry.set_last_pvp_end_for_test(Some(Instant::now() - StdDuration::from_secs(10)));
-        let tx = spawn(config(3, 0), registry.clone());
+        let mut c = config(60);
+        c.recent_window_secs = 5;
+        let tx = spawn(c, registry.clone());
         let (t, mut rx) = ticket(Uuid::new_v4(), 400);
         tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
         assert!(resolved(&mut rx, StdDuration::from_millis(2500)).await);
     }
 
+    /// Others fighting each other no longer hold a waiter past the cap (the old 300 s
+    /// / 600 s valves are gone).
     #[tokio::test]
-    async fn the_safety_valve_hands_out_the_ai_after_the_max_wait() {
+    async fn the_cap_hands_out_the_ai_while_others_fight() {
         let registry = MatchRegistry::new(8);
         let _fight = start_pvp(&registry, 5200);
-        let tx = spawn(config(60, 2), registry.clone());
+        let tx = spawn(config(2), registry.clone());
         let (t, mut rx) = ticket(Uuid::new_v4(), 400);
         tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
         assert!(resolved(&mut rx, StdDuration::from_millis(4500)).await);
@@ -9782,7 +9559,7 @@ mod humans_first_tests {
     async fn the_waiting_player_is_paired_before_a_just_finished_one() {
         let registry = MatchRegistry::new(8);
         let fight = start_pvp(&registry, 5300);
-        let tx = spawn(config(60, 0), registry.clone());
+        let tx = spawn(config(60), registry.clone());
         let (c, mut rx_c) = ticket(Uuid::new_v4(), 2000);
         tx.send(MatchmakerCommand::Enqueue(c)).unwrap();
         tokio::time::sleep(StdDuration::from_millis(1500)).await;
@@ -9801,7 +9578,7 @@ mod humans_first_tests {
         );
         assert!(
             !resolved(&mut rx_b, StdDuration::from_millis(1500)).await,
-            "B, fresh from a fight, jumped ahead of C (or was handed an AI in the cooldown)"
+            "B, fresh from a fight, jumped ahead of C (or was handed an AI before the cap)"
         );
     }
 
@@ -9810,7 +9587,7 @@ mod humans_first_tests {
     #[tokio::test]
     async fn no_starvation_in_a_three_player_loop() {
         let registry = MatchRegistry::new(8);
-        let tx = spawn(config(60, 0), registry.clone());
+        let tx = spawn(config(60), registry.clone());
         let users = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
         // Round 0: users 0 and 1 are fighting; 2 waits.
         let mut fight = start_pvp(&registry, 6000);
@@ -9849,43 +9626,6 @@ mod humans_first_tests {
             "the last waiter was handed an AI while others fought"
         );
     }
-
-    /// The "active" lookup counts only this player's PAIRED tickets inside the window.
-    #[tokio::test]
-    async fn recent_h2h_tickets_counts_paired_tickets_in_the_window() {
-        use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-            eprintln!("SKIP: TEST_DATABASE_URL unset — active-player lookup NOT verified");
-            return;
-        };
-        let mut conn = AsyncPgConnection::establish(&url).await.expect("test db");
-        conn.begin_test_transaction()
-            .await
-            .expect("test transaction");
-        let schema = format!("t{}", Uuid::new_v4().simple());
-        conn.batch_execute(&format!(
-            "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema};
-             CREATE TABLE arena_matches (
-                 ticket_id UUID PRIMARY KEY, user_id UUID NOT NULL,
-                 status TEXT NOT NULL, paired BOOLEAN NOT NULL DEFAULT FALSE,
-                 recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(), resolved_at TIMESTAMPTZ);"
-        ))
-        .await
-        .unwrap();
-        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
-        conn.batch_execute(&format!(
-            "INSERT INTO arena_matches (ticket_id, user_id, status, paired, recorded_at) VALUES
-               (gen_random_uuid(), '{me}', 'matched', true,  now() - interval '1 day'),
-               (gen_random_uuid(), '{me}', 'matched', true,  now() - interval '27 days'),
-               (gen_random_uuid(), '{me}', 'matched', true,  now() - interval '40 days'),
-               (gen_random_uuid(), '{me}', 'matched', false, now()),
-               (gen_random_uuid(), '{other}', 'matched', true, now());"
-        ))
-        .await
-        .unwrap();
-        assert_eq!(recent_h2h_tickets(&mut conn, me, 28).await, 2);
-        assert_eq!(recent_h2h_tickets(&mut conn, me, 60).await, 3);
-    }
 }
 
 /// Fight AI off (per alt, owner 2026-11-15): "People can then choose to queue up, and
@@ -9895,9 +9635,9 @@ mod fight_ai_off_tests {
     use super::*;
     use std::time::Duration as StdDuration;
 
-    /// Every fallback as short as it goes and the humans-first gate off (or its valve
-    /// at 1 s), so any wait seen here is the Fight AI setting's.
-    fn config(humans_first_cooldown: u64, valve: u64) -> ArenaConfig {
+    /// Every fallback as short as it goes and the one-wait rule off (or its cap at
+    /// 1 s), so any wait seen here is the Fight AI setting's.
+    fn config(human_wait_max: u64) -> ArenaConfig {
         ArenaConfig {
             solo_fallback_secs: 0,
             busy_fallback_secs: 0,
@@ -9907,8 +9647,7 @@ mod fight_ai_off_tests {
             prefight_cancel_cooldown_secs: 0,
             immediate_bot_users: Vec::new(),
             ai_only_users: Vec::new(),
-            humans_first_cooldown_secs: humans_first_cooldown,
-            humans_first_max_wait_secs: valve,
+            human_wait_max_secs: human_wait_max,
             ..ArenaConfig::from_env()
         }
     }
@@ -9932,9 +9671,7 @@ mod fight_ai_off_tests {
                 via_vpn: false,
                 expected_udp_ip: None,
                 skill: Some(Skill { level, trophies }),
-                active: false,
                 fights_ai,
-                quick_ai: None,
             },
             rx,
         )
@@ -9994,7 +9731,7 @@ mod fight_ai_off_tests {
     /// at once, so a silent no-AI ticket is the setting, not a slow fallback.
     #[tokio::test]
     async fn a_default_player_still_gets_the_ai_promptly() {
-        let tx = spawn(config(0, 0), MatchRegistry::new(8));
+        let tx = spawn(config(0), MatchRegistry::new(8));
         let (t, mut rx) = ticket(true, 50, 400);
         tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
         assert!(
@@ -10010,7 +9747,7 @@ mod fight_ai_off_tests {
     async fn no_ai_for_anyone_inside_an_arena_event_window() {
         use crate::arena::arena_event::{HAPPY_HOUR_2026_11_28 as E, TEST_CLOCK};
         TEST_CLOCK.with(|c| c.set(Some(E.opens_at_secs + 600)));
-        let tx = spawn(config(0, 0), MatchRegistry::new(8));
+        let tx = spawn(config(0), MatchRegistry::new(8));
         let (a, mut rx_a) = ticket(true, 50, 400);
         tx.send(MatchmakerCommand::Enqueue(a)).unwrap();
         assert!(
@@ -10036,7 +9773,7 @@ mod fight_ai_off_tests {
     async fn the_ai_is_back_the_second_the_event_window_closes() {
         use crate::arena::arena_event::{HAPPY_HOUR_2026_11_28 as E, TEST_CLOCK};
         TEST_CLOCK.with(|c| c.set(Some(E.closes_at_secs)));
-        let tx = spawn(config(0, 0), MatchRegistry::new(8));
+        let tx = spawn(config(0), MatchRegistry::new(8));
         let (t, mut rx) = ticket(true, 50, 400);
         tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
         assert!(
@@ -10046,13 +9783,13 @@ mod fight_ai_off_tests {
         TEST_CLOCK.with(|c| c.set(None));
     }
 
-    /// Past every fallback tier AND the humans-first safety valve (1 s here, with a
-    /// human match just ended so the gate engages and then opens): still no AI.
+    /// Past every fallback tier AND the one-wait cap (1 s here, with a human match
+    /// just ended so the hold engages and then runs out): still no AI.
     #[tokio::test]
     async fn a_no_ai_player_never_gets_a_bot_past_every_fallback_and_valve() {
         let registry = MatchRegistry::new(8);
         registry.set_last_pvp_end_for_test(Some(Instant::now()));
-        let tx = spawn(config(60, 1), registry);
+        let tx = spawn(config(1), registry);
         let (t, mut rx) = ticket(false, 50, 400);
         tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
         assert!(
@@ -10065,7 +9802,7 @@ mod fight_ai_off_tests {
     /// could resolve them, so a resolution is the pairing.
     #[tokio::test]
     async fn two_no_ai_players_pair_with_each_other() {
-        let tx = spawn(config(0, 0), MatchRegistry::new(8));
+        let tx = spawn(config(0), MatchRegistry::new(8));
         let (a, mut rx_a) = ticket(false, 10, 0);
         tx.send(MatchmakerCommand::Enqueue(a)).unwrap();
         assert!(
@@ -10088,7 +9825,7 @@ mod fight_ai_off_tests {
     /// no-AI player waits is paired with them, not given a bot of their own.
     #[tokio::test]
     async fn a_default_player_who_pops_in_takes_the_waiting_human() {
-        let tx = spawn(config(0, 0), MatchRegistry::new(8));
+        let tx = spawn(config(0), MatchRegistry::new(8));
         let (a, mut rx_a) = ticket(false, 50, 400);
         tx.send(MatchmakerCommand::Enqueue(a)).unwrap();
         assert!(
@@ -10117,7 +9854,7 @@ mod fight_ai_off_tests {
         let (cmd_tx, cmd_rx) = unbounded_channel::<MatchmakerCommand>();
         tokio::spawn(matchmaker_loop(
             cmd_rx,
-            config(0, 0),
+            config(0),
             registry.clone(),
             active.clone(),
             None,
@@ -10171,12 +9908,7 @@ mod ai_only_tests {
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
             // On: an AI-only arrival must not count as "humans are matching".
-            humans_first_cooldown_secs: 60,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 60,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 60,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         }
     }
@@ -10194,13 +9926,11 @@ mod ai_only_tests {
             user_id,
             character_id: None,
             rms: RmsHandle::Direct(tx),
-            active: false,
             skill: Some(Skill {
                 level: 50,
                 trophies: 400,
             }),
             fights_ai,
-            quick_ai: None,
         };
         (t, rx)
     }
@@ -10310,7 +10040,7 @@ mod ai_only_tests {
     }
 
     /// A test run must not hold a real player back either: an AI-only arrival is not
-    /// "another human queueing" for the recent tier or the humans-first gate, so the
+    /// "another human queueing" for the recent tier or the one-wait rule (#887), so the
     /// human still gets the plain solo fallback (1 s here) instead of 30-60 s.
     #[tokio::test]
     async fn an_ai_only_arrival_does_not_delay_a_real_players_ai() {
@@ -10361,12 +10091,7 @@ mod arena_full_tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         }
     }
@@ -10395,10 +10120,8 @@ mod arena_full_tests {
             user_id,
             character_id: None,
             rms: RmsHandle::Direct(rms),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }))
         .unwrap();
         (ticket_id, recv)
@@ -10560,252 +10283,6 @@ mod arena_full_tests {
     }
 }
 
-/// Tracker #783 (HauDrauf-approved on #827): "AI opponent after a short wait".
-/// Opted in, a ticket gets an opponent by its cap — a queued human first, else the
-/// AI; opted out, nothing changes. The loop tests use a 1 s cap (the ticket carries
-/// it) against ordinary waits of 30 s and more, so the cap is the only thing that
-/// can resolve a ticket inside their windows.
-#[cfg(test)]
-mod quick_ai_tests {
-    use super::*;
-    use std::time::Duration as StdDuration;
-
-    const CAP: StdDuration = StdDuration::from_secs(1);
-
-    /// A lone player's ordinary wait is 30 s, no randomised bot delay, and the
-    /// humans-first gate (60 s, valve 300 s, as on production) on.
-    fn config() -> ArenaConfig {
-        ArenaConfig {
-            solo_fallback_secs: 30,
-            busy_fallback_secs: 230,
-            recent_fallback_secs: 30,
-            recent_window_secs: 300,
-            bot_delay_min_secs: 0,
-            bot_delay_max_secs: 0,
-            prefight_cancel_cooldown_secs: 0,
-            immediate_bot_users: Vec::new(),
-            ai_only_users: Vec::new(),
-            humans_first_cooldown_secs: 60,
-            humans_first_max_wait_secs: 300,
-            humans_first_active_cooldown_secs: 180,
-            humans_first_active_max_wait_secs: 600,
-            ..ArenaConfig::from_env()
-        }
-    }
-
-    fn ticket(
-        quick_ai: Option<StdDuration>,
-        fights_ai: bool,
-        level: i32,
-        trophies: i64,
-    ) -> (TicketRequest, UnboundedReceiver<MatchmakingMessage>) {
-        let (tx, rx) = unbounded_channel();
-        (
-            TicketRequest {
-                realm: crate::realm::Realm::Real,
-                ticket_id: Uuid::new_v4(),
-                user_id: Uuid::new_v4(),
-                character_id: None,
-                rms: RmsHandle::Direct(tx),
-                via_vpn: false,
-                expected_udp_ip: None,
-                skill: Some(Skill { level, trophies }),
-                active: false,
-                fights_ai,
-                quick_ai,
-            },
-            rx,
-        )
-    }
-
-    /// DB-less, a bot match and a human pair both end in `Failed` from resolve's
-    /// guards, so "resolved" (any terminal frame) is the observable.
-    async fn resolved(rx: &mut UnboundedReceiver<MatchmakingMessage>, within: StdDuration) -> bool {
-        let deadline = tokio::time::Instant::now() + within;
-        while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-            if matches!(
-                msg,
-                MatchmakingMessage::Failed { .. } | MatchmakingMessage::Succeeded { .. }
-            ) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn spawn(config: ArenaConfig) -> UnboundedSender<MatchmakerCommand> {
-        let (tx, rx) = unbounded_channel::<MatchmakerCommand>();
-        tokio::spawn(matchmaker_loop(
-            rx,
-            config,
-            MatchRegistry::new(8),
-            Arc::new(ActiveTickets::default()),
-            None,
-        ));
-        tx
-    }
-
-    /// The deadline rule at the real 15 s: every longer ordinary wait (busy 230 s,
-    /// humans-first 300 s valve, recent 30 s, a 35 s bot delay) is cut to 15 s; a
-    /// shorter one (a lone player's 4 s) is kept; the switch off changes nothing.
-    #[test]
-    fn the_cap_cuts_long_waits_to_fifteen_seconds_and_never_lengthens() {
-        let since = Instant::now();
-        let cap = crate::arena::quick_ai::cap_for(true);
-        let at = |s: u64| since + StdDuration::from_secs(s);
-        for ordinary in [230, 300, 600, 30, 35] {
-            assert_eq!(quick_ai_deadline(cap, since, at(ordinary)), at(15));
-        }
-        assert_eq!(quick_ai_deadline(cap, since, at(4)), at(4), "never longer");
-        for ordinary in [4, 30, 230, 600] {
-            assert_eq!(
-                quick_ai_deadline(crate::arena::quick_ai::cap_for(false), since, at(ordinary)),
-                at(ordinary),
-                "switch off: the ordinary deadline, untouched"
-            );
-        }
-        assert!(!quick_ai_due(cap, since, at(14)));
-        assert!(quick_ai_due(cap, since, at(15)));
-        assert!(!quick_ai_due(None, since, at(10_000)), "off: never due");
-    }
-
-    /// Opted in and alone: the AI comes at the cap, not after the 30 s ordinary wait.
-    /// The control (same config, switch off) is still waiting at the same moment.
-    #[tokio::test]
-    async fn an_opted_in_player_gets_the_ai_at_the_cap() {
-        let tx = spawn(config());
-        let (quick, mut quick_rx) = ticket(Some(CAP), true, 50, 400);
-        tx.send(MatchmakerCommand::Enqueue(quick)).unwrap();
-        assert!(
-            !resolved(&mut quick_rx, StdDuration::from_millis(700)).await,
-            "not before the cap"
-        );
-        assert!(
-            resolved(&mut quick_rx, StdDuration::from_millis(2500)).await,
-            "opted in: an opponent (the AI) by the cap"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_opted_out_player_waits_exactly_as_before() {
-        let tx = spawn(config());
-        let (plain, mut plain_rx) = ticket(None, true, 50, 400);
-        tx.send(MatchmakerCommand::Enqueue(plain)).unwrap();
-        assert!(
-            !resolved(&mut plain_rx, StdDuration::from_millis(3500)).await,
-            "opted out: the 30 s ordinary wait is unchanged"
-        );
-    }
-
-    /// The case Dagmar reported: somebody else was just around, so humans-first holds
-    /// everyone for a minute (up to 300 s). An opted-in player is no longer held past
-    /// the cap; an opted-out one still is.
-    #[tokio::test]
-    async fn the_humans_first_hold_does_not_keep_an_opted_in_player_past_the_cap() {
-        let tx = spawn(config());
-        // Another human queues and leaves: they count as "seen" for 60 s.
-        let (other, _other_rx) = ticket(None, true, 50, 400);
-        let (other_tid, other_uid) = (other.ticket_id, other.user_id);
-        tx.send(MatchmakerCommand::Enqueue(other)).unwrap();
-        tokio::time::sleep(StdDuration::from_millis(100)).await;
-        tx.send(MatchmakerCommand::Cancel {
-            ticket_id: other_tid,
-            user_id: other_uid,
-        })
-        .unwrap();
-        tokio::time::sleep(StdDuration::from_millis(100)).await;
-
-        let (plain, mut plain_rx) = ticket(None, true, 50, 400);
-        let (quick, mut quick_rx) = ticket(Some(CAP), true, 50, 400);
-        // Out of each other's bracket would not matter: they would pair at last call.
-        // Queue them apart in time so they are never in the queue together.
-        tx.send(MatchmakerCommand::Enqueue(quick)).unwrap();
-        assert!(
-            resolved(&mut quick_rx, StdDuration::from_millis(2500)).await,
-            "opted in: the humans-first hold ends at the cap"
-        );
-        tx.send(MatchmakerCommand::Enqueue(plain)).unwrap();
-        assert!(
-            !resolved(&mut plain_rx, StdDuration::from_millis(2500)).await,
-            "opted out: still held for a human"
-        );
-    }
-
-    /// A searching human is preferred: an opted-in player and an opted-out human,
-    /// far outside each other's bracket, meet at the opted-in player's cap. Had the
-    /// opted-in player been handed a bot, the human — alone, with a 30 s wait and the
-    /// humans-first hold — could not have been resolved inside this window.
-    #[tokio::test]
-    async fn a_queued_human_is_paired_with_an_opted_in_player_before_any_ai() {
-        let tx = spawn(config());
-        let (quick, mut quick_rx) = ticket(Some(CAP), true, 10, 0);
-        let (human, mut human_rx) = ticket(None, true, 90, 2000);
-        tx.send(MatchmakerCommand::Enqueue(quick)).unwrap();
-        tokio::time::sleep(StdDuration::from_millis(100)).await;
-        tx.send(MatchmakerCommand::Enqueue(human)).unwrap();
-        assert!(
-            !resolved(&mut human_rx, StdDuration::from_millis(500)).await,
-            "precondition: out of bracket, so no instant pair"
-        );
-        assert!(resolved(&mut quick_rx, StdDuration::from_millis(2500)).await);
-        assert!(
-            resolved(&mut human_rx, StdDuration::from_millis(500)).await,
-            "the human was the opted-in player's opponent, not left waiting behind a bot"
-        );
-    }
-
-    /// Two opted-in players inside the bracket pair the moment the second arrives —
-    /// long before either cap — rather than each getting an AI.
-    #[tokio::test]
-    async fn two_opted_in_players_pair_with_each_other_at_once() {
-        let tx = spawn(config());
-        let (a, mut rx_a) = ticket(Some(StdDuration::from_secs(5)), true, 50, 400);
-        let (b, mut rx_b) = ticket(Some(StdDuration::from_secs(5)), true, 51, 410);
-        tx.send(MatchmakerCommand::Enqueue(a)).unwrap();
-        tx.send(MatchmakerCommand::Enqueue(b)).unwrap();
-        assert!(resolved(&mut rx_a, StdDuration::from_millis(1000)).await);
-        assert!(resolved(&mut rx_b, StdDuration::from_millis(1000)).await);
-    }
-
-    /// Fight AI off (or an arena event) is a refusal and still wins: alone, an
-    /// opted-in ticket with Fight AI off never gets an AI.
-    #[tokio::test]
-    async fn fight_ai_off_still_means_no_ai() {
-        let tx = spawn(config());
-        let (t, mut rx) = ticket(Some(CAP), false, 50, 400);
-        tx.send(MatchmakerCommand::Enqueue(t)).unwrap();
-        assert!(!resolved(&mut rx, StdDuration::from_millis(3000)).await);
-    }
-
-    /// The AI an opted-in player gets is the ordinary one: the quick path mints no
-    /// bot of its own, it reaches the same `resolve(.., 1)` whose loadout always
-    /// carries "(AI)" — pinned here on the no-database path the loop tests take.
-    #[tokio::test]
-    async fn the_quick_ai_is_the_ordinary_marked_copy() {
-        let human = Uuid::new_v4().to_string();
-        let bot = load_bot_loadout(
-            &None,
-            &human,
-            Some(Skill {
-                level: 50,
-                trophies: 400,
-            }),
-            &config(),
-            &RankingConfig::default(),
-            Some(400),
-            Uuid::new_v4(),
-            &std::collections::HashSet::new(),
-        )
-        .await;
-        assert!(
-            bot.display_name.ends_with(" (AI)"),
-            "got {:?}",
-            bot.display_name
-        );
-        assert!(is_bot_loadout(&bot));
-    }
-}
-
 /// The new-app world ([`crate::realm`]): a new-app ticket never meets a real one.
 #[cfg(test)]
 mod realm_separation_tests {
@@ -10833,12 +10310,7 @@ mod realm_separation_tests {
             bot_delay_min_secs: 0,
             bot_delay_max_secs: 0,
             prefight_cancel_cooldown_secs: 0,
-            humans_first_cooldown_secs: 0,
-            humans_first_max_wait_secs: 0,
-            humans_first_active_cooldown_secs: 0,
-            humans_first_active_max_wait_secs: 0,
-            active_min_h2h: 0,
-            active_window_days: 28,
+            human_wait_max_secs: 0,
             reconnect: crate::arena::match_registry::ReconnectPolicy::OFF,
         }
     }
@@ -10852,10 +10324,8 @@ mod realm_separation_tests {
             user_id: Uuid::new_v4(),
             character_id: None,
             rms: RmsHandle::Direct(rms),
-            active: false,
             skill: None,
             fights_ai: true,
-            quick_ai: None,
         }
     }
 
