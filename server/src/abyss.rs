@@ -672,7 +672,9 @@ pub async fn update_abyss(
             let mut tracker = InventoryChangeTracker::default();
             let character_level = entry.character.0.level as u32;
             // Items in the smithy, for the artifact chance's held set.
-            let crafting_held = entry.server_state.0.crafting_item_templates();
+            let mut crafting_held = entry.server_state.0.crafting_item_templates();
+            // Hidden gear is still held (td-board19): no second copy of an artifact.
+            crafting_held.extend(entry.server_state.0.hidden_items.templates());
 
             if let Some(run) = entry.server_state.0.abyss.as_mut() {
                 // A run started before #383 has no character level; band its

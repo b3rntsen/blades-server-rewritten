@@ -128,6 +128,14 @@ pub async fn get_inventory(
                             promoted.len()
                         );
                     }
+                    // td-board19: move hidden items out (or back) before the
+                    // client is handed its whole inventory.
+                    crate::hidden_items::reconcile_on_fetch(
+                        &mut conn,
+                        character_id,
+                        &mut entry.inventory.0,
+                    )
+                    .await?;
                 }
 
                 Ok::<_, BladeApiError>(entry.inventory.0)

@@ -25,6 +25,7 @@ pub mod gift_capacity;
 pub mod new_year_backpack;
 pub mod gifts;
 pub mod global_shop;
+pub mod hidden_items;
 pub mod high_level_materials;
 pub mod jewelry_grades;
 pub mod legendary_gear;
