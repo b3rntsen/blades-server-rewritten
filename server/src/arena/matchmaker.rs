@@ -1281,12 +1281,27 @@ fn row_has_customization(r: &CharacterDbEntryCharacterWalletInventory) -> bool {
 /// unplayed starter shell; 13 players drew it 39 times in 30 days. Retail never
 /// matched anyone against an unequipped fighter, because every real opponent had
 /// at least the tutorial gear on.
+///
+/// Tracker #977 (2026-12-31): "anything equipped" was not enough. An AI copy in
+/// full armour with no weapon (empty hands on the reporter's screenshot; the
+/// server swinging its level fallback, Slashing only) passed, was drawn three
+/// times in one night, and stood still with empty hands while it hit people.
+/// Armed means a weapon in the weapon slot.
 fn row_has_gear(r: &CharacterDbEntryCharacterWalletInventory) -> bool {
-    !r.inventory.0.loadout.equipped_items.0.is_empty()
+    let weapon_slot = Uuid::parse_str(WEAPON_SLOT).expect("the weapon slot is a valid UUID");
+    r.inventory
+        .0
+        .loadout
+        .equipped_items
+        .0
+        .contains_key(&weapon_slot)
 }
 
+/// The equipment slot that holds the weapon (`character_ops` maps it, type 2).
+pub(crate) const WEAPON_SLOT: &str = "417e79de-c810-42f8-8273-f9759df6ae25";
+
 /// A row a bot may be built from: it renders (customization) and it is armed
-/// (gear). Every bot-eligibility check goes through this one predicate so the
+/// (a weapon). Every bot-eligibility check goes through this one predicate so the
 /// draw and the recent-opponent guard cannot disagree about who is eligible.
 fn row_is_presentable(r: &CharacterDbEntryCharacterWalletInventory) -> bool {
     row_has_customization(r) && row_has_gear(r)
@@ -2798,9 +2813,8 @@ mod human_priority_tests {
 mod bot_pick_tests {
     use super::*;
 
-    /// One equipped item, so a test row counts as armed (`row_has_gear`).
-    fn one_equipped_item() -> blades_lib::user_data::Loadout {
-        let slot = Uuid::new_v4();
+    /// One equipped item in `slot`.
+    fn equipped_in(loadout: &mut blades_lib::user_data::Loadout, slot: Uuid) {
         let item: blades_lib::user_data::SingleEquippedItem =
             serde_json::from_value(serde_json::json!({
                 "id": Uuid::new_v4(),
@@ -2808,9 +2822,48 @@ mod bot_pick_tests {
                 "itemTemplateId": Uuid::new_v4(),
             }))
             .expect("a minimal equipped item deserializes");
-        let mut loadout = blades_lib::user_data::Loadout::default();
         loadout.equipped_items.0.insert(slot, item);
+    }
+
+    /// A weapon in the weapon slot, so a test row counts as armed (`row_has_gear`).
+    fn one_equipped_item() -> blades_lib::user_data::Loadout {
+        let mut loadout = blades_lib::user_data::Loadout::default();
+        equipped_in(&mut loadout, Uuid::parse_str(WEAPON_SLOT).unwrap());
         loadout
+    }
+
+    /// Armour in every other slot and nothing in the weapon slot: Sheogorath's AI
+    /// copy as tracker #977 met it.
+    fn armour_without_a_weapon() -> blades_lib::user_data::Loadout {
+        let mut loadout = blades_lib::user_data::Loadout::default();
+        for slot in [
+            "48021ab1-a1a6-487b-80a4-ca472a4d0c77", // helmet
+            "897a600c-91d6-4449-af09-173da88a907e", // chest
+            "58b6d121-2e23-4fa4-b892-c92ae2e2c4c5", // gauntlets
+            "e273a4d7-fb87-4f7e-8f1e-398be59afbcb", // boots
+            "959c1931-bf85-4587-92ec-8ecaa58b06d5", // ring
+            "36d141e4-7783-466c-9565-6f90f09de428", // necklace
+        ] {
+            equipped_in(&mut loadout, Uuid::parse_str(slot).unwrap());
+        }
+        loadout
+    }
+
+    /// Tracker #977: a copy in full armour with empty hands is not armed. Fails on
+    /// the pre-fix predicate, which accepted any equipped item.
+    #[test]
+    fn armour_without_a_weapon_is_not_bot_eligible() {
+        let mut empty_handed = renderable_row(Uuid::new_v4());
+        empty_handed.inventory.0.loadout = armour_without_a_weapon();
+        assert!(
+            !row_is_presentable(&empty_handed),
+            "a fighter with no weapon has no wind-up to read"
+        );
+        assert!(
+            !candidate_of_row(&empty_handed).1,
+            "the draw sees the same verdict"
+        );
+        assert!(row_is_presentable(&renderable_row(Uuid::new_v4())));
     }
 
     fn renderable_row(id: Uuid) -> CharacterDbEntryCharacterWalletInventory {
@@ -10975,7 +11028,7 @@ mod low_level_ai_copies_tests {
     const ADDED_LEVELS: [u16; 8] = [11, 12, 15, 16, 17, 20, 22, 26];
 
     fn equipped() -> blades_lib::user_data::Loadout {
-        let slot = Uuid::new_v4();
+        let slot = Uuid::parse_str(WEAPON_SLOT).unwrap();
         let item: blades_lib::user_data::SingleEquippedItem =
             serde_json::from_value(serde_json::json!({
                 "id": Uuid::new_v4(), "slot": slot, "itemTemplateId": Uuid::new_v4(),

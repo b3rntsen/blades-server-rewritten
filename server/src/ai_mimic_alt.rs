@@ -94,15 +94,16 @@ pub struct ArenaAltAiMimicResponse {
 type Payload = (Value, Value, Value, Value, Option<Value>);
 
 /// The matchmaker's bot-eligibility rule, read off the raw JSON: a non-empty
-/// `customization` (it renders) and at least one equipped item (it is armed).
+/// `customization` (it renders) and a weapon in the weapon slot (it is armed,
+/// tracker #977 — armour alone draws an empty-handed fighter that never moves).
 fn presentable(data: &Value, inventory: &Value) -> bool {
     let non_empty = |v: Option<&Value>| v.and_then(Value::as_object).is_some_and(|o| !o.is_empty());
     non_empty(data.get("customization"))
-        && non_empty(
-            inventory
-                .get("loadout")
-                .and_then(|l| l.get("equippedItems")),
-        )
+        && inventory
+            .get("loadout")
+            .and_then(|l| l.get("equippedItems"))
+            .and_then(|e| e.get(crate::arena::matchmaker::WEAPON_SLOT))
+            .is_some_and(|w| !w.is_null())
 }
 
 /// The alt's newest state: the owner's live row when it holds that alt (newer
@@ -396,7 +397,25 @@ mod tests {
     }
 
     const DATA: &str = r#"{"customization":{"CharacterUID":"male-breton"}}"#;
-    const INVENTORY: &str = r#"{"loadout":{"equippedItems":{"slot-1":{"item":"sword"}}}}"#;
+    const INVENTORY: &str = r#"{"loadout":{"equippedItems":{"417e79de-c810-42f8-8273-f9759df6ae25":{"item":"sword"}}}}"#;
+
+    /// Tracker #977: armour with no weapon is refused like an empty loadout. No
+    /// database needed — this is the rule itself.
+    #[test]
+    fn presentable_needs_a_weapon_not_just_armour() {
+        let data: Value = serde_json::from_str(DATA).unwrap();
+        let armed: Value = serde_json::from_str(INVENTORY).unwrap();
+        let armour_only: Value = serde_json::json!({"loadout": {"equippedItems": {
+            "897a600c-91d6-4449-af09-173da88a907e": {"item": "chest"},
+            "48021ab1-a1a6-487b-80a4-ca472a4d0c77": {"item": "helmet"},
+        }}});
+        assert!(presentable(&data, &armed));
+        assert!(!presentable(&data, &armour_only));
+        assert!(!presentable(
+            &data,
+            &serde_json::json!({"loadout": {"equippedItems": {}}})
+        ));
+    }
 
     async fn exec(conn: &mut AsyncPgConnection, sql: String) {
         conn.batch_execute(&sql).await.unwrap();
@@ -650,6 +669,7 @@ mod tests {
         let mimic = Uuid::new_v4();
         for set in [
             "inventory = '{\"loadout\":{\"equippedItems\":{}}}'",
+            "inventory = '{\"loadout\":{\"equippedItems\":{\"897a600c-91d6-4449-af09-173da88a907e\":{}}}}'",
             "data = '{}'",
         ] {
             exec(
