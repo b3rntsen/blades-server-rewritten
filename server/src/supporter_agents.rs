@@ -2578,5 +2578,7 @@ pub async fn post_guild_buy(
     )
 }
 
+pub(crate) mod store;
+
 #[cfg(test)]
 pub(crate) mod tests;

@@ -107,6 +107,15 @@ impl SupporterAgentsState {
         self.history.iter().find(|h| h.request_id == request_id)
     }
 
+    /// File a finished action that cannot be undone (a store purchase): its
+    /// summary heads the history, so a retried request replays, and the
+    /// undoable action stays what it was.
+    pub fn remember(&mut self, summary: AgentActionSummary) {
+        self.history.insert(0, summary);
+        self.history
+            .truncate(MAX_HISTORY.max(MAX_REMEMBERED_REQUESTS));
+    }
+
     /// File a finished action: it becomes the undoable one, and its summary
     /// heads the history.
     pub fn record(&mut self, action: AgentAction) {
@@ -128,6 +137,9 @@ pub enum AgentActionKind {
     Salvage,
     /// Bought from a guildmate's merchant.
     Buy,
+    /// Bought in the game's store (board 45). Never undoable: only
+    /// remembered, so a retried request is not bought twice.
+    ShopBuy,
 }
 
 /// An instanced item an action took out of the backpack, verbatim.

@@ -1150,6 +1150,8 @@ async fn main() -> Result<()> {
                     .service(supporter_agents::get_guild_stock)
                     .service(supporter_agents::post_guild_scout)
                     .service(supporter_agents::post_guild_buy)
+                    .service(supporter_agents::store::get_store)
+                    .service(supporter_agents::store::post_store_buy)
                     .service(admin::set_current_character_name)
                     .service(character_names::backfill_character_names)
                     .service(character_names::undo_character_name_backfill)

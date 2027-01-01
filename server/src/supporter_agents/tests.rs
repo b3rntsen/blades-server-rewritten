@@ -94,7 +94,10 @@ fn live_window(catalog: Uuid, gold: u64, bundles: Vec<(Uuid, u64)>) -> MerchantW
     }
 }
 
-async fn globals() -> Option<Arc<ServerGlobal>> {
+async fn globals(
+    mut static_data: StaticData,
+    game_data: Option<blades_lib::game_data::GameData>,
+) -> Option<Arc<ServerGlobal>> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
     let db_pool = Pool::builder()
         .max_size(2)
@@ -103,7 +106,6 @@ async fn globals() -> Option<Arc<ServerGlobal>> {
         .ok()?;
     let db_pool: crate::DbPool = db_pool.into();
     let null = Value::Null;
-    let mut static_data = StaticData::default();
     let mut grant = RewardGrant::default();
     grant.stackable_items.insert(SALT, 5);
     static_data.shop_bundles.insert(
@@ -118,10 +120,12 @@ async fn globals() -> Option<Arc<ServerGlobal>> {
         db_pool: db_pool.clone(),
         session_store: crate::session::SessionStore::new(std::time::Duration::from_secs(3600)),
         static_data_path: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/static"),
-        game_data: serde_json::from_value(json!({
-            "items_template": {}, "interactables": {}, "quests": {}, "dungeons": {}
-        }))
-        .unwrap(),
+        game_data: game_data.unwrap_or_else(|| {
+            serde_json::from_value(json!({
+                "items_template": {}, "interactables": {}, "quests": {}, "dungeons": {}
+            }))
+            .unwrap()
+        }),
         static_data,
         repair_data: blades_lib::features::repair::RepairData::from_json(&null, &null),
         building_upgrades: null.clone(),
@@ -228,11 +232,20 @@ pub(crate) fn inventory() -> CompleteInventory {
 /// merchants: 150 + 60 gold), another player, and a guildmate whose Enchanter
 /// stocks salts.
 pub(crate) async fn fixture() -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
+    fixture_with(StaticData::default(), None).await
+}
+
+/// [`fixture`] with the server's static data set to `static_data` (the store
+/// tests load the shipped catalogue).
+pub(crate) async fn fixture_with(
+    static_data: StaticData,
+    game_data: Option<blades_lib::game_data::GameData>,
+) -> Option<(Arc<ServerGlobal>, AsyncPgConnection)> {
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("SKIP: TEST_DATABASE_URL unset — supporter agents NOT verified");
         return None;
     };
-    let g = globals().await?;
+    let g = globals(static_data, game_data).await?;
     let mut conn = AsyncPgConnection::establish(&url)
         .await
         .expect("TEST_DATABASE_URL is set but unreachable");
