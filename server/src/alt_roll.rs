@@ -91,6 +91,25 @@ const ROLL_ALT_SQL: &str = "\
 /// In a savepoint: a database without `character_versions` (or any other read
 /// failure) rolls as the original did rather than aborting the purchase.
 pub async fn for_character(conn: &mut AsyncPgConnection, character_id: Uuid) -> Option<Uuid> {
+    for_row(conn, character_id, None).await
+}
+
+/// [`for_character`] for a parked alt of the row: `alt` stands in for the
+/// row's live alt, so a purchase made on the parked alt (the supporter agents)
+/// rolls as that alt would after a switch to it.
+pub async fn for_parked(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+    alt: Uuid,
+) -> Option<Uuid> {
+    for_row(conn, character_id, Some(alt)).await
+}
+
+async fn for_row(
+    conn: &mut AsyncPgConnection,
+    character_id: Uuid,
+    parked: Option<Uuid>,
+) -> Option<Uuid> {
     let row = conn
         .transaction::<_, diesel::result::Error, _>(|c| {
             async move {
@@ -106,7 +125,7 @@ pub async fn for_character(conn: &mut AsyncPgConnection, character_id: Uuid) -> 
         Ok(rows) => rows
             .into_iter()
             .next()
-            .and_then(|r| roll_alt(character_id, r.live, r.original)),
+            .and_then(|r| roll_alt(character_id, parked.or(r.live), r.original)),
         Err(e) => {
             log::warn!(
                 "[alt-roll] could not read character {character_id}'s alt ({e}); rolling as the original"

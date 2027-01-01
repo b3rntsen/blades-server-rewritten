@@ -244,7 +244,7 @@ fn shift_entry_in_place(e: &mut Value, shift: i64) {
 const CALENDAR_END: i64 = 1_782_921_600;
 const CALENDAR_START: i64 = CALENDAR_END - REPLAY_PERIOD;
 
-fn window_of(e: &Value) -> Option<(i64, i64)> {
+pub(crate) fn window_of(e: &Value) -> Option<(i64, i64)> {
     Some((
         e.get("activeStartDate")?.as_i64()?,
         e.get("activeEndDate")?.as_i64()?,
@@ -778,14 +778,13 @@ pub(crate) fn offer_level_gate(product: &str) -> (u64, u64) {
 }
 
 /// Whether the client lists an offer with `gate` to a character of `level`.
-#[cfg(test)]
 pub(crate) fn level_gate_admits(gate: (u64, u64), level: u64) -> bool {
     gate == (0, 0) || (gate.0 <= level && level <= gate.1)
 }
 
 /// Group key that interleaves categories across the days: `Weapon`, `Armor`,
 /// `Jewelry`, ... and every `SigilShop_Divine*` item as one `Divine` group.
-fn sigil_category(editor_name: &str) -> &str {
+pub(crate) fn sigil_category(editor_name: &str) -> &str {
     let rest = editor_name
         .strip_prefix("SigilShop_")
         .unwrap_or(editor_name);
@@ -1395,16 +1394,36 @@ fn apply_authored(catalog: Value, authored: &Value) -> Value {
 /// Bethesda's captured promotions legitimate without turning their price into
 /// a permanent discount for an always-available product. If neither source can
 /// name a price, the purchase fails closed.
+#[cfg(test)]
 fn authoritative_prices(
     static_data: &blades_lib::static_data::StaticData,
     product_id: Uuid,
     now: i64,
 ) -> Option<Vec<Price>> {
-    let current = current_catalog(static_data, now);
-    let override_entry = current
+    authoritative_prices_in(
+        static_data,
+        &current_catalog(static_data, now),
+        product_id,
+        now,
+    )
+}
+
+/// The catalogue's entry for `product_id`, live or not.
+fn catalog_entry(catalog: &Value, product_id: Uuid) -> Option<&Value> {
+    catalog
         .get("globalShopOverrides")
         .and_then(Value::as_object)
-        .and_then(|m| m.get(&product_id.to_string()));
+        .and_then(|m| m.get(&product_id.to_string()))
+}
+
+/// [`authoritative_prices`] read from a catalogue the caller already built.
+pub(crate) fn authoritative_prices_in(
+    static_data: &blades_lib::static_data::StaticData,
+    catalog: &Value,
+    product_id: Uuid,
+    now: i64,
+) -> Option<Vec<Price>> {
+    let override_entry = catalog_entry(catalog, product_id);
     if let Some(entry) = override_entry {
         let active = entry
             .get("isActive")
@@ -1432,8 +1451,25 @@ fn authoritative_prices(
     static_data.global_shop_prices.get(&product_id).cloned()
 }
 
+#[cfg(test)]
 fn validate_purchase_prices(
     static_data: &blades_lib::static_data::StaticData,
+    product_id: Uuid,
+    requested: &[Price],
+    now: i64,
+) -> Result<(), PurchaseError> {
+    validate_purchase_prices_in(
+        static_data,
+        &current_catalog(static_data, now),
+        product_id,
+        requested,
+        now,
+    )
+}
+
+fn validate_purchase_prices_in(
+    static_data: &blades_lib::static_data::StaticData,
+    catalog: &Value,
     product_id: Uuid,
     requested: &[Price],
     now: i64,
@@ -1442,7 +1478,7 @@ fn validate_purchase_prices(
         return global_shop::sanitize_free_prices(requested);
     }
     global_shop::sanitize_prices(requested)?;
-    match authoritative_prices(static_data, product_id, now) {
+    match authoritative_prices_in(static_data, catalog, product_id, now) {
         Some(expected) if expected == requested => Ok(()),
         _ => Err(PurchaseError::InvalidPrice),
     }
@@ -2306,16 +2342,17 @@ fn captured_grant_for_product(
 /// counter would cap the product for ever after the first window, which is the
 /// exact bug just fixed for event tiers. Doing them properly needs a per-window
 /// counter we do not store, so they are left alone rather than half-enforced.
+#[cfg(test)]
 fn lifetime_purchase_cap(
     static_data: &blades_lib::static_data::StaticData,
     product_id: Uuid,
     now: i64,
 ) -> Option<u64> {
-    let current = current_catalog(static_data, now);
-    let n = current
-        .get("globalShopOverrides")
-        .and_then(Value::as_object)?
-        .get(&product_id.to_string())?
+    lifetime_purchase_cap_in(&current_catalog(static_data, now), product_id)
+}
+
+fn lifetime_purchase_cap_in(catalog: &Value, product_id: Uuid) -> Option<u64> {
+    let n = catalog_entry(catalog, product_id)?
         .get("maxPurchases")
         .and_then(Value::as_u64)?;
     (n > 0).then_some(n)
@@ -2337,16 +2374,17 @@ fn lifetime_purchase_cap(
 /// permanently.
 ///
 /// `None` when the offer has no windowed limit, or the limit is 0 (unlimited).
+#[cfg(test)]
 fn window_purchase_cap(
     static_data: &blades_lib::static_data::StaticData,
     product_id: Uuid,
     now: i64,
 ) -> Option<(String, u64)> {
-    let current = current_catalog(static_data, now);
-    let limits = current
-        .get("globalShopOverrides")?
-        .as_object()?
-        .get(&product_id.to_string())?
+    window_purchase_cap_in(&current_catalog(static_data, now), product_id)
+}
+
+fn window_purchase_cap_in(catalog: &Value, product_id: Uuid) -> Option<(String, u64)> {
+    let limits = catalog_entry(catalog, product_id)?
         .get("maxPurchaseLimits")?
         .as_array()?;
     for lim in limits {
@@ -2367,17 +2405,18 @@ fn window_purchase_cap(
     None
 }
 
+#[cfg(test)]
 fn current_product_purchase_tracking_ids(
     static_data: &blades_lib::static_data::StaticData,
     product_id: Uuid,
     now: i64,
 ) -> Vec<String> {
+    product_purchase_tracking_ids_in(&current_catalog(static_data, now), product_id)
+}
+
+fn product_purchase_tracking_ids_in(catalog: &Value, product_id: Uuid) -> Vec<String> {
     let product = product_id.to_string();
-    let current = current_catalog(static_data, now);
-    let Some(limits) = current
-        .get("globalShopOverrides")
-        .and_then(Value::as_object)
-        .and_then(|m| m.get(&product))
+    let Some(limits) = catalog_entry(catalog, product_id)
         .and_then(|e| e.get("maxPurchaseLimits"))
         .and_then(Value::as_array)
     else {
@@ -2445,8 +2484,251 @@ fn record_purchase(
     }
 }
 
+/// Everything one purchase of a product needs from the catalogue, read once: the
+/// validated price, whether it is a rolled store chest, its caps and the tracking
+/// ids it counts under.
+///
+/// Shared by the game's own route ([`purchase_global_shop`]) and the supporter
+/// agents' store (`supporter_agents::store`, board 45), so an agent's purchase
+/// is priced, capped and counted exactly as the player's own would be.
+pub(crate) struct PurchaseTerms {
+    pub product_id: Uuid,
+    pub prices: Vec<Price>,
+    randomised: bool,
+    lifetime_cap: Option<u64>,
+    window_cap: Option<(String, u64)>,
+    tracking_ids: Vec<String>,
+}
+
+impl PurchaseTerms {
+    /// The tightest cap on this offer (lifetime or this window), `None` when
+    /// it is uncapped.
+    pub(crate) fn limit(&self) -> Option<u64> {
+        let window = self.window_cap.as_ref().map(|(_, cap)| *cap);
+        match (self.lifetime_cap, window) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Purchases `state` may still make before a cap refuses the next one
+    /// (the same counters [`purchase_cap_reached`] reads); `None` = uncapped.
+    pub(crate) fn remaining(&self, state: &blades_lib::server_state::ServerState) -> Option<u64> {
+        let lifetime = self.lifetime_cap.map(|cap| {
+            cap.saturating_sub(
+                state
+                    .global_shop_purchases
+                    .get(&self.product_id)
+                    .copied()
+                    .unwrap_or(0),
+            )
+        });
+        let window = self.window_cap.as_ref().map(|(key, cap)| {
+            cap.saturating_sub(
+                state
+                    .global_shop_window_purchases
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0),
+            )
+        });
+        match (lifetime, window) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Check a purchase of `product_id` at `requested` against `catalog` (from
+/// [`current_catalog`] at `now`) and read its caps: the price must be the
+/// catalogue's own, and an offer taken off sale (#966) is refused.
+pub(crate) fn purchase_terms(
+    static_data: &blades_lib::static_data::StaticData,
+    catalog: &Value,
+    product_id: Uuid,
+    requested: &[Price],
+    now: i64,
+) -> Result<PurchaseTerms, PurchaseError> {
+    validate_purchase_prices_in(static_data, catalog, product_id, requested, now)?;
+    // #966: an offer taken off sale is refused even if a client still shows it
+    // (a stale store page), with the refusal shape the client handles.
+    if crate::removed_from_shop::global_product_is_removed(static_data, &product_id) {
+        log::info!("[shop] refusing product {product_id}: it sells an item taken off sale (#966)");
+        return Err(PurchaseError::InvalidPrice);
+    }
+    Ok(PurchaseTerms {
+        product_id,
+        prices: requested.to_vec(),
+        randomised: blades_lib::features::store_bundles::is_randomised_bundle(&product_id),
+        lifetime_cap: lifetime_purchase_cap_in(catalog, product_id),
+        window_cap: window_purchase_cap_in(catalog, product_id),
+        tracking_ids: product_purchase_tracking_ids_in(catalog, product_id),
+    })
+}
+
+/// The parts of a character row one purchase changes.
+pub(crate) struct Buyer<'a> {
+    pub character_id: Uuid,
+    pub character: &'a mut blades_lib::user_data::CompleteCharacter,
+    pub wallet: &'a mut CompleteWallet,
+    pub inventory: &'a mut blades_lib::user_data::CompleteInventory,
+    pub town: &'a mut Option<crate::json_db::JsonDbWrapper<Value>>,
+    pub server_state: &'a mut blades_lib::server_state::ServerState,
+}
+
+/// One purchase on a row the caller has locked: refuse at a cap, resolve the
+/// reward, charge the price, grant it, pay the town and count the purchase.
+/// Returns the reward and the town when the reward paid it prestige. Nothing
+/// is changed when it fails. `roll_alt` is [`crate::alt_roll`]'s alt for this
+/// character, read after the row lock.
+pub(crate) fn apply_purchase(
+    globals: &ServerGlobal,
+    terms: &PurchaseTerms,
+    roll_alt: Option<Uuid>,
+    buyer: Buyer<'_>,
+    tracker: &mut InventoryChangeTracker,
+) -> Result<(RewardGrant, Option<Value>), BladeApiError> {
+    let Buyer {
+        character_id,
+        character,
+        wallet,
+        inventory,
+        town,
+        server_state,
+    } = buyer;
+    let product_id = terms.product_id;
+    // Checked BEFORE the wallet is touched, so a refused purchase costs
+    // nothing.
+    if let Some((scope, used, cap)) = purchase_cap_reached(
+        server_state,
+        product_id,
+        terms.lifetime_cap,
+        terms.window_cap.as_ref(),
+    ) {
+        log::info!(
+            "[shop] character {character_id} is at the {scope} cap for product \
+             {product_id} ({used}/{cap}) — refusing"
+        );
+        return Err(map_purchase_err(PurchaseError::InvalidPrice));
+    }
+
+    let bought_before = server_state
+        .global_shop_purchases
+        .get(&product_id)
+        .copied()
+        .unwrap_or(0);
+
+    let roll_nonce = purchase_roll_nonce(bought_before, character_id, roll_alt);
+    let reward = if terms.randomised {
+        RewardGrant::default()
+    } else {
+        purchase_reward(
+            &globals.static_data,
+            &globals.repair_data,
+            &globals.game_data.items_template,
+            product_id,
+            roll_nonce,
+        )
+        .ok_or_else(|| {
+            log::warn!(
+                "[shop] character {character_id} tried to buy product {product_id} which has no \
+                 deliverable reward (#167); refusing with the price-mismatch shape \
+                 rather than a 404, which would brick the client",
+            );
+            map_purchase_err(PurchaseError::InvalidPrice)
+        })?
+    };
+
+    // Charge the (validated) price after proving the reward is deliverable.
+    wallet
+        .try_pay(&terms.prices)
+        .map_err(BladeApiError::from_economy)?;
+
+    // MINT A FRESH INSTANCE ID PER PURCHASE.
+    //
+    // The grants are capture-derived, so each one carries the item instance
+    // uuid from the ORIGINAL retail purchase it was mined from — 97 distinct
+    // frozen ids across the 85 grants that award items, not one of them null.
+    // `apply_reward` inserts into `backpack.items` keyed by that id, so
+    // buying the same product twice overwrites the first copy: the player
+    // pays twice and owns one. It also hands every player on the server the
+    // same instance id for that product, and the arena ships instance ids to
+    // the opponent's client in the op54 profile.
+    //
+    // `quest.rs` already mints per grant (`id: Uuid::new_v4()`); the shop
+    // path never did.
+    let reward = {
+        let mut r = reward;
+        for item in &mut r.items {
+            item.id = uuid::Uuid::new_v4();
+        }
+        r
+    };
+
+    // FOUR products are randomised bundles, and for them the recorded grant
+    // above is the wrong answer entirely: it is one retail purchase, cloned
+    // for every player and every buy, so the store hands out the same gold
+    // and the same two items for ever (#170). Retail re-rolled — 4,697 buys
+    // of the biggest bundle produced 4,697 distinct rewards — and the payout
+    // scales with the buyer's level, from a median 9,735 gold at levels 1-5
+    // to 60,315 at 54-89.
+    //
+    // Rolled HERE rather than beside the recorded grant because only inside
+    // the transaction do we know who is buying and how many times they have
+    // bought before. The purchase count is the nonce, so buying the same
+    // bundle twice in a row cannot return the same thing. The character id
+    // is folded in so two players at the same level do not walk the same
+    // sequence of chests. The held templates are what keep an artifact the
+    // buyer already owns from being handed out again (#310). The Epic
+    // Chest is a tier-4 (Elder) chest, so from level 45 it pays retail's
+    // high-level Elder gold and stackables like a treasury one (#378), and
+    // the Golden Chest is a Gold chest, so from 49 it is a level-100
+    // treasury Gold chest (#421).
+    let reward = {
+        // From level 45 the level-100 buyer's chest (#398, #432); a chest's soul
+        // gems at 45-100 by the owner's rule (#421, #429).
+        blades_lib::features::store_bundles::roll_store_chest(
+            &product_id,
+            u64::from(character.level),
+            roll_nonce,
+            &blades_lib::economy::held_item_templates(inventory, server_state),
+            Some(&globals.static_data.chest_loots),
+        )
+        .unwrap_or(reward)
+    };
+
+    apply_reward(&reward, wallet, inventory, character, tracker);
+    if !reward.stackable_items.is_empty() || !reward.items.is_empty() {
+        inventory.backpack_version += 1;
+    }
+    // Chest products (e.g. the `1275d959…` chest bucket) grant a treasury chest;
+    // `apply_reward` doesn't handle chests (they land in the treasury, not the
+    // backpack), so grant each one here — mirrors quest.rs / daily_reward.rs. A
+    // chest product with NO grants entry 404'd → the client prompted to reconnect
+    // to Bethesda; a chest reward that never lands would be a silent no-op.
+    if !reward.chests.is_empty() {
+        for chest in &reward.chests {
+            blades_lib::economy::grant_chest(inventory, chest.tier, chest.level, tracker);
+        }
+        inventory.treasury_version += 1;
+    }
+    // TOWN PRESTIGE (#353). `apply_reward` has no town to pay `townXp`
+    // into, so it was sent to the client and dropped: a decoration bought
+    // here never counted. Retail paid it with the purchase — 11 of 11
+    // measurable store purchases moved the town's experiencePoints by
+    // exactly the reward's townXp (Fighters' Trophy +80 among them).
+    //
+    // Paid BEFORE this purchase is counted below: taking the town runs the
+    // one-time backfill over `globalShopPurchases`, which must not yet
+    // include the purchase being paid here.
+    let town = crate::town::credit_town_xp(town, server_state, character, globals, reward.town_xp)?;
+    record_purchase(server_state, product_id, terms.tracking_ids.clone());
+    Ok((reward, town))
+}
+
 /// `POST /…/globalshops/current/purchase` — buy a global-shop product: validate the
-/// client price, debit it, grant the product, bump the purchase count.
+/// client price, debit it, grant the product, bump the purchase count
+/// ([`purchase_terms`], [`apply_purchase`]).
 #[post(
     "/blades.bgs.services/api/game/v1/public/characters/{character_id}/globalshops/current/purchase"
 )]
@@ -2476,8 +2758,6 @@ pub async fn purchase_global_shop(
     // store chests at full price had either an invented grant — one treasury
     // chest, which froze the client's store opening sequence and paid a single
     // fixed tier-5 bundle (#215/#216) — or none at all, which refused the sale.
-    let randomised =
-        blades_lib::features::store_bundles::is_randomised_bundle(&body.global_shop_product_id);
     // The store has free offers — retail's daily giveaway — and the client sends
     // `quantity: 0` for them. `sanitize_prices` rejects a zero quantity, so every
     // attempt to claim one 400'd (report #58's reporter hit it; the corpus shows
@@ -2491,34 +2771,18 @@ pub async fn purchase_global_shop(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    validate_purchase_prices(
+    let catalog = current_catalog(&app_state.static_data, now);
+    let terms = purchase_terms(
         &app_state.static_data,
+        &catalog,
         body.global_shop_product_id,
         &body.expected_prices,
         now,
     )
     .map_err(map_purchase_err)?;
-    // #966: an offer taken off sale is refused even if a client still shows it
-    // (a stale store page), with the refusal shape the client handles.
-    if crate::removed_from_shop::global_product_is_removed(
-        &app_state.static_data,
-        &body.global_shop_product_id,
-    ) {
-        log::info!(
-            "[shop] refusing product {}: it sells an item taken off sale (#966)",
-            body.global_shop_product_id
-        );
-        return Err(map_purchase_err(PurchaseError::InvalidPrice));
-    }
 
-    let product_id = body.global_shop_product_id;
-    let prices = body.expected_prices;
     // Resolved here, not inside the transaction: the closure takes `app_state`.
     let globals = app_state.get_ref().clone();
-    let lifetime_cap = lifetime_purchase_cap(&app_state.static_data, product_id, now);
-    let window_cap = window_purchase_cap(&app_state.static_data, product_id, now);
-    let product_tracking_ids =
-        current_product_purchase_tracking_ids(&app_state.static_data, product_id, now);
     let visible_tracking_ids = current_purchase_tracking_ids(&app_state.static_data, now);
     let lifetime_tracking_ids = current_lifetime_purchase_tracking_ids(&app_state.static_data, now);
     let mut conn = app_state.db_pool.get().await.unwrap();
@@ -2539,157 +2803,24 @@ pub async fn purchase_global_shop(
                     .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, 20000, 2))?
             };
 
-            // Checked BEFORE the wallet is touched, so a refused purchase costs
-            // nothing.
-            if let Some((scope, used, cap)) = purchase_cap_reached(
-                &entry.server_state.0,
-                product_id,
-                lifetime_cap,
-                window_cap.as_ref(),
-            ) {
-                log::info!(
-                    "[shop] character {character_id} is at the {scope} cap for product \
-                     {product_id} ({used}/{cap}) — refusing"
-                );
-                return Err(map_purchase_err(PurchaseError::InvalidPrice));
-            }
-
-            let bought_before = entry
-                .server_state
-                .0
-                .global_shop_purchases
-                .get(&product_id)
-                .copied()
-                .unwrap_or(0);
-
             // Read after the row lock above, so a switch cannot land between it
             // and the roll.
             let roll_alt = crate::alt_roll::for_character(&mut conn, character_id).await;
-            let roll_nonce = purchase_roll_nonce(bought_before, character_id, roll_alt);
-            let reward = if randomised {
-                RewardGrant::default()
-            } else {
-                purchase_reward(
-                    &globals.static_data,
-                    &globals.repair_data,
-                    &globals.game_data.items_template,
-                    product_id,
-                    roll_nonce,
-                )
-                .ok_or_else(|| {
-                    log::warn!(
-                        "[shop] character {character_id} tried to buy product {product_id} which has no \
-                         deliverable reward (#167); refusing with the price-mismatch shape \
-                         rather than a 404, which would brick the client",
-                    );
-                    map_purchase_err(PurchaseError::InvalidPrice)
-                })?
-            };
-
-            // Charge the (validated) price after proving the reward is deliverable.
-            entry
-                .wallet
-                .0
-                .try_pay(&prices)
-                .map_err(BladeApiError::from_economy)?;
-
-            // MINT A FRESH INSTANCE ID PER PURCHASE.
-            //
-            // The grants are capture-derived, so each one carries the item instance
-            // uuid from the ORIGINAL retail purchase it was mined from — 97 distinct
-            // frozen ids across the 85 grants that award items, not one of them null.
-            // `apply_reward` inserts into `backpack.items` keyed by that id, so
-            // buying the same product twice overwrites the first copy: the player
-            // pays twice and owns one. It also hands every player on the server the
-            // same instance id for that product, and the arena ships instance ids to
-            // the opponent's client in the op54 profile.
-            //
-            // `quest.rs` already mints per grant (`id: Uuid::new_v4()`); the shop
-            // path never did.
-            let reward = {
-                let mut r = reward;
-                for item in &mut r.items {
-                    item.id = uuid::Uuid::new_v4();
-                }
-                r
-            };
-
-            // FOUR products are randomised bundles, and for them the recorded grant
-            // above is the wrong answer entirely: it is one retail purchase, cloned
-            // for every player and every buy, so the store hands out the same gold
-            // and the same two items for ever (#170). Retail re-rolled — 4,697 buys
-            // of the biggest bundle produced 4,697 distinct rewards — and the payout
-            // scales with the buyer's level, from a median 9,735 gold at levels 1-5
-            // to 60,315 at 54-89.
-            //
-            // Rolled HERE rather than beside the recorded grant because only inside
-            // the transaction do we know who is buying and how many times they have
-            // bought before. The purchase count is the nonce, so buying the same
-            // bundle twice in a row cannot return the same thing. The character id
-            // is folded in so two players at the same level do not walk the same
-            // sequence of chests. The held templates are what keep an artifact the
-            // buyer already owns from being handed out again (#310). The Epic
-            // Chest is a tier-4 (Elder) chest, so from level 45 it pays retail's
-            // high-level Elder gold and stackables like a treasury one (#378), and
-            // the Golden Chest is a Gold chest, so from 49 it is a level-100
-            // treasury Gold chest (#421).
-            let reward = {
-                // From level 45 the level-100 buyer's chest (#398, #432); a chest's soul
-                // gems at 45-100 by the owner's rule (#421, #429).
-                blades_lib::features::store_bundles::roll_store_chest(
-                    &product_id,
-                    u64::from(entry.character.0.level),
-                    roll_nonce,
-                    &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
-                    Some(&globals.static_data.chest_loots),
-                )
-                .unwrap_or(reward)
-            };
-
             let mut tracker = InventoryChangeTracker::default();
-            apply_reward(
-                &reward,
-                &mut entry.wallet.0,
-                &mut entry.inventory.0,
-                &mut entry.character.0,
-                &mut tracker,
-            );
-            if !reward.stackable_items.is_empty() || !reward.items.is_empty() {
-                entry.inventory.0.backpack_version += 1;
-            }
-            // Chest products (e.g. the `1275d959…` chest bucket) grant a treasury chest;
-            // `apply_reward` doesn't handle chests (they land in the treasury, not the
-            // backpack), so grant each one here — mirrors quest.rs / daily_reward.rs. A
-            // chest product with NO grants entry 404'd → the client prompted to reconnect
-            // to Bethesda; a chest reward that never lands would be a silent no-op.
-            if !reward.chests.is_empty() {
-                for chest in &reward.chests {
-                    blades_lib::economy::grant_chest(
-                        &mut entry.inventory.0,
-                        chest.tier,
-                        chest.level,
-                        &mut tracker,
-                    );
-                }
-                entry.inventory.0.treasury_version += 1;
-            }
-            // TOWN PRESTIGE (#353). `apply_reward` has no town to pay `townXp`
-            // into, so it was sent to the client and dropped: a decoration bought
-            // here never counted. Retail paid it with the purchase — 11 of 11
-            // measurable store purchases moved the town's experiencePoints by
-            // exactly the reward's townXp (Fighters' Trophy +80 among them).
-            //
-            // Paid BEFORE this purchase is counted below: taking the town runs the
-            // one-time backfill over `globalShopPurchases`, which must not yet
-            // include the purchase being paid here.
-            let town = crate::town::credit_town_xp(
-                &mut entry.town,
-                &mut entry.server_state.0,
-                &mut entry.character.0,
+            let (reward, town) = apply_purchase(
                 &globals,
-                reward.town_xp,
+                &terms,
+                roll_alt,
+                Buyer {
+                    character_id,
+                    character: &mut entry.character.0,
+                    wallet: &mut entry.wallet.0,
+                    inventory: &mut entry.inventory.0,
+                    town: &mut entry.town,
+                    server_state: &mut entry.server_state.0,
+                },
+                &mut tracker,
             )?;
-            record_purchase(&mut entry.server_state.0, product_id, product_tracking_ids);
 
             let inventory = entry.inventory.0.generate_client_update(&tracker);
             let wallet = entry.wallet.0.clone();
@@ -5329,12 +5460,14 @@ mod report353_store_prestige {
     #[test]
     fn the_purchase_pays_the_town_before_counting_itself() {
         let src = include_str!("global_shop.rs");
+        let start = src.find("pub(crate) fn apply_purchase(").unwrap();
+        let core = &src[start..start + src[start..].find("\n}\n").unwrap()];
         let start = src.find("pub async fn purchase_global_shop(").unwrap();
         let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
-        let credit = body
+        let credit = core
             .find("crate::town::credit_town_xp(")
             .expect("the purchase pays the town");
-        let count = body.find("record_purchase(").expect("counted");
+        let count = core.find("record_purchase(").expect("counted");
         assert!(
             credit < count,
             "pay the town first, then count the purchase"
@@ -6038,10 +6171,10 @@ mod report_387_legendary_chest_sequence {
     #[test]
     fn the_roll_nonce_counts_every_purchase_ever_made() {
         let src = include_str!("global_shop.rs");
-        let start = src.find("pub async fn purchase_global_shop(").unwrap();
+        let start = src.find("pub(crate) fn apply_purchase(").unwrap();
         let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
         let bought = body
-            .find("let bought_before = entry")
+            .find("let bought_before = server_state")
             .expect("the count is read");
         let read = &body[bought..bought + body[bought..].find(';').unwrap()];
         assert!(
@@ -6166,7 +6299,13 @@ mod report_387_alts_roll_their_own {
             .find("crate::alt_roll::for_character(&mut conn, character_id)")
             .expect("the alt is read");
         assert!(lock < read, "the alt is read after the row lock");
-        assert!(body.contains("purchase_roll_nonce(bought_before, character_id, roll_alt)"));
+        let apply = body
+            .find("apply_purchase(")
+            .expect("the purchase is applied");
+        assert!(read < apply, "the alt is read before the purchase rolls");
+        let start = src.find("pub(crate) fn apply_purchase(").unwrap();
+        let core = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        assert!(core.contains("purchase_roll_nonce(bought_before, character_id, roll_alt)"));
     }
 }
 

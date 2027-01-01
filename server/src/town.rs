@@ -7080,7 +7080,7 @@ mod report353_decoration_prestige {
         for (src, f) in [
             (
                 include_str!("global_shop.rs"),
-                "pub async fn purchase_global_shop(",
+                "pub(crate) fn apply_purchase(",
             ),
             (include_str!("shop.rs"), "pub async fn buy_from_shop("),
             (
