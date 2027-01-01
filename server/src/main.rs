@@ -671,6 +671,9 @@ async fn main() -> Result<()> {
             // so it reads the nine weapons' durability from here, not the AppState.
             arena::arena_fight_gift::install_durability(&repair_data);
             arena::ranking::spawn_h2h_reconcile_task(db_pool.clone());
+            // Board 23: close the season at 00:00 UTC on the 1st and open the next
+            // month's. `ARENA_SEASON_AUTO_ROLLOVER=0` turns it off.
+            arena::season_rollover::spawn_season_rollover_task(db_pool.clone());
             // Finalise each Free for All and mint its held prizes (#731).
             arena::arena_event_prizes::spawn_tick_task(db_pool.clone());
 

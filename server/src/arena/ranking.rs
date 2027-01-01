@@ -674,6 +674,17 @@ pub async fn load(pool: &DbPool) -> LoadedRankingConfig {
     loaded
 }
 
+/// The live ranking config, uncached, and an ERROR if it cannot be read or does
+/// not validate — unlike [`load`], which falls back to the defaults. For the
+/// season close: paying awards by a silently defaulted `min_games_listed` would
+/// pay the wrong players. No row at all is not an error (the defaults ARE the
+/// config then, as everywhere else).
+pub async fn load_strict(pool: &DbPool) -> Result<LoadedRankingConfig, anyhow::Error> {
+    Ok(load_uncached(pool)
+        .await?
+        .unwrap_or_else(LoadedRankingConfig::defaults))
+}
+
 async fn load_uncached(pool: &DbPool) -> Result<Option<LoadedRankingConfig>, anyhow::Error> {
     let mut conn = pool.get().await?;
     let row: Option<ConfigRow> = diesel::sql_query(
