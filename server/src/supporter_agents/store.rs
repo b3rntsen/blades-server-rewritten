@@ -24,14 +24,19 @@
 //!   ([`SIGIL_MATERIAL_GROUPS`]); gear, jewellery, the Ultimate highlights and
 //!   the gold bundles are not materials.
 //!
-//! Store purchases are not undoable (the game has no refund for them either),
-//! so they are not filed as an agent action; the page confirms first.
+//! Store purchases are not undoable (the game has no refund for them either):
+//! each request is only remembered in the agents' history
+//! ([`SupporterAgentsState::remember`]), so a retried request replays instead
+//! of buying twice, and the undoable action stays what it was. The page
+//! confirms first.
+//!
+//! [`SupporterAgentsState::remember`]: blades_lib::features::supporter_agents::SupporterAgentsState::remember
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use actix_web::{HttpRequest, HttpResponse, get, post, web};
 use blades_lib::economy::{GEMS, Price, SIGIL};
-use blades_lib::features::supporter_agents::Mismatch;
+use blades_lib::features::supporter_agents::{AgentActionKind, AgentActionSummary, Mismatch};
 use blades_lib::static_data::{OfferContents, StaticData};
 use blades_lib::user_data::InventoryChangeTracker;
 use diesel_async::{AsyncPgConnection, scoped_futures::ScopedFutureExt};
@@ -317,6 +322,9 @@ pub struct StoreBuyLine {
     pub quantity: u64,
     /// The price per purchase the player was shown.
     pub unit_price: u64,
+    /// The currency it was shown in; checked when given.
+    #[serde(default)]
+    pub currency_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -326,6 +334,8 @@ pub struct StoreBuyRequest {
     pub character_id: Uuid,
     #[serde(default)]
     pub alt_uuid: Option<Uuid>,
+    /// Idempotency: a request already applied replays instead of buying again.
+    pub request_id: Uuid,
     pub lines: Vec<StoreBuyLine>,
 }
 
@@ -343,6 +353,11 @@ pub struct StoreBought {
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreBuyResponse {
+    /// The request was already applied; nothing was bought this time and
+    /// `lines` is empty.
+    pub replayed: bool,
+    /// Purchases made (by the first application, when replayed).
+    pub purchases: u64,
     pub lines: Vec<StoreBought>,
     /// Currency id -> amount paid.
     pub spent: BTreeMap<Uuid, u64>,
@@ -389,6 +404,17 @@ pub(crate) async fn store_buy_core(
         true,
     )
     .await?;
+    if let Some(done) = entry.server_state.0.supporter_agents.replay(req.request_id) {
+        return Ok(StoreBuyResponse {
+            replayed: true,
+            purchases: done.items,
+            lines: Vec::new(),
+            spent: BTreeMap::new(),
+            received: BTreeMap::new(),
+            gems: entry.wallet.0.balance(GEMS),
+            sigils: entry.wallet.0.balance(SIGIL),
+        });
+    }
     let level = u64::from(entry.character.0.level);
     let mut listed: HashMap<Uuid, Listed<'_>> = listed_offers(&globals.static_data, now, level)
         .into_iter()
@@ -402,7 +428,9 @@ pub(crate) async fn store_buy_core(
                 json!({"reason": "notOnSale", "productId": l.product_id}),
             ));
         };
-        if offer.price.quantity != l.unit_price {
+        if offer.price.quantity != l.unit_price
+            || l.currency_id.is_some_and(|c| c != offer.price.currency_id)
+        {
             return Err(AgentError::Refused(json!({
                 "reason": "priceChanged", "productId": l.product_id, "price": offer.price.quantity
             })));
@@ -483,14 +511,33 @@ pub(crate) async fn store_buy_core(
         }
     }
     let (gems, sigils) = (entry.wallet.0.balance(GEMS), entry.wallet.0.balance(SIGIL));
+    let purchases: u64 = lines.iter().map(|l| l.bought).sum();
+    entry
+        .server_state
+        .0
+        .supporter_agents
+        .remember(AgentActionSummary {
+            id: Uuid::new_v4(),
+            request_id: req.request_id,
+            kind: AgentActionKind::ShopBuy,
+            at_ms: now * 1000,
+            items: purchases,
+            stackable_units: 0,
+            gold_received: 0,
+            gold_spent: 0,
+            units_received: received.values().sum(),
+            undone: false,
+        });
     log::info!(
         "[supporter-agents] character {} bought {} store offers ({:?} spent)",
         entry.id,
-        lines.iter().map(|l| l.bought).sum::<u64>(),
+        purchases,
         spent
     );
     write_for(conn, entry, home).await?;
     Ok(StoreBuyResponse {
+        replayed: false,
+        purchases,
         lines,
         spent,
         received,
@@ -751,12 +798,14 @@ mod tests {
             user_id: USER,
             character_id: CHAR,
             alt_uuid: None,
+            request_id: Uuid::new_v4(),
             lines,
         };
         let line = |product_id, quantity, unit_price| StoreBuyLine {
             product_id,
             quantity,
             unit_price,
+            currency_id: None,
         };
 
         // A price the player was not shown: refused, nothing bought.
@@ -768,14 +817,18 @@ mod tests {
         assert!(store_buy_core(&mut conn, &g, &other, now).await.is_err());
         assert_eq!(row(&mut conn, USER, CHAR).await.wallet.0.balance(GEMS), 100);
 
-        let r = store_buy_core(
-            &mut conn,
-            &g,
-            &req(vec![line(pack, cap + 2, 1), line(sigil, 3, 1)]),
-            now,
-        )
-        .await
-        .expect("bought");
+        // Shown in Sigils, sold for Gems: refused.
+        let mut wrong = line(pack, 1, 1);
+        wrong.currency_id = Some(SIGIL);
+        let r = store_buy_core(&mut conn, &g, &req(vec![wrong]), now).await;
+        assert!(matches!(r, Err(AgentError::Refused(ref v)) if v["reason"] == "priceChanged"));
+
+        let first = req(vec![line(pack, cap + 2, 1), line(sigil, 3, 1)]);
+        let r = store_buy_core(&mut conn, &g, &first, now)
+            .await
+            .expect("bought");
+        assert!(!r.replayed);
+        assert_eq!(r.purchases, cap + 3);
         assert_eq!(
             r.lines,
             vec![
@@ -795,6 +848,22 @@ mod tests {
         );
         assert_eq!(r.gems, 100 - cap);
         assert_eq!(r.sigils, 7);
+        // The same request again (a retry after a timeout) buys nothing.
+        let again = store_buy_core(&mut conn, &g, &first, now)
+            .await
+            .expect("replayed");
+        assert!(again.replayed);
+        assert_eq!(again.purchases, cap + 3);
+        assert!(again.lines.is_empty());
+        assert_eq!(again.gems, 100 - cap);
+        // Remembered only: the undoable action is untouched.
+        let st = &row(&mut conn, USER, CHAR)
+            .await
+            .server_state
+            .0
+            .supporter_agents;
+        assert!(st.last_action.is_none());
+        assert_eq!(st.history[0].kind, AgentActionKind::ShopBuy);
         let after = row(&mut conn, USER, CHAR).await;
         assert_eq!(after.wallet.0.balance(GEMS), 100 - cap);
         assert_eq!(
@@ -841,6 +910,7 @@ mod tests {
             product_id: SOME,
             quantity: q,
             unit_price: 1,
+            currency_id: None,
         };
         assert!(check_lines(&[]).is_err());
         assert!(check_lines(&[line(0)]).is_err());

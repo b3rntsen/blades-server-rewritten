@@ -2578,9 +2578,13 @@ pub(crate) struct Buyer<'a> {
 
 /// One purchase on a row the caller has locked: refuse at a cap, resolve the
 /// reward, charge the price, grant it, pay the town and count the purchase.
-/// Returns the reward and the town when the reward paid it prestige. Nothing
-/// is changed when it fails. `roll_alt` is [`crate::alt_roll`]'s alt for this
-/// character, read after the row lock.
+/// Returns the reward and the town when the reward paid it prestige.
+/// `roll_alt` is [`crate::alt_roll`]'s alt for this character, read after the
+/// row lock.
+///
+/// On `Err` the row may already be changed (the town is paid after the price
+/// is charged and the reward granted, and paying it can fail), so the caller
+/// must abort its transaction and never write the row back.
 pub(crate) fn apply_purchase(
     globals: &ServerGlobal,
     terms: &PurchaseTerms,
