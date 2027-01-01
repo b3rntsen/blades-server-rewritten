@@ -14,10 +14,11 @@
 //!
 //! The material follows the calendar month, UTC (owner-approved #391, decision
 //! d23, 2026-10-25): Stalhrim through October 2026 (#539), then Madness, Ancient
-//! Nordic, Chaurus, Dark Seducer, Forsworn, Golden Saint, Nordic Steel and
-//! Stalhrim from November 2026, repeating every eight months ([`MONTHLY_CYCLE`],
-//! [`material_index_for_month`]). Amber is parked (decision d32, #459): its
-//! templates render Dragonbone meshes in the APK.
+//! Nordic, Dark Seducer, Forsworn, Golden Saint and Stalhrim from November 2026,
+//! repeating every six months ([`MONTHLY_CYCLE`], [`material_index_for_month`]).
+//! Nordic Steel is event-only (#857). Amber is parked (decision d32, #459): its
+//! templates render Dragonbone meshes in the APK. Chaurus is parked too
+//! (HauDrauf, board 53, 2027-01-01): its templates render Glass meshes.
 //!
 //! HauDrauf's "zwei garantierte Verzauberungen" is the client's label for Arcane
 //! tier 2 — "guaranteed exactly 2 bonus enchantments when enchanted", the phrase
@@ -616,21 +617,34 @@ pub const DIVINE_STALHRIM_WEAPONS: [GiftWeapon; 9] = MONTHLY_WEAPON_SETS[STALHRI
 /// Index of the Amber set in [`MONTHLY_WEAPON_SETS`].
 pub const AMBER_SET: usize = 0;
 
+/// Index of the Chaurus set in [`MONTHLY_WEAPON_SETS`].
+pub const CHAURUS_SET: usize = 2;
+
 /// Index of the Madness set in [`MONTHLY_WEAPON_SETS`].
 pub const MADNESS_SET: usize = 6;
 
 /// The months' materials, as [`MONTHLY_WEAPON_SETS`] indices in cycle order from
 /// [`MONTHLY_CYCLE_START`] (owner decision d32/#459, 2026-11-10).
 ///
-/// Amber is PARKED: its seven of nine templates point at Dragonbone meshes in the
-/// APK, so a gifted "Amber" weapon looks like Dragonbone. Madness (tier 10, level
-/// 45, its own meshes) takes November 2026 instead; December onward is unchanged.
-/// Amber stays in [`MONTHLY_WEAPON_SETS`], so weapons already gifted remain
-/// recognised gift weapons ([`is_gift_weapon`]).
+/// Amber is PARKED: all nine of its templates share their model pointer
+/// (`WeaponTemplateList._itemUidAssetPointer` in the APK's `common` bundle) with
+/// the Dragonbone weapon of the same type, so a gifted "Amber" weapon looks like
+/// Dragonbone. Madness (tier 10, level 45, its own meshes) takes November 2026
+/// instead.
 ///
-/// REVERT SWITCH: once the app fix ships, put [`AMBER_SET`] back (e.g.
-/// `&[AMBER_SET, 1, 2, 3, 4, 5, MADNESS_SET, 7, STALHRIM_SET]`, the d23 order).
-pub const MONTHLY_CYCLE: &[usize] = &[MADNESS_SET, 1, 2, 3, 4, 5, STALHRIM_SET];
+/// Chaurus is PARKED the same way (HauDrauf, moderator board 53, 2027-01-01): all
+/// nine Divine Chaurus templates share their model pointer with `Chaurus X`,
+/// `Glass X` and `Divine Glass X`, so a gifted Chaurus weapon looks like Glass
+/// ("Vulkanglas"). It paid for the first hours of January 2027; Dark Seducer
+/// takes January instead, and the later months move up one.
+///
+/// Both stay in [`MONTHLY_WEAPON_SETS`], so weapons already gifted remain
+/// recognised gift weapons ([`is_gift_weapon`]). The app data is the cause, so
+/// neither can be fixed on the server.
+///
+/// REVERT SWITCH: once an app fix ships, put [`AMBER_SET`] / [`CHAURUS_SET`] back
+/// (e.g. `&[AMBER_SET, 1, CHAURUS_SET, 3, 4, 5, MADNESS_SET, STALHRIM_SET]`).
+pub const MONTHLY_CYCLE: &[usize] = &[MADNESS_SET, 1, 3, 4, 5, STALHRIM_SET];
 
 /// The first month of the monthly cycle: November 2026 (year, month 1-12).
 /// Every earlier month pays Stalhrim.
@@ -638,8 +652,8 @@ pub const MONTHLY_CYCLE_START: (i32, u32) = (2026, 11);
 
 /// The [`MONTHLY_WEAPON_SETS`] index for a calendar month (`month` 1-12):
 /// Stalhrim up to October 2026, then [`MONTHLY_CYCLE`] from November 2026
-/// (Madness, Ancient Nordic, Chaurus, Dark Seducer, Forsworn, Golden Saint,
-/// Nordic Steel, Stalhrim), repeating.
+/// (Madness, Ancient Nordic, Dark Seducer, Forsworn, Golden Saint, Stalhrim),
+/// repeating.
 pub fn material_index_for_month(year: i32, month: u32) -> usize {
     let at = i64::from(year) * 12 + i64::from(month) - 1;
     let start = i64::from(MONTHLY_CYCLE_START.0) * 12 + i64::from(MONTHLY_CYCLE_START.1) - 1;
@@ -1315,10 +1329,10 @@ mod tests {
         }
     }
 
-    /// #391 (decision d23, amended by d32/#459 and HauDrauf #857): the material
-    /// follows the UTC calendar month. October 2026 and before is Stalhrim;
-    /// November 2026 starts the cycle at Madness, May 2027 ends it at Stalhrim
-    /// (Nordic Steel is event-only), June 2027 wraps.
+    /// #391 (decision d23, amended by d32/#459, HauDrauf #857 and board 53): the
+    /// material follows the UTC calendar month. October 2026 and before is
+    /// Stalhrim; November 2026 starts the cycle at Madness, April 2027 ends it at
+    /// Stalhrim (Nordic Steel is event-only, Chaurus parked), May 2027 wraps.
     #[test]
     fn the_material_follows_the_calendar_month() {
         let name = |y: i32, m: u32| MONTHLY_WEAPON_SETS[material_index_for_month(y, m)].0;
@@ -1328,15 +1342,15 @@ mod tests {
         let cycle = [
             ((2026, 11), "Madness"),
             ((2026, 12), "Ancient Nordic"),
-            ((2027, 1), "Chaurus"),
-            ((2027, 2), "Dark Seducer"),
-            ((2027, 3), "Forsworn"),
-            ((2027, 4), "Golden Saint"),
-            ((2027, 5), "Stalhrim"),
-            ((2027, 6), "Madness"),
-            ((2027, 7), "Ancient Nordic"),
-            ((2027, 12), "Stalhrim"),
-            ((2028, 1), "Madness"),
+            ((2027, 1), "Dark Seducer"),
+            ((2027, 2), "Forsworn"),
+            ((2027, 3), "Golden Saint"),
+            ((2027, 4), "Stalhrim"),
+            ((2027, 5), "Madness"),
+            ((2027, 6), "Ancient Nordic"),
+            ((2027, 7), "Dark Seducer"),
+            ((2027, 12), "Ancient Nordic"),
+            ((2028, 1), "Dark Seducer"),
         ];
         for ((y, m), material) in cycle {
             assert_eq!(name(y, m), material, "{y}-{m:02}");
@@ -1345,7 +1359,7 @@ mod tests {
         assert_eq!(weapon_set_at(month_start(2026, 11) - 1).0, "Stalhrim");
         assert_eq!(weapon_set_at(month_start(2026, 11)).0, "Madness");
         assert_eq!(weapon_set_at(month_start(2027, 1) - 1).0, "Ancient Nordic");
-        assert_eq!(weapon_set_at(month_start(2027, 1)).0, "Chaurus");
+        assert_eq!(weapon_set_at(month_start(2027, 1)).0, "Dark Seducer");
         assert_eq!(weapon_set_at(OCT_2026).0, "Stalhrim");
         assert_eq!(weapon_set_at(0).0, "Stalhrim");
     }
@@ -1395,8 +1409,25 @@ mod tests {
         }
         // Every non-parked material still comes up.
         let used: std::collections::BTreeSet<usize> = MONTHLY_CYCLE.iter().copied().collect();
-        // Amber is parked and Nordic Steel event-only (#857).
-        assert_eq!(used.len(), MONTHLY_WEAPON_SETS.len() - 2);
+        // Amber and Chaurus are parked, Nordic Steel event-only (#857).
+        assert_eq!(used.len(), MONTHLY_WEAPON_SETS.len() - 3);
+    }
+
+    /// HauDrauf, board 53: Chaurus is parked (its weapons render Glass meshes) —
+    /// no month of the next decade pays it, while a Chaurus weapon already gifted
+    /// is still a gift weapon.
+    #[test]
+    fn chaurus_is_parked_but_already_gifted_chaurus_stays_a_gift_weapon() {
+        assert_eq!(MONTHLY_WEAPON_SETS[CHAURUS_SET].0, "Chaurus");
+        assert!(!MONTHLY_CYCLE.contains(&CHAURUS_SET));
+        for y in 2026..2037 {
+            for m in 1..=12 {
+                assert_ne!(material_index_for_month(y, m), CHAURUS_SET, "{y}-{m:02}");
+            }
+        }
+        for (chaurus, _, name) in MONTHLY_WEAPON_SETS[CHAURUS_SET].1 {
+            assert!(is_gift_weapon(chaurus), "{name} still recognised");
+        }
     }
 
     /// Every gift is one of the month's nine, blank (no ENCHANTING) at Arcane II,
