@@ -354,9 +354,44 @@ Standings come from `arena_match_results` between the season's `starts_at` and
 `ends_at`, not lifetime totals or mutable current character JSON. The final audit
 row before the cutoff supplies cups and the sticky Arena high-water. This means a
 player who finishes on zero cups still receives their highest-Arena participation
-award. Player leaderboard awards use the 1 / top-3 / top-10 / top-50 / top-100
-tiers; later retail's guild rule is one flat `top100` tier for every member of a
+award. Later retail's guild rule is one flat `top100` tier for every member of a
 qualifying guild.
+
+**Personal rank awards follow the h2h Elo board (moderator board 23, 2027-01-01).**
+HauDrauf: the top 10 / 50 / 100 rewards are paid by the Elo rating, as the owner
+announced at the start. Until then the code had always ranked them on the cups
+ladder. The close now reads the season's human-vs-human board — the same SQL,
+config value and order as `arena-ranking/h2h-top` (`season_store::h2h_placings`):
+
+- listed only with at least `h2h_rating.min_games_listed` h2h matches this season
+  (default 3); below that there is no rank award, whatever the cups;
+- humans only: AI copies, operator test alts and device-locked children are never
+  listed;
+- ties: rating, then more h2h matches, then the earlier last match, then ids — every
+  place is distinct, so exactly 10 / 40 / 50 players get top10 / top50 / top100;
+- each award carries the alt that earned it (`source_alt_uuid`, NULL for a character
+  with no alt id) and `payload.ranking = "h2h_elo"`, `rating`, `h2hMatches`.
+
+`arena_reached` and `guild_rank` still come from the cups ladder, and the frozen
+`arena_season_standings.rank` is still the cups rank.
+
+### Automatic monthly switch (board 23)
+
+"Fester Termin für den Saisonwechsel immer 00.00 UTC" — a season runs from 00:00 UTC
+on the 1st to 00:00 UTC on the next 1st. `arena::season_rollover` checks every 30 s
+and, once the active season's `ends_at` has passed (never before), runs the same
+close as the console (`admin::close_season`, one transaction). The next season is
+a `scheduled` one starting within a day and not yet run out (earliest first);
+otherwise it creates one ending 00:00 UTC on the next 1st, named
+`Season N · <Month YYYY>` — rename it later if wanted. A failed close rolls back
+and is retried on the next tick; after a restart the first tick does the same.
+
+Turn it off with `ARENA_SEASON_AUTO_ROLLOVER=0` (or `off`/`false`/`no`) in the
+arena env and recreate `arena-server`; the console's manual end keeps working.
+
+Seasons created through `POST /arena-seasons` without dates now default to
+calendar months too: start at the next 1st (or now with `activate`), end at the
+1st after the start.
 
 Award granting is deliberately separate. The base APK contains the
 `PvpSeasonRewards` / `PvPResetRewards` schema, but not the downloaded runtime

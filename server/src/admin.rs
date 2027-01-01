@@ -43,7 +43,7 @@ use blades_lib::{
     },
 };
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper, insert_into};
-use diesel_async::{AsyncConnection, RunQueryDsl, scoped_futures::ScopedFutureExt};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, scoped_futures::ScopedFutureExt};
 use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -3328,11 +3328,11 @@ pub async fn get_arena_credential(
 #[serde(rename_all = "camelCase")]
 pub struct CreateSeasonRequest {
     pub name: String,
-    /// Unix seconds. Absent = now.
+    /// Unix seconds. Absent = 00:00 UTC on the next 1st (or now, with
+    /// `activate`) — board 23: a season is exactly one calendar month.
     #[serde(default)]
     pub starts_at: Option<i64>,
-    /// Unix seconds. Absent = 30 days after the start, retail's calendar-monthly
-    /// cadence rounded to something a UI can default to.
+    /// Unix seconds. Absent = 00:00 UTC on the 1st after the start.
     #[serde(default)]
     pub ends_at: Option<i64>,
     /// Make it the live season immediately. Defaults to false: creating and
@@ -3394,8 +3394,13 @@ pub async fn create_arena_season(
             21,
         ));
     }
-    let starts_at = body.starts_at.unwrap_or_else(arena_season::now_unix);
-    let ends_at = body.ends_at.unwrap_or(starts_at + 30 * 86_400);
+    // Board 23: seasons are calendar months, 00:00 UTC on the 1st to the next 1st.
+    let (starts_at, ends_at) = crate::arena::season_rollover::default_window(
+        body.starts_at,
+        body.ends_at,
+        body.activate,
+        arena_season::now_unix(),
+    );
     if ends_at <= starts_at {
         return Err(BladeApiError::new(
             StatusCode::BAD_REQUEST,
@@ -3470,6 +3475,12 @@ pub struct EndSeasonResponse {
     pub characters_rolled: usize,
     /// Of those, how many had their arena avatar cleared (owner decision d222).
     pub avatars_cleared: usize,
+    /// Players on the season's h2h Elo board (top 100) — the ones the `rank`
+    /// awards went to (board 23).
+    pub h2h_ranked: usize,
+    /// Set when the close created the next season itself (automatic monthly
+    /// switch with nothing scheduled).
+    pub next_season_created: Option<String>,
 }
 
 /// `POST /…/api/dev/v1/arena-seasons/{id}/end` — close a season.
@@ -3755,6 +3766,11 @@ pub async fn end_arena_season(
         ));
     }
 
+    let h2h_min_games = ranking::load(&app_state.db_pool)
+        .await
+        .config
+        .h2h_rating
+        .min_games_listed as i32;
     let standings = season_store::freeze_standings(&mut conn, &season)
         .await
         .map_err(|e| {
@@ -3762,7 +3778,13 @@ pub async fn end_arena_season(
             BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 25)
         })?;
     let guilds = season_store::guild_standings_from(season_id, &standings);
-    let awards = season_store::awards_from(season_id, &standings, &guilds);
+    let h2h = season_store::h2h_placings(&mut conn, season_id, h2h_min_games)
+        .await
+        .map_err(|e| {
+            warn!("season end: could not read the h2h board: {e}");
+            BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 25)
+        })?;
+    let awards = season_store::awards_from(season_id, &standings, &guilds, &h2h);
 
     // Validate the hand-off during the dry run as well. Previously the preview
     // could approve a missing or already-used next season, then the apply click
@@ -3784,29 +3806,93 @@ pub async fn end_arena_season(
         }
     }
 
-    let mut resp = EndSeasonResponse {
-        applied: body.apply,
-        season_id,
-        season_name: season.name.clone(),
-        ranked_characters: standings.len(),
-        ranked_guilds: guilds.len(),
-        awards: awards.len(),
-        // `.first()` here would resolve to diesel's FirstDsl, not Vec::first,
-        // because the diesel prelude is in scope. `.get(0)` is unambiguous.
-        top_trophies: standings.get(0).map(|x| x.trophies).unwrap_or(0),
-        // On a dry run this says which hand-off was validated; on apply it is
-        // the season activated atomically with the close.
-        next_season_id: requested_next,
-        characters_rolled: 0,
-        avatars_cleared: 0,
-    };
-
     if !body.apply {
-        return Ok(Json(resp));
+        return Ok(Json(EndSeasonResponse {
+            applied: false,
+            season_id,
+            season_name: season.name.clone(),
+            ranked_characters: standings.len(),
+            ranked_guilds: guilds.len(),
+            awards: awards.len(),
+            // `.first()` here would resolve to diesel's FirstDsl, not Vec::first,
+            // because the diesel prelude is in scope. `.get(0)` is unambiguous.
+            top_trophies: standings.get(0).map(|x| x.trophies).unwrap_or(0),
+            // On a dry run this says which hand-off was validated.
+            next_season_id: requested_next,
+            characters_rolled: 0,
+            avatars_cleared: 0,
+            h2h_ranked: h2h.len(),
+            next_season_created: None,
+        }));
     }
 
-    let resp = conn
-        .transaction(move |mut conn| {
+    let next = match requested_next {
+        Some(id) => NextSeason::Existing(id),
+        None => NextSeason::Nothing,
+    };
+    let resp = close_season(&mut conn, season_id, next, h2h_min_games).await?;
+    Ok(Json(resp))
+}
+
+/// What a close opens afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextSeason {
+    /// Leave no season active ("end" and "open the next" as two decisions).
+    Nothing,
+    /// Activate this `scheduled` season atomically with the close.
+    Existing(Uuid),
+    /// The automatic monthly switch (board 23): refuse unless the season's
+    /// `ends_at` has passed at `now`, then activate a due scheduled season or
+    /// create one for the calendar month that is starting.
+    AutoMonthly { now: i64 },
+}
+
+/// One automatic-switch check: if the active season's `ends_at` has passed,
+/// close it and open the next month's season. `Ok(None)` = nothing due.
+///
+/// Both the "is it due" read and the close's own locked re-check use `now`, so a
+/// season is never ended before its `ends_at`.
+pub async fn auto_rollover_tick(
+    conn: &mut AsyncPgConnection,
+    now: i64,
+    h2h_min_games: i32,
+) -> Result<Option<EndSeasonResponse>, BladeApiError> {
+    use crate::schema::arena_seasons::dsl as s;
+    let due: Option<season_store::SeasonRow> = s::arena_seasons
+        .filter(s::status.eq("active"))
+        .filter(s::ends_at.le(now))
+        .select(season_store::SeasonRow::as_select())
+        .first(conn)
+        .await
+        .optional()?;
+    let Some(season) = due else {
+        return Ok(None);
+    };
+    log::info!(
+        "arena season auto-rollover: '{}' (#{}, {}) reached its end {} (now {now}); closing",
+        season.name, season.number, season.id, season.ends_at
+    );
+    close_season(conn, season.id, NextSeason::AutoMonthly { now }, h2h_min_games)
+        .await
+        .map(Some)
+}
+
+/// Close an active season: freeze the cups ladder, record awards (`rank` from the
+/// h2h Elo board, board 23), reset guild trophies, mark it ended, and optionally
+/// roll every character into the next season and activate it.
+///
+/// One database transaction. A failure at any point leaves the season active,
+/// its ladder/awards absent, and every character untouched; retrying is safe.
+/// Used by the console's end button and by the automatic monthly switch, so the
+/// two can never close a season differently.
+pub async fn close_season(
+    conn: &mut AsyncPgConnection,
+    season_id: Uuid,
+    next_choice: NextSeason,
+    h2h_min_games: i32,
+) -> Result<EndSeasonResponse, BladeApiError> {
+    use crate::schema::arena_seasons::dsl as s;
+    conn.transaction(move |mut conn| {
             async move {
                 // Keep an operator click from monopolising the small production database.
                 // Each statement either completes inside these bounds or the entire close
@@ -3848,26 +3934,63 @@ pub async fn end_arena_season(
                     ));
                 }
 
-                // Validate the next season BEFORE writing or ending the current one.
-                let next = if let Some(next_id) = requested_next {
-                    let row: season_store::SeasonRow = s::arena_seasons
-                        .filter(s::id.eq(next_id))
-                        .select(season_store::SeasonRow::as_select())
-                        .first(&mut conn)
-                        .await
-                        .map_err(|_| {
-                            BladeApiError::new(StatusCode::BAD_REQUEST, IMPORT_SERVICE_ID, 30)
-                        })?;
-                    if row.id == season_id || row.status != "scheduled" {
-                        return Err(BladeApiError::new(
-                            StatusCode::CONFLICT,
-                            IMPORT_SERVICE_ID,
-                            34,
-                        ));
+                let mut resp = EndSeasonResponse {
+                    applied: true,
+                    season_id,
+                    season_name: locked_season.name.clone(),
+                    ranked_characters: 0,
+                    ranked_guilds: 0,
+                    awards: 0,
+                    top_trophies: 0,
+                    next_season_id: None,
+                    characters_rolled: 0,
+                    avatars_cleared: 0,
+                    h2h_ranked: 0,
+                    next_season_created: None,
+                };
+
+                // Validate (or, for the monthly switch, pick or create) the next
+                // season BEFORE writing or ending the current one.
+                let next = match next_choice {
+                    NextSeason::Nothing => None,
+                    NextSeason::Existing(next_id) => {
+                        let row: season_store::SeasonRow = s::arena_seasons
+                            .filter(s::id.eq(next_id))
+                            .select(season_store::SeasonRow::as_select())
+                            .first(&mut conn)
+                            .await
+                            .map_err(|_| {
+                                BladeApiError::new(StatusCode::BAD_REQUEST, IMPORT_SERVICE_ID, 30)
+                            })?;
+                        if row.id == season_id || row.status != "scheduled" {
+                            return Err(BladeApiError::new(
+                                StatusCode::CONFLICT,
+                                IMPORT_SERVICE_ID,
+                                34,
+                            ));
+                        }
+                        Some(row)
                     }
-                    Some(row)
-                } else {
-                    None
+                    NextSeason::AutoMonthly { now } => {
+                        // Never early: re-checked under the row lock.
+                        if locked_season.ends_at > now {
+                            warn!(
+                                "season auto-rollover refused: '{}' ends at {}, now {now}",
+                                locked_season.name, locked_season.ends_at
+                            );
+                            return Err(BladeApiError::new(
+                                StatusCode::CONFLICT,
+                                IMPORT_SERVICE_ID,
+                                36,
+                            ));
+                        }
+                        let (row, created) =
+                            auto_next_season(&mut conn, season_id, now).await?;
+                        if created {
+                            resp.next_season_created = Some(row.name.clone());
+                        }
+                        Some(row)
+                    }
                 };
 
                 // Re-freeze after taking the lifecycle lock. The first snapshot was the
@@ -3879,7 +4002,14 @@ pub async fn end_arena_season(
                         BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 25)
                     })?;
                 let guilds = season_store::guild_standings_from(season_id, &standings);
-                let awards = season_store::awards_from(season_id, &standings, &guilds);
+                let h2h = season_store::h2h_placings(&mut conn, season_id, h2h_min_games)
+                    .await
+                    .map_err(|e| {
+                        warn!("season end: could not read the h2h board in transaction: {e}");
+                        BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 25)
+                    })?;
+                let awards = season_store::awards_from(season_id, &standings, &guilds, &h2h);
+                resp.h2h_ranked = h2h.len();
                 resp.ranked_characters = standings.len();
                 resp.ranked_guilds = guilds.len();
                 resp.awards = awards.len();
@@ -4050,13 +4180,81 @@ pub async fn end_arena_season(
                     resp.next_season_id = Some(next_id);
                 }
 
+                log::info!(
+                    "season end: '{}' ({season_id}) closed — {} ranked on cups, {} on the h2h \
+                     board (rank awards), {} award(s) recorded",
+                    resp.season_name,
+                    resp.ranked_characters,
+                    resp.h2h_ranked,
+                    resp.awards
+                );
                 Ok::<_, BladeApiError>(resp)
             }
             .scope_boxed()
         })
-        .await?;
+        .await
+}
 
-    Ok(Json(resp))
+/// The season the monthly switch opens after `ending`: a `scheduled` season that
+/// is due (starts within [`season_rollover::SCHEDULED_DUE_WINDOW_SECS`] of now and
+/// has not already run out), earliest first; otherwise a new one for the calendar
+/// month starting now — `starts_at` now (activation sets it to the go-live moment
+/// anyway), `ends_at` 00:00 UTC on the next 1st, named
+/// [`season_rollover::default_season_name`]. Returns whether it was created.
+async fn auto_next_season(
+    conn: &mut AsyncPgConnection,
+    ending: Uuid,
+    now: i64,
+) -> Result<(season_store::SeasonRow, bool), BladeApiError> {
+    use crate::arena::season_rollover;
+    use crate::schema::arena_seasons::dsl as s;
+    let scheduled: Option<season_store::SeasonRow> = s::arena_seasons
+        .filter(s::status.eq("scheduled"))
+        .filter(s::id.ne(ending))
+        .filter(s::starts_at.le(now + season_rollover::SCHEDULED_DUE_WINDOW_SECS))
+        .filter(s::ends_at.gt(now))
+        .order((s::starts_at.asc(), s::number.asc()))
+        .select(season_store::SeasonRow::as_select())
+        .first(conn)
+        .await
+        .optional()?;
+    if let Some(row) = scheduled {
+        log::info!(
+            "arena season auto-rollover: next is the scheduled '{}' (#{}, {})",
+            row.name, row.number, row.id
+        );
+        return Ok((row, false));
+    }
+    let highest: Option<i32> = s::arena_seasons
+        .select(diesel::dsl::max(s::number))
+        .first(conn)
+        .await?;
+    let number = highest.unwrap_or(0) + 1;
+    let month = season_rollover::month_start(now);
+    let row = season_store::NewSeason {
+        id: Uuid::new_v4(),
+        number,
+        name: season_rollover::default_season_name(number, month),
+        starts_at: now,
+        ends_at: season_rollover::next_month_boundary(now),
+        status: "scheduled".into(),
+        scoring: "shipped".into(),
+        reset_rule: "hard_reset".into(),
+    };
+    let created: season_store::SeasonRow = diesel::insert_into(s::arena_seasons)
+        .values(&row)
+        .returning(season_store::SeasonRow::as_returning())
+        .get_result(conn)
+        .await
+        .map_err(|e| {
+            warn!("season auto-rollover: could not create the next season: {e}");
+            BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 37)
+        })?;
+    log::info!(
+        "arena season auto-rollover: nothing scheduled; created '{}' (#{}, {}) ending {}",
+        created.name, created.number, created.id, created.ends_at
+    );
+    Ok((created, true))
 }
 
 /// The `starts_at` a season carries once it goes live: the instant it went live.
@@ -8742,6 +8940,228 @@ mod tests {
         /// nothing shared between." Guild membership, ban lists, open donation
         /// requests, the Free for All and creation-allowance ledgers, arena
         /// standings and season rewards all follow the alt that made them.
+        /// Board 23 (HauDrauf): rank rewards by the h2h Elo board, and the season
+        /// switching itself at 00:00 UTC on the 1st — through the one close.
+        mod board23_elo_awards_and_monthly_switch {
+            use super::super::super::{NextSeason, auto_rollover_tick, close_season};
+            use super::*;
+            use crate::arena::season_rollover::next_month_boundary;
+            use diesel_async::SimpleAsyncConnection;
+
+            /// 2027-02-01 00:00 UTC and 2027-03-01 00:00 UTC.
+            const FEB_1: i64 = 1_801_440_000;
+            const MAR_1: i64 = 1_803_859_200;
+
+            async fn db() -> Option<AsyncPgConnection> {
+                let mut c = fixture().await?;
+                for ddl in [
+                    include_str!(
+                        "../../migrations/2026-09-27-000000-0000_add_arena_ranking_v2/up.sql"
+                    ),
+                    include_str!(
+                        "../../migrations/2026-09-27-010000-0000_add_arena_h2h_season_ratings/up.sql"
+                    ),
+                    include_str!("../../migrations/2026-10-11-000000-0000_h2h_ratings_per_alt/up.sql"),
+                ] {
+                    c.batch_execute(ddl).await.unwrap();
+                }
+                Some(c)
+            }
+
+            macro_rules! db2 {
+                () => {
+                    match db().await {
+                        Some(c) => c,
+                        None => {
+                            eprintln!("SKIP: TEST_DATABASE_URL unset — board 23 NOT verified");
+                            return;
+                        }
+                    }
+                };
+            }
+
+            async fn sql(c: &mut AsyncPgConnection, s: &str) {
+                c.batch_execute(s).await.unwrap();
+            }
+
+            #[derive(diesel::QueryableByName, Debug, PartialEq)]
+            struct Award {
+                #[diesel(sql_type = diesel::sql_types::Uuid)]
+                character_id: Uuid,
+                #[diesel(sql_type = diesel::sql_types::Text)]
+                tier: String,
+                #[diesel(sql_type = diesel::sql_types::Integer)]
+                rank: i32,
+                #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
+                source_alt_uuid: Option<Uuid>,
+            }
+
+            async fn awards(c: &mut AsyncPgConnection, season: Uuid, kind: &str) -> Vec<Award> {
+                diesel::sql_query(format!(
+                    "SELECT character_id, tier, rank, source_alt_uuid FROM arena_season_awards \
+                      WHERE season_id = '{season}' AND kind = '{kind}' ORDER BY rank"
+                ))
+                .get_results(c)
+                .await
+                .unwrap()
+            }
+
+            #[derive(diesel::QueryableByName, Debug)]
+            struct Season {
+                #[diesel(sql_type = diesel::sql_types::Uuid)]
+                id: Uuid,
+                #[diesel(sql_type = diesel::sql_types::Integer)]
+                number: i32,
+                #[diesel(sql_type = diesel::sql_types::Text)]
+                name: String,
+                #[diesel(sql_type = diesel::sql_types::BigInt)]
+                ends_at: i64,
+                #[diesel(sql_type = diesel::sql_types::Text)]
+                status: String,
+            }
+
+            async fn seasons(c: &mut AsyncPgConnection) -> Vec<Season> {
+                diesel::sql_query(
+                    "SELECT id, number, name, ends_at, status FROM arena_seasons ORDER BY number",
+                )
+                .get_results(c)
+                .await
+                .unwrap()
+            }
+
+            async fn season(c: &mut AsyncPgConnection, number: i32, starts: i64, ends: i64, status: &str) -> Uuid {
+                let id = Uuid::new_v4();
+                sql(c, &format!(
+                    "INSERT INTO arena_seasons (id, number, name, starts_at, ends_at, status) \
+                     VALUES ('{id}', {number}, 'S{number}', {starts}, {ends}, '{status}')"
+                ))
+                .await;
+                id
+            }
+
+            async fn cups(c: &mut AsyncPgConnection, cid: Uuid, delta: i64) {
+                sql(c, &format!(
+                    "INSERT INTO arena_match_results (id, character_id, win, trophy_delta, recorded_at) \
+                     VALUES ('{}', '{cid}', true, {delta}, to_timestamp(2000))",
+                    Uuid::new_v4()
+                ))
+                .await;
+            }
+
+            async fn elo(c: &mut AsyncPgConnection, season: Uuid, cid: Uuid, alt: Uuid, rating: i32, matches: i32, last: i64) {
+                sql(c, &format!(
+                    "INSERT INTO arena_h2h_season_ratings \
+                       (season_id, character_id, alt_key, rating, wins, losses, ties, matches, last_match_at) \
+                     VALUES ('{season}', '{cid}', '{alt}', {rating}, {matches}, 0, 0, {matches}, to_timestamp({last}))"
+                ))
+                .await;
+            }
+
+            /// Ravena's case: 11th on cups, top 10 on Elo. The cups leader with
+            /// too few h2h matches gets no rank award; ties on rating go to the
+            /// player with more h2h matches. arena_reached still follows cups.
+            #[tokio::test]
+            async fn the_close_pays_rank_rewards_by_the_h2h_board() {
+                let mut c = db2!();
+                let s = season(&mut c, 4, 1_000, 4_000_000_000, "active").await;
+                let (cups_leader, _) = seed_character_on_alt(&mut c, "Leader", 50, 0, None).await;
+                let (ravena, _) = seed_character_on_alt(&mut c, "Ravena", 50, 0, None).await;
+                let alt = Uuid::new_v4();
+                let (tie_more, _) = seed_character_on_alt(&mut c, "TieMore", 50, 0, Some(alt)).await;
+                let (tie_fewer, _) = seed_character_on_alt(&mut c, "TieFewer", 50, 0, None).await;
+                cups(&mut c, cups_leader, 900).await;
+                cups(&mut c, ravena, 100).await;
+                cups(&mut c, tie_more, 50).await;
+                cups(&mut c, tie_fewer, 40).await;
+                elo(&mut c, s, cups_leader, cups_leader, 1_400, 2, 3_000).await; // below min 3
+                elo(&mut c, s, ravena, ravena, 1_250, 9, 3_000).await;
+                elo(&mut c, s, tie_fewer, tie_fewer, 1_100, 4, 3_000).await;
+                elo(&mut c, s, tie_more, alt, 1_100, 6, 3_000).await;
+
+                let r = close_season(&mut c, s, NextSeason::Nothing, 3).await.unwrap();
+                assert_eq!((r.ranked_characters, r.h2h_ranked), (4, 3));
+
+                let got: Vec<_> = awards(&mut c, s, "rank")
+                    .await
+                    .into_iter()
+                    .map(|a| (a.character_id, a.tier, a.rank, a.source_alt_uuid))
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![
+                        (ravena, "top10".to_string(), 1, None),
+                        (tie_more, "top10".to_string(), 2, Some(alt)),
+                        (tie_fewer, "top10".to_string(), 3, None),
+                    ]
+                );
+                let reached = awards(&mut c, s, "arena_reached").await;
+                assert_eq!(reached.len(), 4, "participation is still paid from the cups ladder");
+                assert_eq!(reached[0].character_id, cups_leader);
+                assert_eq!(seasons(&mut c).await[0].status, "ended");
+            }
+
+            /// The monthly switch: nothing before `ends_at`, then exactly one
+            /// close that creates the calendar-month season; a second tick and a
+            /// restart find nothing to do.
+            #[tokio::test]
+            async fn the_switch_waits_for_midnight_then_opens_the_calendar_month() {
+                let mut c = db2!();
+                let s5 = season(&mut c, 5, 1_000, FEB_1, "active").await;
+
+                assert!(auto_rollover_tick(&mut c, FEB_1 - 1, 3).await.unwrap().is_none());
+                assert!(
+                    close_season(&mut c, s5, NextSeason::AutoMonthly { now: FEB_1 - 1 }, 3)
+                        .await
+                        .is_err(),
+                    "the close itself refuses a season that has not reached its end"
+                );
+                assert_eq!(seasons(&mut c).await[0].status, "active");
+
+                let r = auto_rollover_tick(&mut c, FEB_1 + 30, 3).await.unwrap().unwrap();
+                assert_eq!(r.season_id, s5);
+                assert_eq!(r.next_season_created.as_deref(), Some("Season 6 · February 2027"));
+                let all = seasons(&mut c).await;
+                assert_eq!(all.len(), 2);
+                assert_eq!(all[0].status, "ended");
+                assert_eq!(
+                    (all[1].number, all[1].name.as_str(), all[1].ends_at, all[1].status.as_str()),
+                    (6, "Season 6 · February 2027", MAR_1, "active")
+                );
+                assert_eq!(r.next_season_id, Some(all[1].id));
+                assert_eq!(next_month_boundary(FEB_1 + 30), MAR_1);
+
+                assert!(auto_rollover_tick(&mut c, FEB_1 + 60, 3).await.unwrap().is_none());
+                assert_eq!(seasons(&mut c).await.len(), 2, "idempotent: no second season");
+            }
+
+            /// A scheduled season due at the boundary is the one opened; one
+            /// planned for later in the month is left alone.
+            #[tokio::test]
+            async fn the_switch_opens_a_due_scheduled_season() {
+                let mut c = db2!();
+                let s5 = season(&mut c, 5, 1_000, FEB_1, "active").await;
+                let due = season(&mut c, 6, FEB_1, MAR_1, "scheduled").await;
+                let later = season(&mut c, 7, FEB_1 + 20 * 86_400, MAR_1, "scheduled").await;
+
+                let r = auto_rollover_tick(&mut c, FEB_1 + 5, 3).await.unwrap().unwrap();
+                assert_eq!((r.season_id, r.next_season_id), (s5, Some(due)));
+                assert_eq!(r.next_season_created, None);
+                let status: Vec<_> = seasons(&mut c)
+                    .await
+                    .into_iter()
+                    .map(|x| (x.id, x.status))
+                    .collect();
+                assert_eq!(
+                    status,
+                    vec![
+                        (s5, "ended".to_string()),
+                        (due, "active".to_string()),
+                        (later, "scheduled".to_string())
+                    ]
+                );
+            }
+        }
+
         mod alts_are_separate_characters {
             use super::super::super::{
                 apply_restore, award_belongs_to_alt_for_tests, import_is_another_alt, import_outgoing_alt,
@@ -10178,7 +10598,19 @@ mod tests {
 
                 // Both alts' awards fit the table (the unique key is per alt now).
                 let guilds = season_store::guild_standings_from(s.id, &standings);
-                let awards = season_store::awards_from(s.id, &standings, &guilds);
+                // Rank awards come from the h2h board now (board 23); give each
+                // alt the placing it has on the cups ladder so both kinds land.
+                let h2h: Vec<season_store::H2hPlacing> = standings
+                    .iter()
+                    .map(|r| season_store::H2hPlacing {
+                        character_id: r.character_id,
+                        alt_key: r.source_alt_uuid.unwrap(),
+                        rank: r.rank,
+                        rating: 1000,
+                        matches: 3,
+                    })
+                    .collect();
+                let awards = season_store::awards_from(s.id, &standings, &guilds, &h2h);
                 let inserts: Vec<season_store::StandingInsertRow> =
                     standings.iter().map(Into::into).collect();
                 diesel::insert_into(crate::schema::arena_season_standings::table)
@@ -10423,7 +10855,7 @@ mod tests {
                     ["ga"],
                     "the test alt's guild gets no share"
                 );
-                let awards = season_store::awards_from(s.id, &standings, &guilds);
+                let awards = season_store::awards_from(s.id, &standings, &guilds, &[]);
                 assert!(awards.iter().all(|a| a.source_alt_uuid == Some(alt_a)));
             }
 

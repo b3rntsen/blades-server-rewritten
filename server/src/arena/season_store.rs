@@ -526,12 +526,78 @@ pub fn guild_standings_from(season_id: Uuid, standings: &[StandingRow]) -> Vec<G
     rows
 }
 
+/// One placing on the season's human-vs-human Elo board — what decides the
+/// `rank` (top10/top50/top100) awards. Built from the same rows the website's
+/// `arena-ranking/h2h-top` serves ([`super::ranking::h2h_board`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H2hPlacing {
+    pub character_id: Uuid,
+    /// The board's alt key: the alt's uuid, or the character id for a character
+    /// that has never had an alt id ([`super::ranking::H2H_REPLAY_ROWS_CTE`]).
+    pub alt_key: Uuid,
+    pub rank: i32,
+    pub rating: i32,
+    pub matches: i32,
+}
+
+impl H2hPlacing {
+    /// The award's `source_alt_uuid`. A character without an alt id is keyed by
+    /// its own id on the board, but awards (and the claim check,
+    /// [`award_belongs_to_alt`]) carry NULL for it, exactly as the cups standings
+    /// do — `Some(character_id)` would never match the live row's NULL alt and
+    /// the player could not claim the reward.
+    pub fn source_alt_uuid(&self) -> Option<Uuid> {
+        (self.alt_key != self.character_id).then_some(self.alt_key)
+    }
+}
+
+impl From<&super::ranking::H2hBoardEntry> for H2hPlacing {
+    fn from(e: &super::ranking::H2hBoardEntry) -> Self {
+        Self {
+            character_id: e.character_id,
+            alt_key: e.alt_key,
+            rank: e.rank as i32,
+            rating: e.rating,
+            matches: e.matches,
+        }
+    }
+}
+
+/// The season's h2h Elo board, top 100, exactly as the website lists it.
+///
+/// Board 23 (HauDrauf, 2027-01-01): the season's top 10 / 50 / 100 rewards are
+/// paid by the Elo rating, as the owner announced at the start. So this, not the
+/// cups ladder, decides `rank` awards. Same SQL, same config value, same order as
+/// `arena-ranking/h2h-top`:
+/// - only players with at least `h2h_rating.min_games_listed` h2h matches this
+///   season are listed (default 3); fewer = not on the board = no rank award;
+/// - humans only: AI copies, operator test alts and device-locked children are
+///   never listed;
+/// - ties: rating, then MORE h2h matches, then whoever reached it first (earlier
+///   last match), then ids — every place is distinct, so exactly ten players get
+///   top10, forty top50 and fifty top100.
+pub async fn h2h_placings(
+    conn: &mut AsyncPgConnection,
+    season_id: Uuid,
+    min_games: i32,
+) -> QueryResult<Vec<H2hPlacing>> {
+    Ok(super::ranking::h2h_board(conn, Some(season_id), min_games, 100)
+        .await?
+        .iter()
+        .map(Into::into)
+        .collect())
+}
+
 /// Awards implied by a frozen ladder. Pure: it grants nothing and writes
 /// nothing, so a dry run can show exactly what a real run would record.
+///
+/// `arena_reached` and `guild_rank` come from the cups ladder (`standings`);
+/// `rank` comes from the h2h Elo board (`h2h`, board 23).
 pub fn awards_from(
     season_id: Uuid,
     standings: &[StandingRow],
     guilds: &[GuildStandingRow],
+    h2h: &[H2hPlacing],
 ) -> Vec<AwardRow> {
     let mut out = Vec::new();
 
@@ -551,17 +617,24 @@ pub fn awards_from(
             tier,
             payload,
         });
+    }
 
-        if let Some(tier) = rank_tier(s.rank) {
+    // Personal placing: the season's h2h Elo board (board 23), not the cups ladder.
+    for p in h2h {
+        if let Some(tier) = rank_tier(p.rank) {
+            let mut payload = award_payload("rank", tier, p.rank);
+            payload["ranking"] = json!("h2h_elo");
+            payload["rating"] = json!(p.rating);
+            payload["h2hMatches"] = json!(p.matches);
             out.push(AwardRow {
                 id: Uuid::new_v4(),
                 season_id,
-                character_id: s.character_id,
-                source_alt_uuid: s.source_alt_uuid,
+                character_id: p.character_id,
+                source_alt_uuid: p.source_alt_uuid(),
                 kind: "rank".into(),
-                rank: s.rank,
+                rank: p.rank,
                 tier: tier.into(),
-                payload: award_payload("rank", tier, s.rank),
+                payload,
             });
         }
     }
@@ -614,6 +687,16 @@ mod tests {
         }
     }
 
+    fn placing(id: Uuid, alt: Uuid, rank: i32, rating: i32) -> H2hPlacing {
+        H2hPlacing {
+            character_id: id,
+            alt_key: alt,
+            rank,
+            rating,
+            matches: 5,
+        }
+    }
+
     /// Owner decision 2026-10-10: a season reward belongs to the alt that
     /// earned it. Legacy (unstamped) awards stay claimable by whoever is live.
     #[test]
@@ -647,7 +730,8 @@ mod tests {
         second.source_alt_uuid = Some(b);
         let standings = vec![first, second];
         let guilds = guild_standings_from(Uuid::nil(), &standings);
-        let awards = awards_from(Uuid::nil(), &standings, &guilds);
+        let h2h = vec![placing(cid, a, 1, 1100), placing(cid, b, 2, 1050)];
+        let awards = awards_from(Uuid::nil(), &standings, &guilds, &h2h);
         for alt in [a, b] {
             let kinds: Vec<&str> = awards
                 .iter()
@@ -825,7 +909,7 @@ mod tests {
         let a = Uuid::new_v4();
         let st = vec![standing(a, 1, 100, Some("g1"))];
         let g = guild_standings_from(Uuid::nil(), &st);
-        let aw = awards_from(Uuid::nil(), &st, &g);
+        let aw = awards_from(Uuid::nil(), &st, &g, &[placing(a, a, 1, 1040)]);
         let kinds: Vec<&str> = aw.iter().map(|x| x.kind.as_str()).collect();
         assert!(kinds.contains(&"rank"));
         assert!(kinds.contains(&"guild_rank"));
@@ -838,10 +922,11 @@ mod tests {
 
     #[test]
     fn a_guildless_player_gets_only_a_rank_award() {
-        let st = vec![standing(Uuid::new_v4(), 1, 100, None)];
+        let id = Uuid::new_v4();
+        let st = vec![standing(id, 1, 100, None)];
         let g = guild_standings_from(Uuid::nil(), &st);
         assert!(g.is_empty());
-        let aw = awards_from(Uuid::nil(), &st, &g);
+        let aw = awards_from(Uuid::nil(), &st, &g, &[placing(id, id, 1, 1040)]);
         assert_eq!(aw.len(), 2);
         assert!(aw.iter().any(|a| a.kind == "rank"));
         assert!(aw.iter().any(|a| a.kind == "arena_reached"));
@@ -850,7 +935,9 @@ mod tests {
     #[test]
     fn nothing_is_granted_at_record_time() {
         let st = vec![standing(Uuid::new_v4(), 1, 5, None)];
-        let aw = awards_from(Uuid::nil(), &st, &[]);
+        let id = st[0].character_id;
+        let aw = awards_from(Uuid::nil(), &st, &[], &[placing(id, id, 1, 1040)]);
+        assert_eq!(aw.len(), 2);
         assert!(aw.iter().all(|a| a.payload["granted"] == json!(false)));
     }
 
@@ -860,10 +947,78 @@ mod tests {
         s.high_water = 1_275;
         s.arena = 3;
         s.arena_level = 6;
-        let awards = awards_from(Uuid::nil(), &[s], &[]);
+        let awards = awards_from(Uuid::nil(), &[s], &[], &[]);
         assert_eq!(awards.len(), 1, "outside top 100 still earns participation");
         assert_eq!(awards[0].kind, "arena_reached");
         assert_eq!(awards[0].tier, "arena3_level6");
         assert_eq!(awards[0].payload["highWaterTrophies"], json!(1_275));
+    }
+
+    /// Board 23: the top10/top50/top100 reward follows the h2h Elo board, not the
+    /// cups ladder. Ravena's Season 4 case: 11th on cups (top50), in the Elo top 10.
+    #[test]
+    fn rank_awards_follow_the_h2h_elo_board_not_the_cups_ladder() {
+        let cups_leader = Uuid::from_u128(1);
+        let ravena = Uuid::from_u128(2);
+        let st = vec![standing(cups_leader, 1, 9_000, None), standing(ravena, 11, 4_000, None)];
+        let h2h = vec![placing(ravena, ravena, 7, 1_180), placing(cups_leader, cups_leader, 60, 990)];
+        let aw = awards_from(Uuid::nil(), &st, &[], &h2h);
+        let rank_of = |id: Uuid| {
+            aw.iter()
+                .find(|a| a.kind == "rank" && a.character_id == id)
+                .map(|a| (a.tier.clone(), a.rank))
+        };
+        assert_eq!(rank_of(ravena), Some(("top10".to_string(), 7)));
+        assert_eq!(rank_of(cups_leader), Some(("top100".to_string(), 60)));
+        let r = aw.iter().find(|a| a.kind == "rank" && a.character_id == ravena).unwrap();
+        assert_eq!(r.payload["ranking"], json!("h2h_elo"));
+        assert_eq!(r.payload["rating"], json!(1_180));
+        // arena_reached still comes from the cups ladder, with the cups rank.
+        let reached = aw
+            .iter()
+            .find(|a| a.kind == "arena_reached" && a.character_id == ravena)
+            .unwrap();
+        assert_eq!(reached.rank, 11);
+    }
+
+    /// Not on the h2h board (too few human matches) = no rank award, whatever the
+    /// cups say. Participation and guild awards are unaffected.
+    #[test]
+    fn a_cups_leader_without_enough_h2h_matches_gets_no_rank_award() {
+        let id = Uuid::new_v4();
+        let st = vec![standing(id, 1, 9_000, Some("g1"))];
+        let g = guild_standings_from(Uuid::nil(), &st);
+        let aw = awards_from(Uuid::nil(), &st, &g, &[]);
+        let kinds: Vec<&str> = aw.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["arena_reached", "guild_rank"]);
+    }
+
+    /// A character with no alt id is keyed by its own id on the board; its award
+    /// must carry NULL, or the claim check would never match the live row.
+    #[test]
+    fn a_character_without_alts_gets_a_claimable_null_alt_award() {
+        let id = Uuid::new_v4();
+        let alt = Uuid::new_v4();
+        assert_eq!(placing(id, id, 1, 1000).source_alt_uuid(), None);
+        assert_eq!(placing(id, alt, 1, 1000).source_alt_uuid(), Some(alt));
+        let aw = awards_from(Uuid::nil(), &[], &[], &[placing(id, id, 3, 1000)]);
+        assert_eq!(aw.len(), 1);
+        assert_eq!(aw[0].source_alt_uuid, None);
+        assert!(award_belongs_to_alt(aw[0].source_alt_uuid, None));
+    }
+
+    /// Only places 1-100 pay; the tiers are the same tables as before.
+    #[test]
+    fn h2h_places_past_one_hundred_earn_nothing() {
+        let h2h: Vec<H2hPlacing> = (1..=101)
+            .map(|r| {
+                let id = Uuid::from_u128(r as u128);
+                placing(id, id, r, 2000 - r)
+            })
+            .collect();
+        let aw = awards_from(Uuid::nil(), &[], &[], &h2h);
+        let count = |t: &str| aw.iter().filter(|a| a.tier == t).count();
+        assert_eq!((count("top10"), count("top50"), count("top100")), (10, 40, 50));
+        assert_eq!(aw.len(), 100);
     }
 }

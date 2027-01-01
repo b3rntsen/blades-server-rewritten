@@ -36,6 +36,7 @@ pub mod pvp_tuning;
 pub mod quick_ai;
 pub mod ranking;
 pub mod season_rewards;
+pub mod season_rollover;
 pub mod season_store;
 pub mod top100_boards;
 pub mod top100_renames;
