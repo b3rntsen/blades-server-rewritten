@@ -378,13 +378,22 @@ config value and order as `arena-ranking/h2h-top` (`season_store::h2h_placings`)
 ### Automatic monthly switch (board 23)
 
 "Fester Termin für den Saisonwechsel immer 00.00 UTC" — a season runs from 00:00 UTC
-on the 1st to 00:00 UTC on the next 1st. `arena::season_rollover` checks every 30 s
-and, once the active season's `ends_at` has passed (never before), runs the same
-close as the console (`admin::close_season`, one transaction). The next season is
-a `scheduled` one starting within a day and not yet run out (earliest first);
-otherwise it creates one ending 00:00 UTC on the next 1st, named
-`Season N · <Month YYYY>` — rename it later if wanted. A failed close rolls back
-and is retried on the next tick; after a restart the first tick does the same.
+on the 1st to 00:00 UTC on the next 1st. `arena::season_rollover` first checks 60 s
+after startup, then every 30 s, by the database clock. It runs the same close as the
+console (`admin::close_season`, one transaction) only when the active season:
+
+- ends exactly at 00:00 UTC on a 1st,
+- ran at least 7 days, and
+- is 120 s past its end (so results of fights running at midnight land first).
+
+An off-boundary or stub season is refused with an `error!` log and nothing written;
+fix its `ends_at` or close it from the console. The next season is a `scheduled` one
+starting within a day of the boundary and ending on a month boundary (closest to the
+boundary wins; other scheduled rows are ignored and logged). Otherwise it creates one
+ending 00:00 UTC on the next 1st, named `Season N · <Month YYYY>` — rename it later if
+wanted. The ranking config must load (no silent defaults). A failed close rolls back
+and is retried with backoff (doubling, capped at 30 min); the first failure of a run
+is an `error!` log — the server has no Discord hook of its own.
 
 Turn it off with `ARENA_SEASON_AUTO_ROLLOVER=0` (or `off`/`false`/`no`) in the
 arena env and recreate `arena-server`; the console's manual end keeps working.

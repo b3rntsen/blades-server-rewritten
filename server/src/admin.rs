@@ -3766,8 +3766,13 @@ pub async fn end_arena_season(
         ));
     }
 
-    let h2h_min_games = ranking::load(&app_state.db_pool)
+    // Strict: a close must not pay by a silently defaulted minimum.
+    let h2h_min_games = ranking::load_strict(&app_state.db_pool)
         .await
+        .map_err(|e| {
+            warn!("season end: ranking config did not load: {e}");
+            BladeApiError::new(StatusCode::INTERNAL_SERVER_ERROR, IMPORT_SERVICE_ID, 25)
+        })?
         .config
         .h2h_rating
         .min_games_listed as i32;
@@ -3841,26 +3846,48 @@ pub enum NextSeason {
     Nothing,
     /// Activate this `scheduled` season atomically with the close.
     Existing(Uuid),
-    /// The automatic monthly switch (board 23): refuse unless the season's
-    /// `ends_at` has passed at `now`, then activate a due scheduled season or
-    /// create one for the calendar month that is starting.
-    AutoMonthly { now: i64 },
+    /// The automatic monthly switch (board 23): refuse unless
+    /// [`season_rollover::may_auto_close`] allows it at `now`, then activate a due
+    /// scheduled season or create one for the calendar month that is starting.
+    /// `now` = `None` is the database's `now()` (production); tests pass a time.
+    AutoMonthly { now: Option<i64> },
 }
 
-/// One automatic-switch check: if the active season's `ends_at` has passed,
-/// close it and open the next month's season. `Ok(None)` = nothing due.
+/// `now` for the monthly switch: the override, or the database's clock — not the
+/// container's, which can drift from the one the match results are stamped with.
+async fn switch_now(conn: &mut AsyncPgConnection, now: Option<i64>) -> Result<i64, BladeApiError> {
+    #[derive(diesel::QueryableByName)]
+    struct Now {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        now: i64,
+    }
+    if let Some(t) = now {
+        return Ok(t);
+    }
+    let row: Now = diesel::sql_query("SELECT EXTRACT(EPOCH FROM now())::bigint AS now")
+        .get_result(conn)
+        .await?;
+    Ok(row.now)
+}
+
+/// One automatic-switch check: if the active season is [`season_rollover::
+/// GRACE_SECS`] past its `ends_at`, close it and open the next month's season.
+/// `Ok(None)` = nothing due. `now` = `None` uses the database clock.
 ///
-/// Both the "is it due" read and the close's own locked re-check use `now`, so a
-/// season is never ended before its `ends_at`.
+/// A due season the switch may not close (off a month boundary, or shorter than
+/// a week) is an `Err`, so the task logs it loudly and backs off; nothing is
+/// written. The close re-checks everything under its row lock.
 pub async fn auto_rollover_tick(
     conn: &mut AsyncPgConnection,
-    now: i64,
+    now: Option<i64>,
     h2h_min_games: i32,
 ) -> Result<Option<EndSeasonResponse>, BladeApiError> {
+    use crate::arena::season_rollover::GRACE_SECS;
     use crate::schema::arena_seasons::dsl as s;
+    let now_v = switch_now(conn, now).await?;
     let due: Option<season_store::SeasonRow> = s::arena_seasons
         .filter(s::status.eq("active"))
-        .filter(s::ends_at.le(now))
+        .filter(s::ends_at.le(now_v - GRACE_SECS))
         .select(season_store::SeasonRow::as_select())
         .first(conn)
         .await
@@ -3869,7 +3896,7 @@ pub async fn auto_rollover_tick(
         return Ok(None);
     };
     log::info!(
-        "arena season auto-rollover: '{}' (#{}, {}) reached its end {} (now {now}); closing",
+        "arena season auto-rollover: '{}' (#{}, {}) reached its end {} (now {now_v}); closing",
         season.name, season.number, season.id, season.ends_at
     );
     close_season(conn, season.id, NextSeason::AutoMonthly { now }, h2h_min_games)
@@ -3972,20 +3999,39 @@ pub async fn close_season(
                         Some(row)
                     }
                     NextSeason::AutoMonthly { now } => {
-                        // Never early: re-checked under the row lock.
-                        if locked_season.ends_at > now {
-                            warn!(
-                                "season auto-rollover refused: '{}' ends at {}, now {now}",
-                                locked_season.name, locked_season.ends_at
-                            );
-                            return Err(BladeApiError::new(
-                                StatusCode::CONFLICT,
-                                IMPORT_SERVICE_ID,
-                                36,
-                            ));
+                        use crate::arena::season_rollover::{Refusal, may_auto_close};
+                        // Re-checked under the row lock, by the database clock
+                        // (the transaction's `now()`).
+                        let now = switch_now(&mut conn, now).await?;
+                        match may_auto_close(locked_season.starts_at, locked_season.ends_at, now) {
+                            Ok(()) => {}
+                            Err(Refusal::NotDue) => {
+                                warn!(
+                                    "season auto-rollover: '{}' ends at {}, now {now} — not due yet",
+                                    locked_season.name, locked_season.ends_at
+                                );
+                                return Err(BladeApiError::new(
+                                    StatusCode::CONFLICT,
+                                    IMPORT_SERVICE_ID,
+                                    36,
+                                ));
+                            }
+                            Err(why) => {
+                                log::error!(
+                                    "season auto-rollover REFUSED: '{}' ({season_id}) runs {}..{} — {why:?}. \
+                                     Only a season ending 00:00 UTC on a 1st that ran at least a week is \
+                                     switched automatically; fix its ends_at or close it from the console.",
+                                    locked_season.name, locked_season.starts_at, locked_season.ends_at
+                                );
+                                return Err(BladeApiError::new(
+                                    StatusCode::CONFLICT,
+                                    IMPORT_SERVICE_ID,
+                                    38,
+                                ));
+                            }
                         }
                         let (row, created) =
-                            auto_next_season(&mut conn, season_id, now).await?;
+                            auto_next_season(&mut conn, &locked_season, now).await?;
                         if created {
                             resp.next_season_created = Some(row.name.clone());
                         }
@@ -4195,30 +4241,42 @@ pub async fn close_season(
         .await
 }
 
-/// The season the monthly switch opens after `ending`: a `scheduled` season that
-/// is due (starts within [`season_rollover::SCHEDULED_DUE_WINDOW_SECS`] of now and
-/// has not already run out), earliest first; otherwise a new one for the calendar
-/// month starting now — `starts_at` now (activation sets it to the go-live moment
-/// anyway), `ends_at` 00:00 UTC on the next 1st, named
+/// The season the monthly switch opens after `ending` at `now`: a `scheduled`
+/// season starting within a day of the boundary being crossed (`ending.ends_at`)
+/// and ending on a month boundary after `now`, closest to the boundary first
+/// ([`season_rollover::pick_scheduled`]). Every other scheduled row is stale or
+/// planned for later: left alone and logged. With none, a new one for the
+/// calendar month starting now — `starts_at` now (activation sets it to the
+/// go-live moment anyway), `ends_at` 00:00 UTC on the next 1st, named
 /// [`season_rollover::default_season_name`]. Returns whether it was created.
 async fn auto_next_season(
     conn: &mut AsyncPgConnection,
-    ending: Uuid,
+    ending: &season_store::SeasonRow,
     now: i64,
 ) -> Result<(season_store::SeasonRow, bool), BladeApiError> {
     use crate::arena::season_rollover;
     use crate::schema::arena_seasons::dsl as s;
-    let scheduled: Option<season_store::SeasonRow> = s::arena_seasons
+    let scheduled: Vec<season_store::SeasonRow> = s::arena_seasons
         .filter(s::status.eq("scheduled"))
-        .filter(s::id.ne(ending))
-        .filter(s::starts_at.le(now + season_rollover::SCHEDULED_DUE_WINDOW_SECS))
-        .filter(s::ends_at.gt(now))
-        .order((s::starts_at.asc(), s::number.asc()))
+        .filter(s::id.ne(ending.id))
+        .order(s::number.asc())
         .select(season_store::SeasonRow::as_select())
-        .first(conn)
-        .await
-        .optional()?;
-    if let Some(row) = scheduled {
+        .load(conn)
+        .await?;
+    let bounds: Vec<(i64, i64, i32)> = scheduled
+        .iter()
+        .map(|r| (r.starts_at, r.ends_at, r.number))
+        .collect();
+    let (pick, ignored) = season_rollover::pick_scheduled(ending.ends_at, now, &bounds);
+    for i in ignored {
+        let r = &scheduled[i];
+        warn!(
+            "arena season auto-rollover: ignoring scheduled '{}' (#{}, {}) {}..{} — not due at this switch",
+            r.name, r.number, r.id, r.starts_at, r.ends_at
+        );
+    }
+    if let Some(i) = pick {
+        let row = scheduled[i].clone();
         log::info!(
             "arena season auto-rollover: next is the scheduled '{}' (#{}, {})",
             row.name, row.number, row.id
@@ -9100,24 +9158,24 @@ mod tests {
                 assert_eq!(seasons(&mut c).await[0].status, "ended");
             }
 
-            /// The monthly switch: nothing before `ends_at`, then exactly one
-            /// close that creates the calendar-month season; a second tick and a
-            /// restart find nothing to do.
+            /// The monthly switch: nothing before `ends_at` + grace, then exactly
+            /// one close that creates the calendar-month season; a second tick
+            /// and a restart find nothing to do.
             #[tokio::test]
             async fn the_switch_waits_for_midnight_then_opens_the_calendar_month() {
                 let mut c = db2!();
                 let s5 = season(&mut c, 5, 1_000, FEB_1, "active").await;
 
-                assert!(auto_rollover_tick(&mut c, FEB_1 - 1, 3).await.unwrap().is_none());
+                assert!(auto_rollover_tick(&mut c, Some(FEB_1 - 1), 3).await.unwrap().is_none());
                 assert!(
-                    close_season(&mut c, s5, NextSeason::AutoMonthly { now: FEB_1 - 1 }, 3)
+                    close_season(&mut c, s5, NextSeason::AutoMonthly { now: Some(FEB_1 - 1) }, 3)
                         .await
                         .is_err(),
                     "the close itself refuses a season that has not reached its end"
                 );
                 assert_eq!(seasons(&mut c).await[0].status, "active");
 
-                let r = auto_rollover_tick(&mut c, FEB_1 + 30, 3).await.unwrap().unwrap();
+                let r = auto_rollover_tick(&mut c, Some(FEB_1 + 150), 3).await.unwrap().unwrap();
                 assert_eq!(r.season_id, s5);
                 assert_eq!(r.next_season_created.as_deref(), Some("Season 6 · February 2027"));
                 let all = seasons(&mut c).await;
@@ -9128,22 +9186,98 @@ mod tests {
                     (6, "Season 6 · February 2027", MAR_1, "active")
                 );
                 assert_eq!(r.next_season_id, Some(all[1].id));
-                assert_eq!(next_month_boundary(FEB_1 + 30), MAR_1);
+                assert_eq!(next_month_boundary(FEB_1 + 150), MAR_1);
 
-                assert!(auto_rollover_tick(&mut c, FEB_1 + 60, 3).await.unwrap().is_none());
+                assert!(auto_rollover_tick(&mut c, Some(FEB_1 + 300), 3).await.unwrap().is_none());
                 assert_eq!(seasons(&mut c).await.len(), 2, "idempotent: no second season");
             }
 
-            /// A scheduled season due at the boundary is the one opened; one
-            /// planned for later in the month is left alone.
+            /// Grace: results of fights still running at midnight land first.
+            /// 119 s after the boundary nothing happens; at 120 s it switches.
             #[tokio::test]
-            async fn the_switch_opens_a_due_scheduled_season() {
+            async fn the_switch_waits_two_minutes_past_the_boundary() {
                 let mut c = db2!();
                 let s5 = season(&mut c, 5, 1_000, FEB_1, "active").await;
-                let due = season(&mut c, 6, FEB_1, MAR_1, "scheduled").await;
-                let later = season(&mut c, 7, FEB_1 + 20 * 86_400, MAR_1, "scheduled").await;
+                assert!(auto_rollover_tick(&mut c, Some(FEB_1 + 119), 3).await.unwrap().is_none());
+                assert!(
+                    close_season(&mut c, s5, NextSeason::AutoMonthly { now: Some(FEB_1 + 119) }, 3)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(seasons(&mut c).await.len(), 1);
+                let r = auto_rollover_tick(&mut c, Some(FEB_1 + 120), 3).await.unwrap().unwrap();
+                assert_eq!(r.season_id, s5);
+            }
 
-                let r = auto_rollover_tick(&mut c, FEB_1 + 5, 3).await.unwrap().unwrap();
+            /// With no override the switch reads the DATABASE clock: a season
+            /// that ended on a past boundary is closed, one ending in 2030 is not.
+            #[tokio::test]
+            async fn the_switch_uses_the_database_clock() {
+                let mut c = db2!();
+                const JAN_1_2030: i64 = 1_893_456_000;
+                let future = season(&mut c, 5, 1_000, JAN_1_2030, "active").await;
+                assert!(auto_rollover_tick(&mut c, None, 3).await.unwrap().is_none());
+                sql(&mut c, &format!("UPDATE arena_seasons SET status = 'ended' WHERE id = '{future}'")).await;
+
+                // 2026-11-01 .. 2026-12-01, long past by the database's now().
+                let (nov1, dec1) = (1_793_491_200, 1_796_083_200);
+                let past = season(&mut c, 6, nov1, dec1, "active").await;
+                let r = auto_rollover_tick(&mut c, None, 3).await.unwrap().unwrap();
+                assert_eq!(r.season_id, past);
+                assert!(r.next_season_created.is_some());
+            }
+
+            /// An active row whose end is not 00:00 UTC on a 1st (Season 5 as it
+            /// stood at 07:00), or a stub shorter than a week, is refused: an
+            /// error for the task to report, and nothing written.
+            #[tokio::test]
+            async fn the_switch_refuses_off_boundary_and_stub_seasons() {
+                let mut c = db2!();
+                let odd = season(&mut c, 5, 1_000, FEB_1 + 7 * 3_600, "active").await;
+                assert!(auto_rollover_tick(&mut c, Some(FEB_1 + 86_400), 3).await.is_err());
+                let all = seasons(&mut c).await;
+                assert_eq!((all.len(), all[0].status.as_str()), (1, "active"), "nothing written");
+                sql(&mut c, &format!("UPDATE arena_seasons SET status = 'ended' WHERE id = '{odd}'")).await;
+
+                let stub = season(&mut c, 6, FEB_1 - 3 * 86_400, FEB_1, "active").await;
+                assert!(auto_rollover_tick(&mut c, Some(FEB_1 + 86_400), 3).await.is_err());
+                let all = seasons(&mut c).await;
+                assert_eq!(all.len(), 2, "no season created");
+                assert_eq!(all.iter().find(|x| x.id == stub).unwrap().status, "active");
+                assert_eq!(
+                    n_awards(&mut c).await,
+                    0,
+                    "no awards recorded for a refused season"
+                );
+            }
+
+            async fn n_awards(c: &mut AsyncPgConnection) -> usize {
+                #[derive(diesel::QueryableByName)]
+                struct N {
+                    #[diesel(sql_type = diesel::sql_types::BigInt)]
+                    n: i64,
+                }
+                diesel::sql_query("SELECT count(*) AS n FROM arena_season_awards")
+                    .get_result::<N>(c)
+                    .await
+                    .unwrap()
+                    .n as usize
+            }
+
+            /// The scheduled season starting closest to the boundary is opened;
+            /// a stale one (planned weeks ago), one for later in the month and
+            /// one ending off a boundary are left alone.
+            #[tokio::test]
+            async fn the_switch_opens_only_a_scheduled_season_due_at_the_boundary() {
+                let mut c = db2!();
+                let s5 = season(&mut c, 5, 1_000, FEB_1, "active").await;
+                let stale = season(&mut c, 6, FEB_1 - 20 * 86_400, MAR_1, "scheduled").await;
+                let near = season(&mut c, 7, FEB_1 + 3_600, MAR_1, "scheduled").await;
+                let due = season(&mut c, 8, FEB_1, MAR_1, "scheduled").await;
+                let later = season(&mut c, 9, FEB_1 + 20 * 86_400, MAR_1, "scheduled").await;
+                let odd_end = season(&mut c, 10, FEB_1, MAR_1 + 3_600, "scheduled").await;
+
+                let r = auto_rollover_tick(&mut c, Some(FEB_1 + 150), 3).await.unwrap().unwrap();
                 assert_eq!((r.season_id, r.next_season_id), (s5, Some(due)));
                 assert_eq!(r.next_season_created, None);
                 let status: Vec<_> = seasons(&mut c)
@@ -9151,14 +9285,32 @@ mod tests {
                     .into_iter()
                     .map(|x| (x.id, x.status))
                     .collect();
+                let sched = "scheduled".to_string();
                 assert_eq!(
                     status,
                     vec![
                         (s5, "ended".to_string()),
+                        (stale, sched.clone()),
+                        (near, sched.clone()),
                         (due, "active".to_string()),
-                        (later, "scheduled".to_string())
+                        (later, sched.clone()),
+                        (odd_end, sched),
                     ]
                 );
+            }
+
+            /// Only stale scheduled rows: they are ignored and the calendar month
+            /// is created.
+            #[tokio::test]
+            async fn stale_scheduled_rows_do_not_become_the_next_season() {
+                let mut c = db2!();
+                season(&mut c, 5, 1_000, FEB_1, "active").await;
+                let stale = season(&mut c, 6, FEB_1 - 20 * 86_400, MAR_1, "scheduled").await;
+                let r = auto_rollover_tick(&mut c, Some(FEB_1 + 150), 3).await.unwrap().unwrap();
+                assert_eq!(r.next_season_created.as_deref(), Some("Season 7 · February 2027"));
+                let all = seasons(&mut c).await;
+                assert_eq!(all.iter().find(|x| x.id == stale).unwrap().status, "scheduled");
+                assert_eq!(all.last().unwrap().status, "active");
             }
         }
 
