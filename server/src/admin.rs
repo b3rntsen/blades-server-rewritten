@@ -9116,7 +9116,7 @@ mod tests {
             }
 
             /// Ravena's case: 11th on cups, top 10 on Elo. The cups leader with
-            /// too few h2h matches gets no rank award; ties on rating go to the
+            /// too few h2h matches gets only the top100 floor; ties on rating go to the
             /// player with more h2h matches. arena_reached still follows cups.
             #[tokio::test]
             async fn the_close_pays_rank_rewards_by_the_h2h_board() {
@@ -9139,23 +9139,68 @@ mod tests {
                 let r = close_season(&mut c, s, NextSeason::Nothing, 3).await.unwrap();
                 assert_eq!((r.ranked_characters, r.h2h_ranked), (4, 3));
 
-                let got: Vec<_> = awards(&mut c, s, "rank")
+                let mut got: Vec<_> = awards(&mut c, s, "rank")
                     .await
                     .into_iter()
                     .map(|a| (a.character_id, a.tier, a.rank, a.source_alt_uuid))
                     .collect();
-                assert_eq!(
-                    got,
-                    vec![
-                        (ravena, "top10".to_string(), 1, None),
-                        (tie_more, "top10".to_string(), 2, Some(alt)),
-                        (tie_fewer, "top10".to_string(), 3, None),
-                    ]
-                );
+                got.sort();
+                let mut want = vec![
+                    (ravena, "top10".to_string(), 1, None),
+                    (tie_more, "top10".to_string(), 2, Some(alt)),
+                    (tie_fewer, "top10".to_string(), 3, None),
+                    // Board-23 floor: on the cups ladder (1st), not on the Elo board.
+                    (cups_leader, "top100".to_string(), 1, None),
+                ];
+                want.sort();
+                assert_eq!(got, want);
                 let reached = awards(&mut c, s, "arena_reached").await;
                 assert_eq!(reached.len(), 4, "participation is still paid from the cups ladder");
                 assert_eq!(reached[0].character_id, cups_leader);
                 assert_eq!(seasons(&mut c).await[0].status, "ended");
+            }
+
+            /// Board-23 floor through the real close: every alt the cups freeze
+            /// lists gets one rank award; an AI copy and an operator test alt with
+            /// cups are not listed, so get none; an Elo award is not doubled.
+            #[tokio::test]
+            async fn the_close_gives_every_ladder_alt_at_least_top100() {
+                let mut c = db2!();
+                let s = season(&mut c, 4, 1_000, 4_000_000_000, "active").await;
+                let (elo_player, _) = seed_character_on_alt(&mut c, "Elo", 50, 0, None).await;
+                let alt = Uuid::new_v4();
+                let (visitor, _) = seed_character_on_alt(&mut c, "Visitor", 20, 0, Some(alt)).await;
+                let (zero, _) = seed_character_on_alt(&mut c, "Zero", 10, 0, None).await;
+                let (ai, ai_user) = seed_character_on_alt(&mut c, "Copy", 50, 0, None).await;
+                let tst_alt = Uuid::new_v4();
+                let (tst, tst_user) = seed_character_on_alt(&mut c, "T (TST)", 50, 0, Some(tst_alt)).await;
+                sql(&mut c, &format!("INSERT INTO arena_ai_copy_users (user_id) VALUES ('{ai_user}')")).await;
+                sql(&mut c, &format!(
+                    "INSERT INTO test_characters (alt_uuid, user_id, marked_by) VALUES ('{tst_alt}', '{tst_user}', 't')"
+                ))
+                .await;
+                cups(&mut c, elo_player, 300).await;
+                cups(&mut c, visitor, 30).await;
+                cups(&mut c, zero, -10).await; // listed with 0 cups
+                cups(&mut c, ai, 500).await;
+                cups(&mut c, tst, 500).await;
+                elo(&mut c, s, elo_player, elo_player, 1_200, 5, 3_000).await;
+
+                let r = close_season(&mut c, s, NextSeason::Nothing, 3).await.unwrap();
+                assert_eq!((r.ranked_characters, r.h2h_ranked), (3, 1));
+                let mut got: Vec<_> = awards(&mut c, s, "rank")
+                    .await
+                    .into_iter()
+                    .map(|a| (a.character_id, a.tier, a.source_alt_uuid))
+                    .collect();
+                got.sort();
+                let mut want = vec![
+                    (elo_player, "top10".to_string(), None),
+                    (visitor, "top100".to_string(), Some(alt)),
+                    (zero, "top100".to_string(), None),
+                ];
+                want.sort();
+                assert_eq!(got, want);
             }
 
             /// The monthly switch: nothing before `ends_at` + grace, then exactly

@@ -592,7 +592,8 @@ pub async fn h2h_placings(
 /// nothing, so a dry run can show exactly what a real run would record.
 ///
 /// `arena_reached` and `guild_rank` come from the cups ladder (`standings`);
-/// `rank` comes from the h2h Elo board (`h2h`, board 23).
+/// `rank` comes from the h2h Elo board (`h2h`, board 23), with a `top100` floor
+/// for every alt on the cups ladder that has no Elo rank award.
 pub fn awards_from(
     season_id: Uuid,
     standings: &[StandingRow],
@@ -620,8 +621,11 @@ pub fn awards_from(
     }
 
     // Personal placing: the season's h2h Elo board (board 23), not the cups ladder.
+    let mut ranked: std::collections::HashSet<(Uuid, Option<Uuid>)> =
+        std::collections::HashSet::new();
     for p in h2h {
         if let Some(tier) = rank_tier(p.rank) {
+            ranked.insert((p.character_id, p.source_alt_uuid()));
             let mut payload = award_payload("rank", tier, p.rank);
             payload["ranking"] = json!("h2h_elo");
             payload["rating"] = json!(p.rating);
@@ -637,6 +641,31 @@ pub fn awards_from(
                 payload,
             });
         }
+    }
+
+    // Floor (board 23, HauDrauf): "Manche schauen nur kurz in der Arena vorbei. Um
+    // sie zu motivieren sollten sie wenigstens die Belohnungen der Top 100
+    // bekommen, wenn sie in der Rangliste im Spiel gelistet sind." Every alt on the
+    // in-game (cups) ladder — exactly the frozen `standings`, so AI copies, test
+    // alts and device-locked children are already out — that got no Elo rank award
+    // (too few h2h matches, or past Elo place 100) gets `top100`. One rank award
+    // per alt: an Elo award is never topped up or doubled. `rank` is the cups place.
+    for st in standings {
+        if !ranked.insert((st.character_id, st.source_alt_uuid)) {
+            continue;
+        }
+        let mut payload = award_payload("rank", "top100", st.rank);
+        payload["ranking"] = json!("ladder_floor");
+        out.push(AwardRow {
+            id: Uuid::new_v4(),
+            season_id,
+            character_id: st.character_id,
+            source_alt_uuid: st.source_alt_uuid,
+            kind: "rank".into(),
+            rank: st.rank,
+            tier: "top100".into(),
+            payload,
+        });
     }
 
     // Guild awards go to the MEMBERS, because a guild cannot hold an item.
@@ -948,8 +977,9 @@ mod tests {
         s.arena = 3;
         s.arena_level = 6;
         let awards = awards_from(Uuid::nil(), &[s], &[], &[]);
-        assert_eq!(awards.len(), 1, "outside top 100 still earns participation");
+        assert_eq!(awards.len(), 2, "participation, plus the board-23 top100 floor");
         assert_eq!(awards[0].kind, "arena_reached");
+        assert_eq!((awards[1].kind.as_str(), awards[1].tier.as_str()), ("rank", "top100"));
         assert_eq!(awards[0].tier, "arena3_level6");
         assert_eq!(awards[0].payload["highWaterTrophies"], json!(1_275));
     }
@@ -981,16 +1011,67 @@ mod tests {
         assert_eq!(reached.rank, 11);
     }
 
-    /// Not on the h2h board (too few human matches) = no rank award, whatever the
-    /// cups say. Participation and guild awards are unaffected.
+    /// Not on the h2h board (too few human matches) = the top100 floor, whatever
+    /// the cups say (board 23 floor). Participation and guild awards unaffected.
     #[test]
-    fn a_cups_leader_without_enough_h2h_matches_gets_no_rank_award() {
+    fn a_cups_leader_without_enough_h2h_matches_gets_the_top100_floor() {
         let id = Uuid::new_v4();
         let st = vec![standing(id, 1, 9_000, Some("g1"))];
         let g = guild_standings_from(Uuid::nil(), &st);
         let aw = awards_from(Uuid::nil(), &st, &g, &[]);
         let kinds: Vec<&str> = aw.iter().map(|a| a.kind.as_str()).collect();
-        assert_eq!(kinds, vec!["arena_reached", "guild_rank"]);
+        assert_eq!(kinds, vec!["arena_reached", "rank", "guild_rank"]);
+        let r = aw.iter().find(|a| a.kind == "rank").unwrap();
+        assert_eq!((r.tier.as_str(), r.rank), ("top100", 1));
+        assert_eq!(r.payload["ranking"], json!("ladder_floor"));
+    }
+
+    /// Board 23 floor: Elo top10/top50/top100 keep their tier and are never
+    /// doubled; everyone else on the cups ladder — past Elo place 100 or not on
+    /// the board — gets exactly one top100. Each alt separately.
+    #[test]
+    fn every_ladder_alt_gets_exactly_one_rank_award() {
+        let cid = Uuid::from_u128(1);
+        let (a, b) = (Uuid::from_u128(0xa), Uuid::from_u128(0xb));
+        let elo10 = Uuid::from_u128(2);
+        let elo50 = Uuid::from_u128(3);
+        let no_alt = Uuid::from_u128(4);
+        let mut sa = standing(cid, 1, 900, None);
+        sa.source_alt_uuid = Some(a);
+        let mut sb = standing(cid, 2, 800, None);
+        sb.source_alt_uuid = Some(b);
+        let st = vec![
+            sa,
+            sb,
+            standing(elo10, 3, 700, None),
+            standing(elo50, 4, 600, None),
+            standing(no_alt, 5, 0, None),
+        ];
+        let h2h = vec![
+            placing(elo10, elo10, 4, 1_300),
+            placing(cid, a, 30, 1_100), // alt a: Elo top50
+            placing(elo50, elo50, 45, 1_050),
+        ];
+        let aw = awards_from(Uuid::nil(), &st, &[], &h2h);
+        let mut rank: Vec<_> = aw
+            .iter()
+            .filter(|w| w.kind == "rank")
+            .map(|w| (w.character_id, w.source_alt_uuid, w.tier.clone()))
+            .collect();
+        rank.sort();
+        let mut want = vec![
+            (cid, Some(a), "top50".to_string()),
+            (cid, Some(b), "top100".to_string()),
+            (elo10, None, "top10".to_string()),
+            (elo50, None, "top50".to_string()),
+            (no_alt, None, "top100".to_string()),
+        ];
+        want.sort();
+        assert_eq!(rank, want);
+        // An Elo player who is not on the cups ladder still gets the Elo award,
+        // and nothing is added for them.
+        let only_elo = awards_from(Uuid::nil(), &[], &[], &[placing(elo10, elo10, 4, 1_300)]);
+        assert_eq!(only_elo.len(), 1);
     }
 
     /// A character with no alt id is keyed by its own id on the board; its award

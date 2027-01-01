@@ -372,6 +372,16 @@ config value and order as `arena-ranking/h2h-top` (`season_store::h2h_placings`)
 - each award carries the alt that earned it (`source_alt_uuid`, NULL for a character
   with no alt id) and `payload.ranking = "h2h_elo"`, `rating`, `h2hMatches`.
 
+**Top-100 floor (board 23, HauDrauf, 2027-01-01):** "Manche schauen nur kurz in der
+Arena vorbei. Um sie zu motivieren sollten sie wenigstens die Belohnungen der Top 100
+bekommen, wenn sie in der Rangliste im Spiel gelistet sind." Every alt on the in-game
+(cups) ladder — exactly the rows the freeze writes to `arena_season_standings`, so AI
+copies, operator test alts and device-locked children stay out — that has no Elo rank
+award (too few h2h matches, or past Elo place 100) gets `top100`, with its cups rank
+and `payload.ranking = "ladder_floor"`. Elo places keep top10 / top50 / top100; nobody
+gets two rank awards (one per character and alt). An Elo placing without a cups-ladder
+row still gets its Elo award.
+
 `arena_reached` and `guild_rank` still come from the cups ladder, and the frozen
 `arena_season_standings.rank` is still the cups rank.
 
