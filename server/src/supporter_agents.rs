@@ -13,6 +13,8 @@
 //! | sell slowly at full price | the same, only when a merchant can pay the whole price; expired merchant windows roll on the agent's visit exactly as on the player's (`shop::window_for`) |
 //! | salvage | `salvage::salvage_reward` (`POST /salvages`) |
 //! | guild-town shopping | `shop::visited_catalog` / `visited_window_mut` / `buy_bundles` (`POST …/social/…/shops/{s}/purchase`) |
+//! | store | `global_shop::purchase_terms` + `apply_purchase` (`POST …/globalshops/current/purchase`), see [`store`] |
+//! | chests | `chests::roll_treasury_chest` + `settle_opened_chest` (`POST /chests/{id}/collect`), the store chests through the purchase core, dismantling through `salvage::salvage_reward`; see [`chests`] |
 //!
 //! Pure rules live in [`blades_lib::features::supporter_agents`]; this file loads
 //! the row, checks, calls them and writes back, inside one locked transaction.
@@ -2578,6 +2580,7 @@ pub async fn post_guild_buy(
     )
 }
 
+pub(crate) mod chests;
 pub(crate) mod store;
 
 #[cfg(test)]
