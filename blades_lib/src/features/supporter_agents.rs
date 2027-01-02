@@ -110,6 +110,13 @@ pub struct ChestSettings {
     pub dismantle_shop_chests: bool,
     /// Dismantle the gear of the player's own (treasury) chests the agent opens.
     pub dismantle_own_chests: bool,
+    /// Throw away the rings and necklaces of store chests the agent opens
+    /// (board 45, HauDrauf: "Schmuck wegwerfen"). Artifacts are kept.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub discard_jewellery_shop_chests: bool,
+    /// The same for the player's own chests.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub discard_jewellery_own_chests: bool,
 }
 
 impl ChestSettings {
@@ -245,6 +252,7 @@ impl AgentAction {
             units_received: self.stackables_received.values().sum::<u64>()
                 + self.items_received.len() as u64,
             undone: self.undone_at_ms.is_some(),
+            discarded: 0,
         }
     }
 
@@ -266,6 +274,15 @@ pub struct AgentActionSummary {
     pub gold_spent: u64,
     pub units_received: u64,
     pub undone: bool,
+    /// Rings and necklaces a chest run threw away ("Schmuck wegwerfen").
+    /// A field, not a new action kind, so an older server still reads the
+    /// record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub discarded: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One line of the slow-sell queue.
@@ -811,6 +828,51 @@ pub fn execute_salvage(
         *action.stackables_received.entry(*t).or_insert(0) += *n;
     }
     Ok(total)
+}
+
+/// Whether "Schmuck wegwerfen" throws this template away: a ring (type 10) or
+/// a necklace (type 11) that is not an artifact. Artifacts (two of them are
+/// rings) are kept, and a template the game data cannot name is kept.
+pub fn is_discardable_jewellery(
+    template: Uuid,
+    items: &HashMap<Uuid, crate::game_data::GameDataItem>,
+) -> bool {
+    let base = crate::game_data::newblades_content::base_template(template);
+    if crate::features::store_bundles::is_artifact(&template)
+        || crate::features::store_bundles::is_artifact(&base)
+    {
+        return false;
+    }
+    items
+        .get(&template)
+        .or_else(|| items.get(&base))
+        .is_some_and(|i| i.r#type == 10 || i.r#type == 11)
+}
+
+/// Throw away the rings and necklaces among `received` (ids a chest just put
+/// in the backpack). They yield nothing. Returns how many went and the ids
+/// that are left.
+pub fn discard_received_jewellery(
+    inv: &mut CompleteInventory,
+    received: &[Uuid],
+    items: &HashMap<Uuid, crate::game_data::GameDataItem>,
+    tracker: &mut InventoryChangeTracker,
+) -> (u64, Vec<Uuid>) {
+    let mut gone = 0;
+    let mut left = Vec::with_capacity(received.len());
+    for id in received {
+        let Some(template) = inv.backpack.items.0.get(id).map(|i| i.item_template_id) else {
+            continue;
+        };
+        if is_discardable_jewellery(template, items) {
+            inv.backpack.items.0.remove(id);
+            tracker.modified_backpack.items.insert(*id);
+            gone += 1;
+        } else {
+            left.push(*id);
+        }
+    }
+    (gone, left)
 }
 
 /// What [`dismantle_received`] did.

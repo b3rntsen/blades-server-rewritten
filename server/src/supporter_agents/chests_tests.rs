@@ -107,6 +107,7 @@ fn open_req(tiers: &[(i64, u64)], dismantle: bool) -> OpenOwnRequest {
             })
             .collect(),
         dismantle,
+        discard_jewellery: false,
     }
 }
 
@@ -439,6 +440,7 @@ async fn store_chests_stop_at_the_safety_ceiling() {
             unit_price: 1,
         }],
         dismantle: false,
+        discard_jewellery: false,
     };
     let r = buy_chests_core(&mut conn, &g, &req, DAY0).await;
     let after = row(&mut conn, USER, CHAR).await;
@@ -581,6 +583,7 @@ async fn store_chests_are_bought_for_one_gem_and_opened() {
             unit_price,
         }],
         dismantle,
+        discard_jewellery: false,
     };
 
     // A price the player was not shown: refused, nothing bought.
@@ -679,6 +682,8 @@ async fn the_dismantle_ticks_persist() {
         alt_uuid: None,
         dismantle_shop_chests: shop,
         dismantle_own_chests: own,
+        discard_jewellery_shop_chests: None,
+        discard_jewellery_own_chests: None,
     };
     assert!(settings_core(&mut conn, &set(None, None)).await.is_err());
     let s = settings_core(&mut conn, &set(Some(true), None))
@@ -695,6 +700,21 @@ async fn the_dismantle_ticks_persist() {
     assert_eq!(view.settings, s);
     let wire = serde_json::to_value(&view).unwrap();
     assert_eq!(wire["settings"]["dismantleOwnChests"], true);
+    // "Schmuck wegwerfen": its own ticks, off by default, stored beside the
+    // dismantle ticks and leaving them alone.
+    assert!(!s.discard_jewellery_own_chests && !s.discard_jewellery_shop_chests);
+    let mut discard = set(None, None);
+    discard.discard_jewellery_own_chests = Some(true);
+    let s = settings_core(&mut conn, &discard).await.unwrap();
+    assert!(s.discard_jewellery_own_chests && !s.discard_jewellery_shop_chests);
+    assert!(s.dismantle_own_chests && s.dismantle_shop_chests);
+    let mut discard = set(None, None);
+    discard.discard_jewellery_shop_chests = Some(true);
+    settings_core(&mut conn, &discard).await.unwrap();
+    let me = row(&mut conn, USER, CHAR).await;
+    let wire = serde_json::to_value(chests_view(&g, &me, &Home::Live, None, false, DAY0)).unwrap();
+    assert_eq!(wire["settings"]["discardJewelleryOwnChests"], true);
+    assert_eq!(wire["settings"]["discardJewelleryShopChests"], true);
     // Another player cannot set mine.
     let mut other = set(Some(false), None);
     other.user_id = OTHER_USER;
@@ -707,5 +727,194 @@ async fn the_dismantle_ticks_persist() {
             .supporter_agents
             .chest_settings
             .dismantle_own_chests
+    );
+}
+
+fn is_jewel(g: &ServerGlobal, template: Uuid) -> bool {
+    agents::is_discardable_jewellery(template, &g.game_data.items_template)
+}
+
+/// Rings and necklaces are jewellery; artifacts (two of them rings) and
+/// weapons are not.
+#[actix_web::test]
+async fn only_rings_and_necklaces_that_are_not_artifacts_are_jewellery() {
+    let Some((g, _conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    let items = &g.game_data.items_template;
+    let of_type = |t: u64| {
+        items
+            .iter()
+            .find(|(id, i)| i.r#type == t && !store_bundles::is_artifact(id))
+            .map(|(id, _)| *id)
+            .unwrap()
+    };
+    assert!(is_jewel(&g, of_type(10)), "a ring");
+    assert!(is_jewel(&g, of_type(11)), "a necklace");
+    assert!(!is_jewel(&g, of_type(2)), "a weapon");
+    let ring_artifact = Uuid::from_u128(0x05862206_b6db_4cd4_9f7a_ed2e03fc90af); // Ring of Namira
+    assert_eq!(items[&ring_artifact].r#type, 10);
+    assert!(!is_jewel(&g, ring_artifact), "an artifact ring is kept");
+    for a in store_bundles::ARTIFACT_TEMPLATES {
+        assert!(!is_jewel(&g, a), "artifact {a} is kept");
+    }
+}
+
+/// "Schmuck wegwerfen" on own chests: the same roll, minus the rings and
+/// necklaces, which never reach the backpack and yield nothing; everything
+/// else (artifacts included) arrives as before. Counted in the result and
+/// the history.
+#[actix_web::test]
+async fn own_chests_throw_away_jewellery_and_keep_the_rest() {
+    let Some((g, mut a)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    let chests = [(5, 30); 20];
+    give_chests(&mut a, &chests, 0).await;
+    let kept = open_own_core(&mut a, &g, &open_req(&[(5, 20)], false), false, DAY0)
+        .await
+        .unwrap();
+    drop(a);
+    let (g, mut b) = fixture_with(sd(), game_data()).await.unwrap();
+    give_chests(&mut b, &chests, 0).await;
+    let mut req = open_req(&[(5, 20)], false);
+    req.discard_jewellery = true;
+    let thrown = open_own_core(&mut b, &g, &req, false, DAY0).await.unwrap();
+    let jewels = kept
+        .items
+        .iter()
+        .filter(|i| is_jewel(&g, i.template_id))
+        .count() as u64;
+    assert!(jewels > 0, "20 Legendary chests carry some jewellery");
+    assert_eq!(thrown.discarded, jewels);
+    assert!(thrown.discard_jewellery);
+    assert!(thrown.items.iter().all(|i| !is_jewel(&g, i.template_id)));
+    let mut rest: Vec<Uuid> = kept
+        .items
+        .iter()
+        .filter(|i| !is_jewel(&g, i.template_id))
+        .map(|i| i.template_id)
+        .collect();
+    let mut got: Vec<Uuid> = thrown.items.iter().map(|i| i.template_id).collect();
+    rest.sort();
+    got.sort();
+    assert_eq!(
+        got, rest,
+        "everything that is not jewellery (artifacts too) arrives"
+    );
+    assert_eq!(
+        thrown.gold_received, kept.gold_received,
+        "no gold for jewellery"
+    );
+    let units = |r: &ChestRunResponse| -> Vec<(Uuid, u64)> {
+        r.received
+            .iter()
+            .map(|x| (x.template_id, x.count))
+            .collect()
+    };
+    assert_eq!(units(&thrown), units(&kept), "and no materials");
+    let me = row(&mut b, USER, CHAR).await;
+    assert!(
+        me.inventory
+            .0
+            .backpack
+            .items
+            .0
+            .values()
+            .all(|i| !is_jewel(&g, i.item_template_id) || !got.contains(&i.item_template_id))
+    );
+    let h = me
+        .server_state
+        .0
+        .supporter_agents
+        .replay(req.request_id)
+        .unwrap();
+    assert_eq!(h.discarded, jewels);
+    // A retry echoes the count.
+    let again = open_own_core(&mut b, &g, &req, false, DAY0).await.unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.discarded, jewels);
+}
+
+/// Thrown-away jewellery takes no backpack slot, so it never counts toward
+/// the safety ceiling: with both ticks a backpack at the ceiling still opens
+/// chests (only an artifact could stop it).
+#[actix_web::test]
+async fn the_ceiling_ignores_thrown_away_jewellery() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut conn, &[(5, 30); 5], 0).await;
+    let capacity = fill_backpack(&mut conn, backpack_ceiling).await;
+    let mut req = open_req(&[(5, 5)], true);
+    req.discard_jewellery = true;
+    let r = open_own_core(&mut conn, &g, &req, false, DAY0)
+        .await
+        .unwrap();
+    if r.items.is_empty() {
+        assert_eq!(r.opened, 5);
+        assert!(r.lines[0].stopped.is_none());
+    } else {
+        assert!(
+            r.items
+                .iter()
+                .all(|i| store_bundles::is_artifact(&i.template_id))
+        );
+    }
+    assert!(r.opened > 0);
+    let after = row(&mut conn, USER, CHAR).await;
+    assert!(gift_capacity::backpack_used(&after.inventory.0) <= backpack_ceiling(capacity));
+}
+
+/// Store chests with "Schmuck wegwerfen": bought and opened as before, the
+/// rings and necklaces leave the backpack again at once.
+#[actix_web::test]
+async fn store_chests_throw_away_jewellery() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut conn, &[], 10).await;
+    let product = shop_chests(&g.static_data, DAY0, 30)
+        .into_iter()
+        .find(|c| c.tier == 5)
+        .unwrap()
+        .terms
+        .product_id;
+    let before = row(&mut conn, USER, CHAR).await;
+    let ids_before: HashSet<Uuid> = before
+        .inventory
+        .0
+        .backpack
+        .items
+        .0
+        .keys()
+        .copied()
+        .collect();
+    let req = BuyChestsRequest {
+        user_id: USER,
+        character_id: CHAR,
+        alt_uuid: None,
+        request_id: Uuid::new_v4(),
+        lines: vec![BuyChestLine {
+            product_id: product,
+            quantity: 10,
+            unit_price: 1,
+        }],
+        dismantle: false,
+        discard_jewellery: true,
+    };
+    let r = buy_chests_core(&mut conn, &g, &req, DAY0).await.unwrap();
+    assert!(r.opened > 0);
+    assert_eq!(r.gems_spent, r.opened);
+    assert!(r.items.iter().all(|i| !is_jewel(&g, i.template_id)));
+    let after = row(&mut conn, USER, CHAR).await;
+    for (id, it) in &after.inventory.0.backpack.items.0 {
+        if !ids_before.contains(id) {
+            assert!(!is_jewel(&g, it.item_template_id), "{id} should be gone");
+        }
+    }
+    assert_eq!(
+        after.inventory.0.backpack.items.0.len() - ids_before.len(),
+        r.items.len()
     );
 }

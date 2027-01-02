@@ -327,6 +327,10 @@ pub struct ChestSettingsRequest {
     pub dismantle_shop_chests: Option<bool>,
     #[serde(default)]
     pub dismantle_own_chests: Option<bool>,
+    #[serde(default)]
+    pub discard_jewellery_shop_chests: Option<bool>,
+    #[serde(default)]
+    pub discard_jewellery_own_chests: Option<bool>,
 }
 
 /// Store the ticks given; the others stay. Changes nothing in the inventory,
@@ -335,7 +339,11 @@ pub(crate) async fn settings_core(
     conn: &mut AsyncPgConnection,
     req: &ChestSettingsRequest,
 ) -> Result<ChestSettings, AgentError> {
-    if req.dismantle_shop_chests.is_none() && req.dismantle_own_chests.is_none() {
+    if req.dismantle_shop_chests.is_none()
+        && req.dismantle_own_chests.is_none()
+        && req.discard_jewellery_shop_chests.is_none()
+        && req.discard_jewellery_own_chests.is_none()
+    {
         return Err(AgentError::BadRequest("no setting given"));
     }
     let (mut entry, home) = load_for(
@@ -352,6 +360,12 @@ pub(crate) async fn settings_core(
     }
     if let Some(v) = req.dismantle_own_chests {
         s.dismantle_own_chests = v;
+    }
+    if let Some(v) = req.discard_jewellery_shop_chests {
+        s.discard_jewellery_shop_chests = v;
+    }
+    if let Some(v) = req.discard_jewellery_own_chests {
+        s.discard_jewellery_own_chests = v;
     }
     let out = *s;
     write_for(conn, entry, home).await?;
@@ -419,6 +433,10 @@ pub struct ChestRunResponse {
     pub dismantle: bool,
     /// Gear pieces taken apart.
     pub dismantled: u64,
+    /// The "Schmuck wegwerfen" tick this run was applied with.
+    pub discard_jewellery: bool,
+    /// Rings and necklaces thrown away.
+    pub discarded: u64,
     /// Gear that reached the backpack.
     pub items: Vec<KeptItemWire>,
     /// Stackables received (materials, soul gems, potions ...).
@@ -437,6 +455,7 @@ struct Tally {
     gems_before: u64,
     items_before: HashSet<Uuid>,
     dismantled: u64,
+    discarded: u64,
 }
 
 impl Tally {
@@ -453,6 +472,7 @@ impl Tally {
             gems_before: entry.wallet.0.balance(GEMS),
             items_before: entry.inventory.0.backpack.items.0.keys().copied().collect(),
             dismantled: 0,
+            discarded: 0,
         }
     }
 
@@ -462,6 +482,7 @@ impl Tally {
         entry: &CharacterDbEntryShop,
         lines: Vec<ChestLine>,
         dismantle: bool,
+        discard_jewellery: bool,
         now: i64,
     ) -> ChestRunResponse {
         let mut received = Vec::new();
@@ -499,6 +520,8 @@ impl Tally {
             lines,
             dismantle,
             dismantled: self.dismantled,
+            discard_jewellery,
+            discarded: self.discarded,
             items,
             received,
             gold_received: gold.saturating_sub(self.gold_before),
@@ -514,6 +537,7 @@ fn replayed_run(
     entry: &CharacterDbEntryShop,
     request_id: Uuid,
     dismantle: bool,
+    discard_jewellery: bool,
     now: i64,
 ) -> Option<ChestRunResponse> {
     let done = entry.server_state.0.supporter_agents.replay(request_id)?;
@@ -525,6 +549,8 @@ fn replayed_run(
         // it spent are not in the action record, so none are echoed.
         dismantle,
         dismantled: 0,
+        discard_jewellery,
+        discarded: done.discarded,
         items: Vec::new(),
         received: Vec::new(),
         gold_received: done.gold_received,
@@ -609,6 +635,7 @@ fn remember(entry: &mut CharacterDbEntryShop, request_id: Uuid, now: i64, r: &Ch
             gold_spent: 0,
             units_received: r.received.iter().map(|x| x.count).sum(),
             undone: false,
+            discarded: r.discarded,
         });
 }
 
@@ -634,6 +661,10 @@ pub struct OpenOwnRequest {
     pub tiers: Vec<OpenTierLine>,
     /// The tick the player saw: dismantle the gear of these chests.
     pub dismantle: bool,
+    /// The "Schmuck wegwerfen" tick the player saw: throw away the rings and
+    /// necklaces of these chests. Absent = keep them.
+    #[serde(default)]
+    pub discard_jewellery: bool,
 }
 
 fn check_counts(counts: impl Iterator<Item = u64> + Clone) -> Result<(), AgentError> {
@@ -666,7 +697,13 @@ pub(crate) async fn open_own_core(
         true,
     )
     .await?;
-    if let Some(r) = replayed_run(&entry, req.request_id, req.dismantle, now) {
+    if let Some(r) = replayed_run(
+        &entry,
+        req.request_id,
+        req.dismantle,
+        req.discard_jewellery,
+        now,
+    ) {
         return Ok(r);
     }
     let roll_alt = match home.parked_alt() {
@@ -741,6 +778,20 @@ pub(crate) async fn open_own_core(
                 opener_level,
             );
             let what = format!("agent: chest {} of {}", chest.id, entry.id);
+            // "Schmuck wegwerfen": the rings and necklaces never reach the
+            // backpack, so they yield nothing and do not count toward the
+            // ceiling. Before the dismantle step, as the player asked.
+            let mut discarded = 0;
+            if req.discard_jewellery {
+                let n = reward.items.len();
+                reward.items.retain(|ri| {
+                    !agents::is_discardable_jewellery(
+                        ri.item.item_template_id,
+                        &globals.game_data.items_template,
+                    )
+                });
+                discarded = (n - reward.items.len()) as u64;
+            }
             let rolled = reward.items.len();
             crate::chests::settle_opened_chest(
                 &mut reward,
@@ -758,6 +809,7 @@ pub(crate) async fn open_own_core(
                 break;
             }
             tally.dismantled += (rolled - reward.items.len()) as u64;
+            tally.discarded += discarded;
             line.opened += 1;
         }
         lines.push(line);
@@ -768,13 +820,21 @@ pub(crate) async fn open_own_core(
         }
         return Err(AgentError::Refused(json!({"reason": "noChests"})));
     }
-    let r = tally.finish(globals, &entry, lines, req.dismantle, now);
+    let r = tally.finish(
+        globals,
+        &entry,
+        lines,
+        req.dismantle,
+        req.discard_jewellery,
+        now,
+    );
     remember(&mut entry, req.request_id, now, &r);
     log::info!(
-        "[supporter-agents] character {} opened {} own chest(s), dismantled {} piece(s)",
+        "[supporter-agents] character {} opened {} own chest(s), dismantled {} piece(s), discarded {} jewellery",
         entry.id,
         r.opened,
-        r.dismantled
+        r.dismantled,
+        r.discarded
     );
     write_for(conn, entry, home).await?;
     Ok(r)
@@ -834,6 +894,9 @@ pub struct BuyChestsRequest {
     pub lines: Vec<BuyChestLine>,
     /// The tick the player saw: dismantle the gear of these chests.
     pub dismantle: bool,
+    /// The "Schmuck wegwerfen" tick the player saw. Absent = keep them.
+    #[serde(default)]
+    pub discard_jewellery: bool,
 }
 
 pub(crate) async fn buy_chests_core(
@@ -857,7 +920,13 @@ pub(crate) async fn buy_chests_core(
         true,
     )
     .await?;
-    if let Some(r) = replayed_run(&entry, req.request_id, req.dismantle, now) {
+    if let Some(r) = replayed_run(
+        &entry,
+        req.request_id,
+        req.dismantle,
+        req.discard_jewellery,
+        now,
+    ) {
         return Ok(r);
     }
     let level = u64::from(entry.character.0.level);
@@ -924,9 +993,20 @@ pub(crate) async fn buy_chests_core(
                 },
                 &mut tracker,
             )?;
+            let mut ids: Vec<Uuid> = reward.items.iter().map(|ri| ri.id).collect();
+            let mut discarded = 0;
+            if req.discard_jewellery {
+                let (gone, left) = agents::discard_received_jewellery(
+                    &mut entry.inventory.0,
+                    &ids,
+                    &globals.game_data.items_template,
+                    &mut tracker,
+                );
+                discarded = gone;
+                ids = left;
+            }
             let mut dismantled = 0;
             if req.dismantle {
-                let ids: Vec<Uuid> = reward.items.iter().map(|ri| ri.id).collect();
                 dismantled = dismantle(globals, &mut entry, &ids, &mut tracker).items;
             }
             let used_after = gift_capacity::backpack_used(&entry.inventory.0);
@@ -939,6 +1019,7 @@ pub(crate) async fn buy_chests_core(
                 break;
             }
             tally.dismantled += dismantled;
+            tally.discarded += discarded;
             line.opened += 1;
         }
         lines.push(line);
@@ -956,16 +1037,24 @@ pub(crate) async fn buy_chests_core(
             _ => json!({"reason": "shopLimit"}),
         }));
     }
-    if tally.dismantled > 0 {
+    if tally.dismantled > 0 || tally.discarded > 0 {
         entry.inventory.0.backpack_version += 1;
     }
-    let r = tally.finish(globals, &entry, lines, req.dismantle, now);
+    let r = tally.finish(
+        globals,
+        &entry,
+        lines,
+        req.dismantle,
+        req.discard_jewellery,
+        now,
+    );
     remember(&mut entry, req.request_id, now, &r);
     log::info!(
-        "[supporter-agents] character {} bought and opened {} store chest(s), dismantled {} piece(s)",
+        "[supporter-agents] character {} bought and opened {} store chest(s), dismantled {} piece(s), discarded {} jewellery",
         entry.id,
         r.opened,
-        r.dismantled
+        r.dismantled,
+        r.discarded
     );
     write_for(conn, entry, home).await?;
     Ok(r)
