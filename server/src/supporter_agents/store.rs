@@ -527,6 +527,7 @@ pub(crate) async fn store_buy_core(
             gold_spent: 0,
             units_received: received.values().sum(),
             undone: false,
+            discarded: 0,
         });
     log::info!(
         "[supporter-agents] character {} bought {} store offers ({:?} spent)",
