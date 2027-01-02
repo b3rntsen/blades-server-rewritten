@@ -78,57 +78,19 @@ pub async fn collect_chest(
                 .map(|chest| (chest.tier, chest.level))
                 .ok_or_else(|| BladeApiError::new(StatusCode::NOT_FOUND, CHEST_SERVICE_ID, 1))?;
 
-            // Representative loot for this chest; re-mint instanced item ids.
-            // Numeric chest ids are deliberately compact and get reused after the
-            // only chest is opened. Keying solely on `chest_id` therefore made every
-            // such dungeon chest yield exactly the same bundle (#120). Treasury
-            // version is persistent and advances when chests are granted/opened;
-            // character/tier/level keep equal generations from collapsing together.
-            // A later alt shares the live row's id, so it is folded in as well
-            // (#387); the original's key is unchanged.
             let roll_alt = crate::alt_roll::for_character(&mut conn, character_id).await;
-            let loot_key = crate::alt_roll::fold_key(
-                format!(
-                    "{character_id}:{chest_id}:{chest_tier}:{chest_level}:{}",
-                    entry.inventory.0.treasury_version
-                ),
-                roll_alt,
-            );
-            // An artifact the character already holds is never handed out again;
-            // retail re-rolled it as a Legendary piece instead (#310).
-            // No tier 1-3 gear above the opener's level, whatever level the chest
-            // was minted at (#675).
-            let mut reward = chests::roll_loot_for_opener(
-                &globals.static_data.chest_loots,
-                chest_tier,
-                chest_level,
-                &loot_key,
-                &blades_lib::economy::held_item_templates(&entry.inventory.0, &entry.server_state.0),
+            let mut reward = roll_treasury_chest(
+                &globals,
+                TreasuryRoll {
+                    character_id,
+                    chest_id: &chest_id,
+                    tier: chest_tier,
+                    level: chest_level,
+                    roll_alt,
+                },
+                &entry.inventory.0,
+                &entry.server_state.0,
                 i64::from(entry.character.0.level),
-            )
-            .unwrap_or_default();
-            // The three best soul gems for a level 45-48 opener, whatever level the
-            // chest was minted at (owner-approved deviation from retail, #388).
-            blades_lib::features::beginner_economy::top_soul_gems(
-                &mut reward.stackable_items,
-                i64::from(entry.character.0.level),
-                blades_lib::features::beginner_economy::key_seed(&loot_key),
-            );
-            // A Silver, Gold, Elder or Legendary chest's soul gems for a level
-            // 45-100 opener (owner-approved deviation from retail, #421, #429).
-            blades_lib::features::chest_soul_gems::pay_chest_soul_gems(
-                &mut reward.stackable_items,
-                chest_tier.max(0) as u64,
-                i64::from(entry.character.0.level),
-                blades_lib::features::beginner_economy::key_seed(&loot_key),
-            );
-            // Levels 45-100: tempering 1-3, effect ingredients 30 (two in a Wooden
-            // chest), dragon 1-7 (HauDrauf, #438).
-            blades_lib::features::high_level_materials::pay_chest(
-                &mut reward.stackable_items,
-                chest_tier.max(0) as u64,
-                i64::from(entry.character.0.level),
-                blades_lib::features::beginner_economy::key_seed(&loot_key) ^ 0x0438,
             );
             let seller = crate::chest_autosell::seller(&globals, autosell);
             let inventory = settle_opened_chest(
@@ -162,6 +124,88 @@ pub async fn collect_chest(
     .await
 }
 
+/// Which treasury chest is being opened, and for whom.
+pub(crate) struct TreasuryRoll<'a> {
+    pub character_id: Uuid,
+    pub chest_id: &'a str,
+    pub tier: i64,
+    pub level: u64,
+    /// [`crate::alt_roll`]'s alt for this character, read after the row lock.
+    pub roll_alt: Option<Uuid>,
+}
+
+/// Roll one treasury chest's loot for an opener at `opener_level`, exactly as
+/// `POST /chests/{id}/collect` does — the route and the supporter chest agent
+/// (board 45) share it, so an agent never rolls differently from the game.
+/// Item ids are still the table's; [`settle_opened_chest`] re-mints them.
+pub(crate) fn roll_treasury_chest(
+    globals: &ServerGlobal,
+    chest: TreasuryRoll<'_>,
+    inventory: &blades_lib::user_data::CompleteInventory,
+    server_state: &blades_lib::server_state::ServerState,
+    opener_level: i64,
+) -> RewardGrant {
+    let TreasuryRoll {
+        character_id,
+        chest_id,
+        tier: chest_tier,
+        level: chest_level,
+        roll_alt,
+    } = chest;
+    // Representative loot for this chest; re-mint instanced item ids.
+    // Numeric chest ids are deliberately compact and get reused after the
+    // only chest is opened. Keying solely on `chest_id` therefore made every
+    // such dungeon chest yield exactly the same bundle (#120). Treasury
+    // version is persistent and advances when chests are granted/opened;
+    // character/tier/level keep equal generations from collapsing together.
+    // A later alt shares the live row's id, so it is folded in as well
+    // (#387); the original's key is unchanged.
+    let loot_key = crate::alt_roll::fold_key(
+        format!(
+            "{character_id}:{chest_id}:{chest_tier}:{chest_level}:{}",
+            inventory.treasury_version
+        ),
+        roll_alt,
+    );
+    // An artifact the character already holds is never handed out again;
+    // retail re-rolled it as a Legendary piece instead (#310).
+    // No tier 1-3 gear above the opener's level, whatever level the chest
+    // was minted at (#675).
+    let mut reward = chests::roll_loot_for_opener(
+        &globals.static_data.chest_loots,
+        chest_tier,
+        chest_level,
+        &loot_key,
+        &blades_lib::economy::held_item_templates(inventory, server_state),
+        opener_level,
+    )
+    .unwrap_or_default();
+    // The three best soul gems for a level 45-48 opener, whatever level the
+    // chest was minted at (owner-approved deviation from retail, #388).
+    blades_lib::features::beginner_economy::top_soul_gems(
+        &mut reward.stackable_items,
+        opener_level,
+        blades_lib::features::beginner_economy::key_seed(&loot_key),
+    );
+    // A Silver, Gold, Elder or Legendary chest's soul gems for a level
+    // 45-100 opener (owner-approved deviation from retail, #421, #429).
+    blades_lib::features::chest_soul_gems::pay_chest_soul_gems(
+        &mut reward.stackable_items,
+        chest_tier.max(0) as u64,
+        opener_level,
+        blades_lib::features::beginner_economy::key_seed(&loot_key),
+    );
+    // Levels 45-100: tempering 1-3, effect ingredients 30 (two in a Wooden
+    // chest), dragon 1-7 (HauDrauf, #438).
+    blades_lib::features::high_level_materials::pay_chest(
+        &mut reward.stackable_items,
+        chest_tier.max(0) as u64,
+        opener_level,
+        blades_lib::features::beginner_economy::key_seed(&loot_key) ^ 0x0438,
+    );
+    reward
+}
+
 /// Grant an opened chest's rolled `reward` and remove the chest; returns the
 /// inventory diff for the response.
 ///
@@ -169,7 +213,7 @@ pub async fn collect_chest(
 /// chest's gear is sold for gold FIRST, so the `reward` the client is sent is
 /// exactly what was applied: the reward screen lists the gold, never an item that
 /// is not in the backpack. Nothing already in the inventory is touched.
-fn settle_opened_chest(
+pub(crate) fn settle_opened_chest(
     reward: &mut RewardGrant,
     seller: Option<&blades_lib::features::chest_autosell::ChestAutosell<'_>>,
     what: &str,

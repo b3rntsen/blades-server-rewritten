@@ -95,11 +95,35 @@ pub struct SupporterAgentsState {
     /// The slow-sell queue, in the order the player queued it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<QueuedSale>,
+    /// The chest agents' "dismantle automatically" ticks (board 45).
+    #[serde(skip_serializing_if = "ChestSettings::is_default")]
+    pub chest_settings: ChestSettings,
+}
+
+/// The chest agents' persistent ticks (board 45, HauDrauf): one per category.
+/// Both default OFF, so a chest opened by an agent gives its gear exactly as in
+/// the game until the player ticks the box.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChestSettings {
+    /// Dismantle the gear of store chests the agent buys and opens.
+    pub dismantle_shop_chests: bool,
+    /// Dismantle the gear of the player's own (treasury) chests the agent opens.
+    pub dismantle_own_chests: bool,
+}
+
+impl ChestSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl SupporterAgentsState {
     pub fn is_empty(&self) -> bool {
-        self.last_action.is_none() && self.history.is_empty() && self.queue.is_empty()
+        self.last_action.is_none()
+            && self.history.is_empty()
+            && self.queue.is_empty()
+            && self.chest_settings.is_default()
     }
 
     /// The summary of an earlier request with this id, if it was already applied.
@@ -140,6 +164,10 @@ pub enum AgentActionKind {
     /// Bought in the game's store (board 45). Never undoable: only
     /// remembered, so a retried request is not bought twice.
     ShopBuy,
+    /// Opened chests — the player's own, or store chests bought for them
+    /// (board 45). Never undoable (a chest cannot be closed again): only
+    /// remembered, like [`AgentActionKind::ShopBuy`].
+    ChestOpen,
 }
 
 /// An instanced item an action took out of the backpack, verbatim.
@@ -785,6 +813,64 @@ pub fn execute_salvage(
     Ok(total)
 }
 
+/// What [`dismantle_received`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Dismantled {
+    /// Items taken apart.
+    pub items: u64,
+    /// Items left in the backpack because the game has no salvage recipe for
+    /// them (artifacts): dismantling them would destroy them for nothing.
+    pub kept: Vec<Uuid>,
+    /// Materials received, template -> units.
+    pub materials: BTreeMap<Uuid, u64>,
+}
+
+/// Dismantle the gear a chest just put in the backpack (`received`, the
+/// reward's freshly minted instance ids) through the game's salvage table —
+/// exactly what salvaging each piece at the smithy right after opening would
+/// give (board 45: "die zerlegten Sachen dürfen kein Gold, sondern Materialien
+/// bringen"). An id no longer in the backpack is skipped; an item without a
+/// salvage recipe is kept. `pick(item, lo, hi)` is the uniform roll, seeded
+/// by the caller like [`execute_salvage`]'s.
+pub fn dismantle_received(
+    inv: &mut CompleteInventory,
+    received: &[Uuid],
+    captured: &HashMap<Uuid, HashMap<Uuid, u64>>,
+    pick: &mut impl FnMut(Uuid, u64, u64) -> u64,
+    tracker: &mut InventoryChangeTracker,
+) -> Dismantled {
+    let mut out = Dismantled::default();
+    for id in received {
+        let Some(template) = inv.backpack.items.0.get(id).map(|i| i.item_template_id) else {
+            continue;
+        };
+        if salvage::recipe_for_item(&template).is_none() {
+            out.kept.push(*id);
+            continue;
+        }
+        let Some(item) = inv.backpack.items.0.remove(id) else {
+            continue;
+        };
+        tracker.modified_backpack.items.insert(*id);
+        let one = salvage::SalvagedItem {
+            recipe_id: Uuid::nil(),
+            item_template_id: item.item_template_id,
+            tempering_level: item.tempering_level,
+        };
+        let id = *id;
+        let reward = salvage::salvage_reward(&[one], captured, &mut |lo, hi| pick(id, lo, hi));
+        for (t, n) in reward.stackable_items {
+            *out.materials.entry(t).or_insert(0) += n;
+        }
+        out.items += 1;
+    }
+    for (t, n) in &out.materials {
+        inv.backpack.stackable_items.add(*t, *n);
+        tracker.modified_backpack.stackable_items.insert(*t);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Undo
 // ---------------------------------------------------------------------------
@@ -1297,6 +1383,70 @@ mod tests {
             1_000 + UNDO_WINDOW_MS + 1,
         );
         assert!(matches!(r, Err(UndoRefusal::TooOld { .. })));
+    }
+
+    /// Board 45: a chest's gear is dismantled into the game's salvage yield
+    /// (materials, never gold), an artifact without a recipe is kept, and an
+    /// id the chest did not leave in the backpack is skipped.
+    #[test]
+    fn dismantling_chest_gear_gives_the_salvage_materials_and_keeps_the_unsalvageable() {
+        // A real APK template with a recipe (Captain Kordan's Saber).
+        let saber = uuid::uuid!("ebea463a-8084-400c-b583-6fab3fab0258");
+        let chillrend = crate::features::store_bundles::ARTIFACT_TEMPLATES[0];
+        assert!(salvage::recipe_for_item(&saber).is_some());
+        assert!(salvage::recipe_for_item(&chillrend).is_none());
+        let mut i = inv(0, 0);
+        let (a, b, art) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        for (id, t) in [(a, saber), (b, saber), (art, chillrend)] {
+            let mut it = item();
+            it.item_template_id = t;
+            i.backpack.items.0.insert(id, it);
+        }
+        let mut tracker = InventoryChangeTracker::default();
+        let mut pick = |_: Uuid, lo: u64, _hi: u64| lo;
+        let d = dismantle_received(
+            &mut i,
+            &[a, b, art, Uuid::from_u128(99)],
+            &HashMap::new(),
+            &mut pick,
+            &mut tracker,
+        );
+        assert_eq!(d.items, 2);
+        assert_eq!(d.kept, vec![art]);
+        // The expected yield: the recipe's level-0 row at its minimum, twice.
+        let mut want: BTreeMap<Uuid, u64> = BTreeMap::new();
+        for o in &salvage::recipe_for_item(&saber).unwrap().levels[0] {
+            *want.entry(o.item_template_id).or_insert(0) += 2 * o.min;
+        }
+        want.retain(|_, n| *n > 0);
+        assert_eq!(d.materials, want);
+        assert!(!d.materials.contains_key(&GOLD), "never gold");
+        assert_eq!(i.backpack.items.0.len(), 1);
+        assert!(i.backpack.items.0.contains_key(&art));
+        for (t, n) in &want {
+            assert_eq!(i.backpack.stackable_items.count(*t), *n);
+        }
+    }
+
+    /// The ticks persist in `server_state`, default off, and an untouched
+    /// state still serialises to nothing.
+    #[test]
+    fn chest_settings_default_off_and_round_trip() {
+        let mut st = SupporterAgentsState::default();
+        assert!(st.is_empty());
+        assert_eq!(serde_json::to_value(&st).unwrap(), json!({}));
+        st.chest_settings.dismantle_own_chests = true;
+        assert!(!st.is_empty());
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(
+            v,
+            json!({"chestSettings": {"dismantleShopChests": false, "dismantleOwnChests": true}})
+        );
+        let back: SupporterAgentsState = serde_json::from_value(v).unwrap();
+        assert_eq!(back, st);
+        // An older row without the key reads as both off.
+        let old: SupporterAgentsState = serde_json::from_value(json!({"history": []})).unwrap();
+        assert!(old.chest_settings.is_default());
     }
 
     #[test]

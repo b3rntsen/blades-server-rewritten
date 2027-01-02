@@ -1,0 +1,506 @@
+//! The chest agents (board 45). The Postgres tests skip without
+//! `TEST_DATABASE_URL`, like the other agent tests.
+
+use super::*;
+use crate::supporter_agents::tests::{CHAR, OTHER_USER, USER, fixture_with, row};
+use blades_lib::features::salvage;
+
+/// 2027-01-01, a day the shipped catalogue is served for.
+const DAY0: i64 = 1_798_750_000;
+
+fn sd() -> StaticData {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/static");
+    crate::static_loader::load(&dir)
+}
+
+fn game_data() -> Option<blades_lib::game_data::GameData> {
+    let parsed =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/static/parsed.json");
+    std::fs::read_to_string(parsed)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+/// The store's Golden, Epic and Legendary chests in their one-Gem window, every
+/// day for two weeks, at three levels — and nothing else (not the gold bundle,
+/// not a chest at its full price).
+#[test]
+fn the_shop_category_is_the_three_store_chests_for_one_gem() {
+    let sd = sd();
+    for d in 0..14 {
+        let now = DAY0 + d * 86_400;
+        for level in [12u64, 30, 60] {
+            let listed = shop_chests(&sd, now, level);
+            let tiers: Vec<u64> = listed.iter().map(|c| c.tier).collect();
+            assert_eq!(tiers, vec![3, 4, 5], "day {d} level {level}");
+            for c in &listed {
+                assert_eq!(c.price, Price::new(GEMS, 1));
+                assert!(
+                    store_bundles::is_randomised_bundle(&c.terms.product_id),
+                    "rolled per purchase"
+                );
+                assert_eq!(
+                    store_bundles::store_chest_tier(&c.terms.product_id),
+                    Some(c.tier)
+                );
+                assert!(c.ends_at >= now);
+            }
+        }
+    }
+}
+
+#[test]
+fn own_chests_are_grouped_by_tier() {
+    let mut inv = crate::supporter_agents::tests::inventory();
+    inv.add_treasury_chest(3, 30);
+    inv.add_treasury_chest(1, 12);
+    inv.add_treasury_chest(3, 41);
+    assert_eq!(
+        own_groups(&inv),
+        vec![
+            OwnChestGroup {
+                tier: 1,
+                count: 1,
+                min_level: 12,
+                max_level: 12
+            },
+            OwnChestGroup {
+                tier: 3,
+                count: 2,
+                min_level: 30,
+                max_level: 41
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_request_is_checked_before_anything_is_opened() {
+    assert!(check_counts([].into_iter()).is_err());
+    assert!(check_counts([1, 0].into_iter()).is_err());
+    assert!(check_counts([MAX_CHESTS_PER_REQUEST, 1].into_iter()).is_err());
+    assert!(check_counts([MAX_CHESTS_PER_REQUEST].into_iter()).is_ok());
+}
+
+async fn give_chests(conn: &mut AsyncPgConnection, chests: &[(i64, u64)], gems: u64) {
+    let mut me = row(conn, USER, CHAR).await;
+    for (tier, level) in chests {
+        me.inventory.0.add_treasury_chest(*tier, *level);
+    }
+    if gems > 0 {
+        me.wallet.0.credit(GEMS, gems);
+    }
+    crate::shop::write_back(conn, me).await.unwrap();
+}
+
+fn open_req(tiers: &[(i64, u64)], dismantle: bool) -> OpenOwnRequest {
+    OpenOwnRequest {
+        user_id: USER,
+        character_id: CHAR,
+        alt_uuid: None,
+        request_id: Uuid::new_v4(),
+        tiers: tiers
+            .iter()
+            .map(|(tier, count)| OpenTierLine {
+                tier: *tier,
+                count: *count,
+            })
+            .collect(),
+        dismantle,
+    }
+}
+
+const CHESTS: [(i64, u64); 6] = [(5, 30), (5, 30), (5, 30), (3, 30), (3, 30), (1, 30)];
+
+/// Own chests, no tick: the very loot `POST /chests/{id}/collect` rolls, the
+/// chests leave the treasury, a retry opens nothing, and nobody else's
+/// character is reachable.
+#[actix_web::test]
+async fn own_chests_open_as_the_game_opens_them() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut conn, &CHESTS, 0).await;
+    let before = row(&mut conn, USER, CHAR).await;
+
+    // The loot the game's route would roll for the first Legendary chest.
+    let first = before
+        .inventory
+        .0
+        .treasury
+        .chests()
+        .iter()
+        .find(|c| c.tier == 5)
+        .unwrap()
+        .clone();
+    let expected = crate::chests::roll_treasury_chest(
+        &g,
+        crate::chests::TreasuryRoll {
+            character_id: CHAR,
+            chest_id: &first.id,
+            tier: 5,
+            level: 30,
+            roll_alt: None,
+        },
+        &before.inventory.0,
+        &before.server_state.0,
+        30,
+    );
+
+    // Someone else's character: not found, nothing opened.
+    let mut other = open_req(&[(5, 1)], false);
+    other.user_id = OTHER_USER;
+    assert!(
+        open_own_core(&mut conn, &g, &other, false, DAY0)
+            .await
+            .is_err()
+    );
+
+    let req = open_req(&[(5, 1)], false);
+    let r = open_own_core(&mut conn, &g, &req, false, DAY0)
+        .await
+        .expect("opened");
+    assert_eq!(r.opened, 1);
+    assert_eq!(r.dismantled, 0);
+    let mut got: Vec<Uuid> = r.items.iter().map(|i| i.template_id).collect();
+    let mut want: Vec<Uuid> = expected
+        .items
+        .iter()
+        .map(|i| i.item.item_template_id)
+        .collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "the same gear the game rolls");
+    assert_eq!(
+        r.gold_received,
+        expected.currencies.get(&GOLD).copied().unwrap_or(0)
+    );
+    for (t, n) in &expected.stackable_items {
+        let rx = r.received.iter().find(|x| x.template_id == *t);
+        assert_eq!(rx.map(|x| x.count), Some(*n), "stackable {t}");
+    }
+    let after = row(&mut conn, USER, CHAR).await;
+    assert!(after.inventory.0.treasury.get_chest(&first.id).is_none());
+    assert_eq!(after.inventory.0.treasury.chests().len(), CHESTS.len() - 1);
+    assert!(after.inventory.0.treasury_version > before.inventory.0.treasury_version);
+
+    // A retry of the same request opens nothing.
+    let again = open_own_core(&mut conn, &g, &req, false, DAY0)
+        .await
+        .expect("replayed");
+    assert!(again.replayed);
+    assert_eq!(again.opened, 1);
+    assert_eq!(
+        row(&mut conn, USER, CHAR)
+            .await
+            .inventory
+            .0
+            .treasury
+            .chests()
+            .len(),
+        CHESTS.len() - 1
+    );
+    let st = &row(&mut conn, USER, CHAR)
+        .await
+        .server_state
+        .0
+        .supporter_agents;
+    assert_eq!(st.history[0].kind, AgentActionKind::ChestOpen);
+    assert!(st.last_action.is_none(), "not undoable");
+
+    // Asking for more than there are opens what there is, and says so.
+    let r = open_own_core(&mut conn, &g, &open_req(&[(3, 5)], false), false, DAY0)
+        .await
+        .unwrap();
+    assert_eq!(r.lines[0].opened, 2);
+    assert_eq!(r.lines[0].stopped, Some("none"));
+    let r = open_own_core(&mut conn, &g, &open_req(&[(3, 1)], false), false, DAY0).await;
+    assert!(matches!(r, Err(AgentError::Refused(ref v)) if v["reason"] == "noChests"));
+}
+
+/// The sum of a recipe's outputs at `temper`: (min, max) per material.
+fn salvage_bounds(template: Uuid, temper: u64, into: &mut HashMap<Uuid, (u64, u64)>) {
+    let r = salvage::recipe_for_item(&template).expect("a recipe");
+    let row = &r.levels[(temper as usize).min(r.levels.len() - 1)];
+    for o in row {
+        let e = into.entry(o.item_template_id).or_insert((0, 0));
+        e.0 += o.min;
+        e.1 += o.max;
+    }
+}
+
+/// Own chests with the tick: the same chests, the same gold and stackables,
+/// but every salvageable piece comes back as its salvage materials (within the
+/// recipe's range) instead of reaching the backpack — never as gold.
+#[actix_web::test]
+async fn own_chests_dismantled_yield_materials_not_gold() {
+    // Run A: the tick off, for the reference loot.
+    let Some((g, mut a)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut a, &CHESTS, 0).await;
+    let all = [(5, 3), (3, 2), (1, 1)];
+    let plain = open_own_core(&mut a, &g, &open_req(&all, false), false, DAY0)
+        .await
+        .unwrap();
+    assert_eq!(plain.opened, 6);
+    assert!(!plain.items.is_empty(), "the chests paid gear");
+    let plain_items: Vec<_> = {
+        let me = row(&mut a, USER, CHAR).await;
+        plain
+            .items
+            .iter()
+            .map(|i| me.inventory.0.backpack.items.0[&i.id].clone())
+            .collect()
+    };
+    drop(a);
+
+    // Run B: the same character and chests, the tick on.
+    let (g, mut b) = fixture_with(sd(), game_data()).await.unwrap();
+    give_chests(&mut b, &CHESTS, 0).await;
+    let r = open_own_core(&mut b, &g, &open_req(&all, true), false, DAY0)
+        .await
+        .unwrap();
+    assert_eq!(r.opened, 6);
+    assert!(r.dismantle);
+    assert_eq!(
+        r.gold_received, plain.gold_received,
+        "no gold for dismantled gear"
+    );
+
+    let (salvageable, kept): (Vec<_>, Vec<_>) = plain_items
+        .iter()
+        .partition(|it| salvage::recipe_for_item(&it.item_template_id).is_some());
+    assert!(!salvageable.is_empty(), "some gear to dismantle");
+    assert_eq!(r.dismantled, salvageable.len() as u64);
+    let mut kept_t: Vec<Uuid> = kept.iter().map(|i| i.item_template_id).collect();
+    let mut got_t: Vec<Uuid> = r.items.iter().map(|i| i.template_id).collect();
+    kept_t.sort();
+    got_t.sort();
+    assert_eq!(
+        got_t, kept_t,
+        "only what cannot be salvaged reaches the backpack"
+    );
+
+    // Stackables = the chests' own + the salvage yield, inside its range.
+    let mut bounds: HashMap<Uuid, (u64, u64)> = HashMap::new();
+    for it in &salvageable {
+        salvage_bounds(it.item_template_id, it.tempering_level, &mut bounds);
+    }
+    let count =
+        |v: &[ReceivedWire], t: Uuid| v.iter().find(|x| x.template_id == t).map_or(0, |x| x.count);
+    for (t, (lo, hi)) in &bounds {
+        let extra = count(&r.received, *t).saturating_sub(count(&plain.received, *t));
+        assert!(
+            (*lo..=*hi).contains(&extra),
+            "material {t}: {extra} not in {lo}..={hi}"
+        );
+    }
+    for x in &plain.received {
+        if !bounds.contains_key(&x.template_id) {
+            assert_eq!(
+                count(&r.received, x.template_id),
+                x.count,
+                "{}",
+                x.template_id
+            );
+        }
+    }
+}
+
+/// Without the tick the agent never pushes the backpack over its capacity:
+/// it stops before the chest whose gear would not fit.
+#[actix_web::test]
+async fn own_chests_stop_at_a_full_backpack() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut conn, &[(5, 30), (5, 30)], 0).await;
+    let mut me = row(&mut conn, USER, CHAR).await;
+    let capacity = gift_capacity::backpack_capacity(&me.character.0, DAY0);
+    let template = *me
+        .inventory
+        .0
+        .backpack
+        .items
+        .0
+        .values()
+        .next()
+        .map(|i| &i.item_template_id)
+        .unwrap();
+    let proto = me
+        .inventory
+        .0
+        .backpack
+        .items
+        .0
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    while gift_capacity::backpack_used(&me.inventory.0) < capacity {
+        me.inventory
+            .0
+            .backpack
+            .items
+            .0
+            .insert(Uuid::new_v4(), proto.clone());
+    }
+    assert_eq!(proto.item_template_id, template);
+    crate::shop::write_back(&mut conn, me).await.unwrap();
+    let r = open_own_core(&mut conn, &g, &open_req(&[(5, 2)], false), false, DAY0).await;
+    assert!(matches!(r, Err(AgentError::Refused(ref v)) if v["reason"] == "backpackFull"));
+    let after = row(&mut conn, USER, CHAR).await;
+    assert_eq!(
+        after.inventory.0.treasury.chests().len(),
+        2,
+        "nothing opened"
+    );
+    assert_eq!(gift_capacity::backpack_used(&after.inventory.0), capacity);
+}
+
+/// Store chests: bought through the game's purchase core for one Gem each,
+/// opened at once, the counters are the game's, a retry buys nothing, and with
+/// the tick the salvageable gear arrives as materials.
+#[actix_web::test]
+async fn store_chests_are_bought_for_one_gem_and_opened() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut conn, &[], 10).await;
+    let listed = shop_chests(&g.static_data, DAY0, 30);
+    let legendary = listed.iter().find(|c| c.tier == 5).unwrap();
+    let product = legendary.terms.product_id;
+    let cap = legendary
+        .terms
+        .remaining(&row(&mut conn, USER, CHAR).await.server_state.0);
+    let req = |quantity, unit_price, dismantle| BuyChestsRequest {
+        user_id: USER,
+        character_id: CHAR,
+        alt_uuid: None,
+        request_id: Uuid::new_v4(),
+        lines: vec![BuyChestLine {
+            product_id: product,
+            quantity,
+            unit_price,
+        }],
+        dismantle,
+    };
+
+    // A price the player was not shown: refused, nothing bought.
+    let r = buy_chests_core(&mut conn, &g, &req(1, 2, false), DAY0).await;
+    assert!(matches!(r, Err(AgentError::Refused(ref v)) if v["reason"] == "priceChanged"));
+    // Not a one-Gem store chest (a random product): not on sale here.
+    let mut odd = req(1, 1, false);
+    odd.lines[0].product_id = Uuid::from_u128(0x45);
+    let r = buy_chests_core(&mut conn, &g, &odd, DAY0).await;
+    assert!(matches!(r, Err(AgentError::Refused(ref v)) if v["reason"] == "notOnSale"));
+    assert_eq!(row(&mut conn, USER, CHAR).await.wallet.0.balance(GEMS), 10);
+
+    let n = cap.unwrap_or(3).min(3);
+    let first = req(n, 1, false);
+    let r = buy_chests_core(&mut conn, &g, &first, DAY0)
+        .await
+        .expect("bought");
+    assert_eq!(r.opened, n);
+    assert_eq!(r.gems_spent, n);
+    assert_eq!(r.gems, 10 - n);
+    assert!(
+        !r.items.is_empty() || !r.received.is_empty(),
+        "the chests paid out"
+    );
+    let after = row(&mut conn, USER, CHAR).await;
+    assert_eq!(
+        after.server_state.0.global_shop_purchases.get(&product),
+        Some(&n)
+    );
+    assert!(
+        after.inventory.0.treasury.chests().is_empty(),
+        "opened, not stored"
+    );
+    // A retry buys nothing.
+    let again = buy_chests_core(&mut conn, &g, &first, DAY0).await.unwrap();
+    assert!(again.replayed);
+    assert_eq!(
+        row(&mut conn, USER, CHAR).await.wallet.0.balance(GEMS),
+        10 - n
+    );
+
+    // With the tick: the salvageable pieces never reach the backpack.
+    let left = 10 - n;
+    let r = buy_chests_core(&mut conn, &g, &req(left + 5, 1, true), DAY0)
+        .await
+        .unwrap();
+    let me = row(&mut conn, USER, CHAR).await;
+    for it in &r.items {
+        let item = &me.inventory.0.backpack.items.0[&it.id];
+        assert!(
+            salvage::recipe_for_item(&item.item_template_id).is_none(),
+            "{} should have been dismantled",
+            it.template_id
+        );
+    }
+    assert!(r.dismantled > 0, "Legendary chests carry gear");
+    assert!(r.gold_received > 0, "the chests' own gold still comes");
+    match cap {
+        Some(c) if c < 10 => assert_eq!(r.lines[0].stopped, Some("limit")),
+        _ => {
+            assert_eq!(r.opened, left);
+            assert_eq!(r.lines[0].stopped, Some("currency"));
+            assert_eq!(me.wallet.0.balance(GEMS), 0);
+        }
+    }
+    // Out of Gems: refused with what is missing.
+    let r = buy_chests_core(&mut conn, &g, &req(1, 1, true), DAY0).await;
+    assert!(
+        matches!(r, Err(AgentError::Refused(ref v)) if v["reason"] == "notEnoughCurrency" || v["reason"] == "shopLimit")
+    );
+}
+
+/// The ticks persist per character, default off, and only for the player's
+/// own character.
+#[actix_web::test]
+async fn the_dismantle_ticks_persist() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    let me = row(&mut conn, USER, CHAR).await;
+    let view = chests_view(&g, &me, &Home::Live, None, DAY0);
+    assert!(view.settings.is_default());
+    assert_eq!(view.shop.len(), 3);
+    let set = |own: Option<bool>, shop: Option<bool>| ChestSettingsRequest {
+        user_id: USER,
+        character_id: CHAR,
+        alt_uuid: None,
+        dismantle_shop_chests: shop,
+        dismantle_own_chests: own,
+    };
+    assert!(settings_core(&mut conn, &set(None, None)).await.is_err());
+    let s = settings_core(&mut conn, &set(Some(true), None))
+        .await
+        .unwrap();
+    assert!(s.dismantle_own_chests && !s.dismantle_shop_chests);
+    let s = settings_core(&mut conn, &set(None, Some(true)))
+        .await
+        .unwrap();
+    assert!(s.dismantle_own_chests && s.dismantle_shop_chests);
+    let me = row(&mut conn, USER, CHAR).await;
+    assert_eq!(me.server_state.0.supporter_agents.chest_settings, s);
+    let view = chests_view(&g, &me, &Home::Live, None, DAY0);
+    assert_eq!(view.settings, s);
+    let wire = serde_json::to_value(&view).unwrap();
+    assert_eq!(wire["settings"]["dismantleOwnChests"], true);
+    // Another player cannot set mine.
+    let mut other = set(Some(false), None);
+    other.user_id = OTHER_USER;
+    assert!(settings_core(&mut conn, &other).await.is_err());
+    assert!(
+        row(&mut conn, USER, CHAR)
+            .await
+            .server_state
+            .0
+            .supporter_agents
+            .chest_settings
+            .dismantle_own_chests
+    );
+}
