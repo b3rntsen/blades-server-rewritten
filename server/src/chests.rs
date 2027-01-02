@@ -46,7 +46,7 @@ pub async fn collect_chest(
     let user_id = session.session.user_id;
     let (character_id, chest_id) = path.into_inner();
     let globals = app_state.get_ref().clone();
-    // "Auto-sell gear from chests" (#882), read outside the transaction below.
+    // "Dismantle gear from chests" (#882), read outside the transaction below.
     let autosell = crate::chest_autosell::enabled_for(&app_state.db_pool, user_id).await;
     let mut conn = app_state.db_pool.get().await.unwrap();
 
@@ -209,9 +209,9 @@ pub(crate) fn roll_treasury_chest(
 /// Grant an opened chest's rolled `reward` and remove the chest; returns the
 /// inventory diff for the response.
 ///
-/// With the player's "Auto-sell gear from chests" switch on (`seller`, #882) the
-/// chest's gear is sold for gold FIRST, so the `reward` the client is sent is
-/// exactly what was applied: the reward screen lists the gold, never an item that
+/// With the player's "Dismantle gear from chests" switch on (`seller`, #882) the
+/// chest's gear is dismantled into materials FIRST, so the `reward` the client is sent is
+/// exactly what was applied: the reward screen lists the materials, never an item that
 /// is not in the backpack. Nothing already in the inventory is touched.
 pub(crate) fn settle_opened_chest(
     reward: &mut RewardGrant,
@@ -492,21 +492,23 @@ mod overflow_tests {
     }
 }
 
-/// Tracker #882 (HauDrauf, 2026-12-17): "Auto-sell gear from chests".
+/// Tracker #882 (HauDrauf, 2026-12-17; board 45 2027-01-02: materials, not
+/// gold): "Dismantle gear from chests".
 #[cfg(test)]
 mod autosell_tests {
     use super::*;
     use blades_lib::economy::{GOLD, RewardItem};
     use blades_lib::features::chest_autosell::ChestAutosell;
-    use blades_lib::features::merchant::SellPrices;
+    use blades_lib::features::salvage;
     use blades_lib::game_data::GameDataItem;
     use blades_lib::user_data::{
         CompleteCharacter, CompleteInventory, Item, ItemPropertiesAll, WalletEntry,
     };
-    use serde_json::json;
     use std::collections::HashMap;
 
-    const SWORD: Uuid = Uuid::from_u128(0x2_0001);
+    /// A real APK template with a salvage recipe (Captain Kordan's Saber).
+    const SABER: Uuid = uuid::uuid!("ebea463a-8084-400c-b583-6fab3fab0258");
+    /// Jewellery the game cannot salvage: kept.
     const NECKLACE: Uuid = Uuid::from_u128(0xB_0001);
     const OWNED_AXE: Uuid = Uuid::from_u128(0x2_0003);
     const IRON: Uuid = Uuid::from_u128(0x5_0001);
@@ -523,17 +525,8 @@ mod autosell_tests {
         }
     }
 
-    fn tables() -> (SellPrices, HashMap<Uuid, GameDataItem>) {
-        let prices = SellPrices::from_json(
-            &json!({
-                SWORD.to_string(): { "sellValue": 635 },
-                NECKLACE.to_string(): { "sellValue": 900 },
-                OWNED_AXE.to_string(): { "sellValue": 400 },
-                IRON.to_string(): { "sellValue": 3 },
-            }),
-            &json!({}),
-        );
-        let items = [(SWORD, 2), (NECKLACE, 11), (OWNED_AXE, 2), (IRON, 5)]
+    fn types() -> HashMap<Uuid, GameDataItem> {
+        [(SABER, 2), (NECKLACE, 11), (OWNED_AXE, 2), (IRON, 5)]
             .into_iter()
             .map(|(id, t)| {
                 (
@@ -544,12 +537,11 @@ mod autosell_tests {
                     },
                 )
             })
-            .collect();
-        (prices, items)
+            .collect()
     }
 
     /// A character holding one axe, 500 gold and a chest; the chest rolled a
-    /// sword, a necklace, 1,000 gold, 2 gems and 7 iron.
+    /// saber, a necklace, 1,000 gold, 2 gems and 7 iron.
     fn opening() -> (CompleteInventory, CompleteWallet, RewardGrant, Uuid, String) {
         let mut inv = CompleteInventory {
             backpack: Default::default(),
@@ -570,7 +562,7 @@ mod autosell_tests {
             items: vec![
                 RewardItem {
                     id: Uuid::nil(),
-                    item: item(SWORD),
+                    item: item(SABER),
                 },
                 RewardItem {
                     id: Uuid::nil(),
@@ -630,13 +622,12 @@ mod autosell_tests {
     #[test]
     fn switch_off_delivers_the_gear_exactly_as_before() {
         let (inv, wallet, reward, wire, _) = open(None);
-        let mut expected = vec![SWORD, NECKLACE, OWNED_AXE];
+        let mut expected = vec![SABER, NECKLACE, OWNED_AXE];
         expected.sort();
         assert_eq!(backpack_templates(&inv), expected);
         assert_eq!(wallet.0[&GOLD].balance, 1500);
         assert_eq!(reward.items.len(), 2, "the reward screen lists both items");
         assert_eq!(reward.currencies[&GOLD], 1000);
-        // The response diff names the two new items.
         let added = wire["backpack"].to_string();
         for ri in &reward.items {
             assert!(added.contains(&ri.id.to_string()));
@@ -644,49 +635,48 @@ mod autosell_tests {
     }
 
     #[test]
-    fn switch_on_sells_the_gear_and_keeps_everything_else() {
-        let (prices, items) = tables();
+    fn switch_on_dismantles_the_gear_into_materials_and_keeps_everything_else() {
+        let t = types();
+        let salvage_table = HashMap::new();
         let seller = ChestAutosell {
-            prices: &prices,
-            items: &items,
+            items: &t,
+            salvage: &salvage_table,
         };
         let (inv, wallet, reward, wire, owned) = open(Some(&seller));
-        let price = prices.item_price(&item(SWORD)) + prices.item_price(&item(NECKLACE));
-        assert_eq!(price, 635 + 900, "the merchant's own sell price");
 
-        // Inventory: only the axe the player already owned, untouched.
-        assert_eq!(backpack_templates(&inv), vec![OWNED_AXE]);
+        // Inventory: the axe the player already owned, untouched, and the
+        // necklace the game cannot salvage. The saber is gone.
+        let mut expected = vec![NECKLACE, OWNED_AXE];
+        expected.sort();
+        assert_eq!(backpack_templates(&inv), expected);
         assert_eq!(inv.backpack.items.0[&owned], item(OWNED_AXE));
-        // Everything else in the chest arrived.
-        assert_eq!(
-            inv.backpack
-                .stackable_items
-                .counts()
-                .collect::<HashMap<_, _>>()[&IRON],
-            7
-        );
-        assert_eq!(wallet.0[&GOLD].balance, 500 + 1000 + price);
+        // No gold for the gear: only the chest's own 1,000.
+        assert_eq!(wallet.0[&GOLD].balance, 1500);
         assert_eq!(wallet.0[&GEMS].balance, 2);
-
-        // The response is the reward that was applied: gold, no items.
-        assert!(reward.items.is_empty());
-        assert_eq!(reward.currencies[&GOLD], 1000 + price);
-        let reward_wire = serde_json::to_value(&reward).unwrap();
-        assert!(
-            reward_wire.get("items").is_none(),
-            "no item for the reward screen to look up"
-        );
-        assert_eq!(reward_wire["currencies"][GOLD.to_string()], 1000 + price);
-        assert_eq!(reward_wire["stackableItems"][IRON.to_string()], 7);
-        // ...and the inventory diff adds no instanced item.
-        let items_diff = &wire["backpack"]["items"];
-        assert!(
-            items_diff.is_null()
-                || items_diff.as_array().is_some_and(|a| a.is_empty())
-                || items_diff.as_object().is_some_and(|o| o.is_empty()),
-            "backpack diff adds no item: {items_diff}"
-        );
-        assert!(!wire.to_string().contains(&SWORD.to_string()));
-        assert!(!wire.to_string().contains(&NECKLACE.to_string()));
+        assert_eq!(reward.currencies[&GOLD], 1000);
+        // The saber's salvage materials arrived, within the recipe's range.
+        let recipe = salvage::recipe_for_item(&SABER).unwrap();
+        let counts: HashMap<Uuid, u64> = inv.backpack.stackable_items.counts().collect();
+        assert_eq!(counts[&IRON], 7);
+        for o in &recipe.levels[0] {
+            let got = counts.get(&o.item_template_id).copied().unwrap_or(0);
+            assert!(
+                (o.min..=o.max).contains(&got),
+                "{}: {got}",
+                o.item_template_id
+            );
+            assert_eq!(
+                reward
+                    .stackable_items
+                    .get(&o.item_template_id)
+                    .copied()
+                    .unwrap_or(0),
+                got
+            );
+        }
+        // The response is the reward that was applied: the saber is not in it.
+        assert_eq!(reward.items.len(), 1);
+        assert_eq!(reward.items[0].item.item_template_id, NECKLACE);
+        assert!(!wire.to_string().contains(&SABER.to_string()));
     }
 }

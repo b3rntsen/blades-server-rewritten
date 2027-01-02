@@ -1,6 +1,8 @@
-//! Per-account "Auto-sell gear from chests" (tracker #882, HauDrauf's rule of
-//! 2026-12-17). The pure half — which items, what price — is
-//! [`blades_lib::features::chest_autosell`]; this file is the switch.
+//! Per-account "Dismantle gear from chests" (tracker #882, HauDrauf's rule of
+//! 2026-12-17; board 45, 2027-01-02: "Alles bringt nur Materialien", so it
+//! dismantles into salvage materials instead of selling for gold). The pure
+//! half — which items, what yield — is [`blades_lib::features::chest_autosell`];
+//! this file is the switch. The table and routes keep their #882 names.
 //!
 //! STORAGE. `chest_autosell (user_id)`: per ACCOUNT, like the website's other
 //! profile switches — the player turns it on once, not once per alt. Its own
@@ -84,7 +86,7 @@ pub async fn set_chest_autosell(
 
 /// The switch for a player opening a chest now. `false` on ANY failure (no
 /// database connection, a missing table): losing the switch delivers the gear as
-/// before, which is reversible; it never sells anything by mistake.
+/// before, which is reversible; it never dismantles anything by mistake.
 pub async fn enabled_for(pool: &crate::DbPool, user_id: Uuid) -> bool {
     let Ok(mut conn) = pool.get().await else {
         return false;
@@ -98,25 +100,37 @@ pub async fn enabled_for(pool: &crate::DbPool, user_id: Uuid) -> bool {
     }
 }
 
-/// The seller for this request, or `None` when the switch is off.
+/// The dismantler for this request, or `None` when the switch is off.
 pub fn seller(globals: &ServerGlobal, enabled: bool) -> Option<ChestAutosell<'_>> {
     enabled.then(|| ChestAutosell {
-        prices: &globals.sell_prices,
         items: &globals.game_data.items_template,
+        salvage: &globals.static_data.salvage_recipes,
     })
 }
 
-/// Sell one chest's gear if `seller` is on; logs what it did.
+/// The salvage roll for one dismantled item: seeded by the item's id exactly
+/// as the supporter salvage agent seeds it, so dismantling a piece gives what
+/// salvaging that same piece would.
+pub fn salvage_pick(item: Uuid, lo: u64, hi: u64) -> u64 {
+    use rand::RngExt;
+    let mut rng = crate::jewelry_roll::seeded(
+        &[b"newblades/agent-salvage", item.as_bytes()],
+        lo ^ (hi << 32),
+    );
+    rng.random_range(lo..=hi)
+}
+
+/// Dismantle one chest's gear if the switch is on; logs what it did.
 pub fn apply(seller: Option<&ChestAutosell<'_>>, reward: &mut RewardGrant, what: &str) {
     let Some(seller) = seller else {
         return;
     };
-    let sold = seller.sell_gear(reward);
-    if sold.items > 0 {
+    let d = seller.dismantle_gear(reward, &mut salvage_pick);
+    if d.items > 0 {
         log::info!(
-            "chest-autosell: {what}: {} item(s) sold for {} gold",
-            sold.items,
-            sold.gold
+            "chest-autosell: {what}: {} item(s) dismantled into {} material unit(s)",
+            d.items,
+            d.materials.values().sum::<u64>()
         );
     }
 }
@@ -183,7 +197,7 @@ pub async fn set_chest_autosell_route(
         .await
         .map_err(fail)?;
     log::info!(
-        "chest-autosell: user {} — auto-sell gear from chests {}",
+        "chest-autosell: user {} — dismantle gear from chests {}",
         body.user_id,
         if body.chest_autosell { "on" } else { "off" }
     );

@@ -83,7 +83,7 @@ fn open_season_chests(
             for item in &mut loot.items {
                 item.id = Uuid::new_v4();
             }
-            // "Auto-sell gear from chests" (#882): this chest's loot only, never
+            // "Dismantle gear from chests" (#882): this chest's loot only, never
             // the gift's own items already in `reward`.
             crate::chest_autosell::apply(autosell, &mut loot, &format!("season chest {key}"));
             season_rewards::merge_reward(reward, loot);
@@ -1007,7 +1007,7 @@ pub async fn claim_global_gift(
 
     if let Some(season) = season {
         let globals = app_state.get_ref().clone();
-        // "Auto-sell gear from chests" (#882), read outside the transaction.
+        // "Dismantle gear from chests" (#882), read outside the transaction.
         let autosell = crate::chest_autosell::enabled_for(&app_state.db_pool, user_id).await;
         return conn
             .transaction(move |mut conn| {
@@ -1822,10 +1822,11 @@ mod season_chest_tests {
         );
     }
 
-    /// #882: with "Auto-sell gear from chests" on, a season gift's chest pays its
-    /// gear as gold, while the gift's OWN item (not chest loot) is still delivered.
+    /// #882 / board 45: with "Dismantle gear from chests" on, a season gift's
+    /// chest pays its gear as salvage materials (never gold), while the gift's
+    /// OWN item (not chest loot) is still delivered.
     #[test]
-    fn report_882_season_chest_gear_is_sold_but_the_gifts_own_item_is_kept() {
+    fn report_882_season_chest_gear_is_dismantled_but_the_gifts_own_item_is_kept() {
         let static_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/static/");
         let read = |name: &str| -> serde_json::Value {
             serde_json::from_reader(std::io::BufReader::new(
@@ -1833,15 +1834,12 @@ mod season_chest_tests {
             ))
             .unwrap()
         };
-        let prices = blades_lib::features::merchant::SellPrices::from_json(
-            &read("item_sell_values.json"),
-            &read("enchant_values.json"),
-        );
         let game_data: blades_lib::game_data::GameData =
             serde_json::from_value(read("parsed.json")).unwrap();
+        let salvage_table = std::collections::HashMap::new();
         let seller = blades_lib::features::chest_autosell::ChestAutosell {
-            prices: &prices,
             items: &game_data.items_template,
+            salvage: &salvage_table,
         };
         let tables = committed();
         let gift_item = blades_lib::economy::RewardItem {
@@ -1879,13 +1877,12 @@ mod season_chest_tests {
         );
         assert_eq!(on.items.len(), 1, "only the gift's own item is left");
         assert_eq!(on.items[0].id, gift_item.id);
-        let price: u64 = off.items[1..]
-            .iter()
-            .map(|ri| prices.item_price(&ri.item))
-            .sum();
-        assert!(price > 0);
-        assert_eq!(on.currencies[&GOLD], off.currencies[&GOLD] + price);
-        assert_eq!(on.stackable_items, off.stackable_items);
+        assert_eq!(on.currencies, off.currencies, "no gold for the gear");
+        let units = |r: &RewardGrant| r.stackable_items.values().sum::<u64>();
+        assert!(units(&on) > units(&off), "materials for the dismantled gear");
+        for (t, n) in &off.stackable_items {
+            assert!(on.stackable_items[t] >= *n);
+        }
     }
 
     /// A chest that already carries a level keeps it.

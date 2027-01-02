@@ -308,26 +308,17 @@ async fn own_chests_dismantled_yield_materials_not_gold() {
     }
 }
 
-/// Without the tick the agent never pushes the backpack over its capacity:
-/// it stops before the chest whose gear would not fit.
+/// A full backpack does not stop the agent (HauDrauf, board 45): the chests
+/// open and their gear goes into the backpack exactly as the collect route
+/// puts it there, with the same roll.
 #[actix_web::test]
-async fn own_chests_stop_at_a_full_backpack() {
+async fn own_chests_open_with_a_full_backpack_like_collect() {
     let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
         return;
     };
     give_chests(&mut conn, &[(5, 30), (5, 30)], 0).await;
     let mut me = row(&mut conn, USER, CHAR).await;
     let capacity = gift_capacity::backpack_capacity(&me.character.0, DAY0);
-    let template = *me
-        .inventory
-        .0
-        .backpack
-        .items
-        .0
-        .values()
-        .next()
-        .map(|i| &i.item_template_id)
-        .unwrap();
     let proto = me
         .inventory
         .0
@@ -346,17 +337,66 @@ async fn own_chests_stop_at_a_full_backpack() {
             .0
             .insert(Uuid::new_v4(), proto.clone());
     }
-    assert_eq!(proto.item_template_id, template);
     crate::shop::write_back(&mut conn, me).await.unwrap();
-    let r = open_own_core(&mut conn, &g, &open_req(&[(5, 2)], false), false, DAY0).await;
-    assert!(matches!(r, Err(AgentError::Refused(ref v)) if v["reason"] == "backpackFull"));
-    let after = row(&mut conn, USER, CHAR).await;
-    assert_eq!(
-        after.inventory.0.treasury.chests().len(),
-        2,
-        "nothing opened"
+    let before = row(&mut conn, USER, CHAR).await;
+    let first = before.inventory.0.treasury.chests()[0].clone();
+    let expected = crate::chests::roll_treasury_chest(
+        &g,
+        crate::chests::TreasuryRoll {
+            character_id: CHAR,
+            chest_id: &first.id,
+            tier: first.tier,
+            level: first.level,
+            roll_alt: None,
+        },
+        &before.inventory.0,
+        &before.server_state.0,
+        30,
     );
-    assert_eq!(gift_capacity::backpack_used(&after.inventory.0), capacity);
+    let r = open_own_core(&mut conn, &g, &open_req(&[(5, 2)], false), false, DAY0)
+        .await
+        .expect("opened anyway");
+    assert_eq!(r.opened, 2);
+    assert!(r.lines[0].stopped.is_none());
+    assert!(
+        expected.items.len() <= r.items.len(),
+        "the first chest's gear arrived"
+    );
+    let after = row(&mut conn, USER, CHAR).await;
+    assert!(after.inventory.0.treasury.chests().is_empty());
+    assert_eq!(
+        gift_capacity::backpack_used(&after.inventory.0),
+        capacity + r.items.len() as u64,
+        "over capacity, as collect leaves it"
+    );
+}
+
+/// The player's #882 switch ("Dismantle gear from chests") now dismantles too:
+/// with it on and the agent's tick off, own chests still give materials and
+/// no gear gold.
+#[actix_web::test]
+async fn the_in_game_switch_dismantles_own_chests_too() {
+    let Some((g, mut a)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut a, &CHESTS, 0).await;
+    let all = [(5, 3), (3, 2), (1, 1)];
+    let ticked = open_own_core(&mut a, &g, &open_req(&all, true), false, DAY0)
+        .await
+        .unwrap();
+    drop(a);
+    let (g, mut b) = fixture_with(sd(), game_data()).await.unwrap();
+    give_chests(&mut b, &CHESTS, 0).await;
+    let switch = open_own_core(&mut b, &g, &open_req(&all, false), true, DAY0)
+        .await
+        .unwrap();
+    assert_eq!(switch.dismantled, ticked.dismantled);
+    assert!(switch.dismantled > 0);
+    assert_eq!(
+        switch.gold_received, ticked.gold_received,
+        "no gold for the gear"
+    );
+    assert_eq!(switch.items.len(), ticked.items.len());
 }
 
 /// Store chests: bought through the game's purchase core for one Gem each,

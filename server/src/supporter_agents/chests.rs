@@ -21,20 +21,20 @@
 //!   the game's own purchase core ([`global_shop::purchase_terms`] +
 //!   [`global_shop::apply_purchase`]): same price, caps, counters and roll.
 //!   Retail opened a store chest at purchase, so it does too.
-//! - **Dismantling** takes the gear a chest just put in the backpack apart
-//!   through the game's salvage table ([`agents::dismantle_received`]),
-//!   seeded exactly as the salvage agent seeds it, so it yields precisely what
-//!   salvaging each piece at the smithy right after opening would — materials,
-//!   never gold. A piece the game cannot salvage (an artifact) is kept. With the
-//!   tick on, dismantling replaces the in-game auto-sell for that chest.
+//! - **Dismantling** uses the game's salvage table, seeded exactly as the
+//!   salvage agent seeds it, so it yields precisely what salvaging each piece
+//!   at the smithy would — materials, never gold (board 45: "Alles bringt nur
+//!   Materialien"). An own chest is dismantled as the collect route does it
+//!   with the player's #882 switch on ([`crate::chest_autosell`], which now
+//!   dismantles too), so the tick and the switch are the same rule; a store
+//!   chest's gear is taken apart right after the purchase core put it in the
+//!   backpack ([`agents::dismantle_received`]). A piece the game cannot
+//!   salvage (an artifact) is kept.
 //!
-//! **The backpack limit.** Without dismantling, every piece reaches the
-//! backpack, so the agent stops before a chest whose gear would push the
-//! backpack over the client's capacity ([`gift_capacity::backpack_capacity`]);
-//! an own chest is rolled first, so exactly its kept pieces are counted; a store
-//! chest is rolled only once paid for, so room for its most pieces
-//! ([`MAX_GEAR_PER_STORE_CHEST`]) is required — with dismantling, room for the
-//! one artifact it can carry.
+//! **A full backpack does not stop it** (HauDrauf, board 45: players open
+//! chests with a full backpack to sell in town). Gear that does not fit goes
+//! into the backpack exactly as `POST /chests/{id}/collect` and the store put
+//! it there: neither checks space (see [`gift_capacity`]).
 //!
 //! Opening a chest cannot be undone (the game has no way back either), so the
 //! action is only remembered ([`AgentActionKind::ChestOpen`]) and a retried
@@ -52,7 +52,6 @@ use blades_lib::features::supporter_agents::{
 use blades_lib::static_data::StaticData;
 use blades_lib::user_data::InventoryChangeTracker;
 use diesel_async::{AsyncPgConnection, scoped_futures::ScopedFutureExt};
-use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -65,13 +64,6 @@ use crate::{ServerGlobal, admin::check_import_token, global_shop, models::Charac
 
 /// Most chests one request may open (the treasury holds 100).
 pub(crate) const MAX_CHESTS_PER_REQUEST: u64 = 100;
-
-/// Most gear pieces one store chest can hold: two regular slots and the
-/// Legendary chest's artifact slot.
-pub(crate) const MAX_GEAR_PER_STORE_CHEST: u64 = 3;
-
-/// Most artifacts (gear the game cannot salvage) one chest can hold.
-pub(crate) const MAX_UNSALVAGEABLE_PER_CHEST: u64 = 1;
 
 // ---------------------------------------------------------------------------
 // Today's store chests
@@ -358,7 +350,7 @@ pub struct ChestLine {
     pub asked: u64,
     pub opened: u64,
     /// Why the line stopped short: `none` (no more chests of that tier),
-    /// `backpackFull`, `limit` (the store's cap) or `currency`.
+    /// `limit` (the store's cap) or `currency`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<&'static str>,
 }
@@ -502,18 +494,11 @@ fn dismantle(
     received: &[Uuid],
     tracker: &mut InventoryChangeTracker,
 ) -> agents::Dismantled {
-    let mut pick = |item: Uuid, lo: u64, hi: u64| {
-        let mut rng = crate::jewelry_roll::seeded(
-            &[b"newblades/agent-salvage", item.as_bytes()],
-            lo ^ (hi << 32),
-        );
-        rng.random_range(lo..=hi)
-    };
     agents::dismantle_received(
         &mut entry.inventory.0,
         received,
         &globals.static_data.salvage_recipes,
-        &mut pick,
+        &mut crate::chest_autosell::salvage_pick,
         tracker,
     )
 }
@@ -598,15 +583,11 @@ pub(crate) async fn open_own_core(
         Some(alt) => crate::alt_roll::for_parked(conn, entry.id, alt).await,
         None => crate::alt_roll::for_character(conn, entry.id).await,
     };
-    let seller = if req.dismantle {
-        None
-    } else {
-        crate::chest_autosell::seller(globals, autosell)
-    };
-    let capacity = gift_capacity::backpack_capacity(&entry.character.0, now);
+    // The tick, or the player's #882 switch: both dismantle, as the collect
+    // route does with the switch on.
+    let seller = crate::chest_autosell::seller(globals, req.dismantle || autosell);
     let opener_level = i64::from(entry.character.0.level);
     let mut tally = Tally::start(&entry);
-    let mut tracker = InventoryChangeTracker::default();
     let mut lines = Vec::with_capacity(req.tiers.len());
     for want in &req.tiers {
         let mut line = ChestLine {
@@ -644,49 +625,23 @@ pub(crate) async fn open_own_core(
                 opener_level,
             );
             let what = format!("agent: chest {} of {}", chest.id, entry.id);
-            // With the tick off, the in-game auto-sell (#882) applies as when
-            // the player opens the chest; then what stays in the backpack is
-            // the unsold gear — with the tick on, only what cannot be salvaged.
-            crate::chest_autosell::apply(seller.as_ref(), &mut reward, &what);
-            let staying = reward
-                .items
-                .iter()
-                .filter(|ri| {
-                    !req.dismantle
-                        || blades_lib::features::salvage::recipe_for_item(&ri.item.item_template_id)
-                            .is_none()
-                })
-                .count() as u64;
-            if gift_capacity::backpack_used(&entry.inventory.0) + staying > capacity {
-                line.stopped = Some("backpackFull");
-                break;
-            }
+            let rolled = reward.items.len();
             crate::chests::settle_opened_chest(
                 &mut reward,
-                None,
+                seller.as_ref(),
                 &what,
                 &mut entry.wallet.0,
                 &mut entry.inventory.0,
                 &mut entry.character.0,
                 &chest.id,
             );
-            if req.dismantle {
-                let ids: Vec<Uuid> = reward.items.iter().map(|ri| ri.id).collect();
-                let d = dismantle(globals, &mut entry, &ids, &mut tracker);
-                tally.dismantled += d.items;
-            }
+            tally.dismantled += (rolled - reward.items.len()) as u64;
             line.opened += 1;
         }
         lines.push(line);
     }
     if lines.iter().all(|l| l.opened == 0) {
-        let reason = lines.iter().find_map(|l| l.stopped).unwrap_or("none");
-        return Err(AgentError::Refused(json!({
-            "reason": if reason == "backpackFull" { "backpackFull" } else { "noChests" },
-        })));
-    }
-    if tally.dismantled > 0 {
-        entry.inventory.0.backpack_version += 1;
+        return Err(AgentError::Refused(json!({"reason": "noChests"})));
     }
     let r = tally.finish(globals, &entry, lines, req.dismantle, now);
     remember(&mut entry, req.request_id, now, &r);
@@ -801,13 +756,6 @@ pub(crate) async fn buy_chests_core(
         Some(alt) => crate::alt_roll::for_parked(conn, entry.id, alt).await,
         None => crate::alt_roll::for_character(conn, entry.id).await,
     };
-    let capacity = gift_capacity::backpack_capacity(&entry.character.0, now);
-    // Room a chest needs before it is paid for (see the module docs).
-    let reserve = if req.dismantle {
-        MAX_UNSALVAGEABLE_PER_CHEST
-    } else {
-        MAX_GEAR_PER_STORE_CHEST
-    };
     let mut tally = Tally::start(&entry);
     let mut tracker = InventoryChangeTracker::default();
     let mut lines = Vec::with_capacity(req.lines.len());
@@ -831,10 +779,6 @@ pub(crate) async fn buy_chests_core(
             if entry.wallet.0.balance(offer.price.currency_id) < offer.price.quantity {
                 line.stopped = Some("currency");
                 short_of.get_or_insert(offer.price.quantity);
-                break;
-            }
-            if gift_capacity::backpack_used(&entry.inventory.0) + reserve > capacity {
-                line.stopped = Some("backpackFull");
                 break;
             }
             let (reward, _town) = global_shop::apply_purchase(
@@ -869,7 +813,6 @@ pub(crate) async fn buy_chests_core(
                 "need": need,
                 "have": entry.wallet.0.balance(GEMS),
             }),
-            (Some("backpackFull"), _) => json!({"reason": "backpackFull"}),
             _ => json!({"reason": "shopLimit"}),
         }));
     }
