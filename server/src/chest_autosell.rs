@@ -19,7 +19,9 @@
 //!   dungeons, quests, events, store and overflow (`fastTrack`) chests;
 //! * the daily reward's chest days ([`crate::daily_reward`]), opened at collect;
 //! * the chests a season gift carries ([`crate::global_gift`]), opened at claim.
-//!   Only the chest's loot is sold there, never the gift's own items.
+//!   Only the chest's loot is dismantled there, never the gift's own items;
+//! * the supporter agent's "open own chests" ([`crate::supporter_agents::chests`]),
+//!   which dismantles with this switch on even without its own tick.
 
 use actix_web::{
     HttpRequest, get,

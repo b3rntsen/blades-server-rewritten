@@ -308,16 +308,10 @@ async fn own_chests_dismantled_yield_materials_not_gold() {
     }
 }
 
-/// A full backpack does not stop the agent (HauDrauf, board 45): the chests
-/// open and their gear goes into the backpack exactly as the collect route
-/// puts it there, with the same roll.
-#[actix_web::test]
-async fn own_chests_open_with_a_full_backpack_like_collect() {
-    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
-        return;
-    };
-    give_chests(&mut conn, &[(5, 30), (5, 30)], 0).await;
-    let mut me = row(&mut conn, USER, CHAR).await;
+/// Fill the backpack with copies of its first item up to `to(capacity)`
+/// items. Returns the capacity.
+async fn fill_backpack(conn: &mut AsyncPgConnection, to: impl Fn(u64) -> u64) -> u64 {
+    let mut me = row(conn, USER, CHAR).await;
     let capacity = gift_capacity::backpack_capacity(&me.character.0, DAY0);
     let proto = me
         .inventory
@@ -329,7 +323,7 @@ async fn own_chests_open_with_a_full_backpack_like_collect() {
         .next()
         .unwrap()
         .clone();
-    while gift_capacity::backpack_used(&me.inventory.0) < capacity {
+    while gift_capacity::backpack_used(&me.inventory.0) < to(capacity) {
         me.inventory
             .0
             .backpack
@@ -337,7 +331,169 @@ async fn own_chests_open_with_a_full_backpack_like_collect() {
             .0
             .insert(Uuid::new_v4(), proto.clone());
     }
-    crate::shop::write_back(&mut conn, me).await.unwrap();
+    crate::shop::write_back(conn, me).await.unwrap();
+    capacity
+}
+
+/// The safety ceiling: capacity plus 50, never past the 387 items a
+/// character is known to load with (gift_capacity's module doc).
+#[test]
+fn the_ceiling_is_capacity_plus_fifty_never_past_the_load_safe_count() {
+    assert_eq!(backpack_ceiling(40), 90);
+    assert_eq!(backpack_ceiling(140), 190);
+    assert_eq!(backpack_ceiling(336), 386);
+    assert_eq!(backpack_ceiling(337), LOAD_SAFE_BACKPACK_ITEMS);
+    // The New Year backpack (500) is capped at the load-safe count.
+    assert_eq!(backpack_ceiling(500), 387);
+    assert!(!over_ceiling(100, 190, 190), "reaching it is fine");
+    assert!(over_ceiling(189, 191, 190));
+    assert!(
+        !over_ceiling(200, 200, 190),
+        "a chest that adds no gear may open on an over-full backpack"
+    );
+}
+
+/// A backpack at the safety ceiling: the chest that would take it over is
+/// not opened (it stays in the treasury), and a run that cannot open even
+/// one is refused with the ceiling, changing nothing.
+#[actix_web::test]
+async fn own_chests_stop_at_the_safety_ceiling() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut conn, &[(5, 30), (5, 30), (5, 30)], 0).await;
+    let capacity = fill_backpack(&mut conn, backpack_ceiling).await;
+    let ceiling = backpack_ceiling(capacity);
+    let before = row(&mut conn, USER, CHAR).await;
+    let r = open_own_core(&mut conn, &g, &open_req(&[(5, 3)], false), false, DAY0).await;
+    let after = row(&mut conn, USER, CHAR).await;
+    let opened = match r {
+        Err(AgentError::Refused(v)) => {
+            assert_eq!(v["reason"], "backpackCeiling");
+            assert_eq!(v["ceiling"], ceiling);
+            let ids = |r: &CharacterDbEntryShop| -> HashSet<Uuid> {
+                r.inventory.0.backpack.items.0.keys().copied().collect()
+            };
+            let stacks = |r: &CharacterDbEntryShop| -> HashMap<Uuid, u64> {
+                r.inventory.0.backpack.stackable_items.counts().collect()
+            };
+            assert_eq!(ids(&after), ids(&before), "nothing changed");
+            assert_eq!(stacks(&after), stacks(&before));
+            assert_eq!(after.wallet.0.balance(GOLD), before.wallet.0.balance(GOLD));
+            0
+        }
+        Ok(r) => {
+            // Only chests that rolled no gear can have opened.
+            assert_eq!(r.lines[0].stopped, Some("backpack"));
+            assert!(r.items.is_empty());
+            r.opened
+        }
+        Err(e) => panic!("unexpected {e:?}"),
+    };
+    assert!(opened < 3, "Legendary chests carry gear");
+    assert_eq!(after.inventory.0.treasury.chests().len() as u64, 3 - opened);
+    assert!(gift_capacity::backpack_used(&after.inventory.0) <= ceiling);
+
+    // Just under the ceiling: chests open until the next would pass it.
+    drop(conn);
+    let (g, mut conn) = fixture_with(sd(), game_data()).await.unwrap();
+    give_chests(&mut conn, &[(5, 30); 20], 0).await;
+    let capacity = fill_backpack(&mut conn, |c| backpack_ceiling(c) - 4).await;
+    let r = open_own_core(&mut conn, &g, &open_req(&[(5, 20)], false), false, DAY0)
+        .await
+        .expect("some fit");
+    assert!(r.opened >= 1 && r.opened < 20);
+    assert_eq!(r.lines[0].stopped, Some("backpack"));
+    let after = row(&mut conn, USER, CHAR).await;
+    assert!(gift_capacity::backpack_used(&after.inventory.0) <= backpack_ceiling(capacity));
+    assert_eq!(
+        after.inventory.0.treasury.chests().len() as u64,
+        20 - r.opened
+    );
+}
+
+/// A store chest that would take the backpack over the ceiling is not bought:
+/// the Gem, the store's counter and the loot are all put back.
+#[actix_web::test]
+async fn store_chests_stop_at_the_safety_ceiling() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut conn, &[], 5).await;
+    fill_backpack(&mut conn, backpack_ceiling).await;
+    let product = shop_chests(&g.static_data, DAY0, 30)
+        .into_iter()
+        .find(|c| c.tier == 5)
+        .unwrap()
+        .terms
+        .product_id;
+    let before = row(&mut conn, USER, CHAR).await;
+    let req = BuyChestsRequest {
+        user_id: USER,
+        character_id: CHAR,
+        alt_uuid: None,
+        request_id: Uuid::new_v4(),
+        lines: vec![BuyChestLine {
+            product_id: product,
+            quantity: 3,
+            unit_price: 1,
+        }],
+        dismantle: false,
+    };
+    let r = buy_chests_core(&mut conn, &g, &req, DAY0).await;
+    let after = row(&mut conn, USER, CHAR).await;
+    let opened = match r {
+        Err(AgentError::Refused(v)) => {
+            assert_eq!(v["reason"], "backpackCeiling");
+            0
+        }
+        Ok(r) => {
+            assert_eq!(r.lines[0].stopped, Some("backpack"));
+            assert!(r.items.is_empty());
+            r.opened
+        }
+        Err(e) => panic!("unexpected {e:?}"),
+    };
+    assert!(opened < 3, "Legendary chests carry gear");
+    assert_eq!(
+        after.wallet.0.balance(GEMS),
+        5 - opened,
+        "the Gem is put back"
+    );
+    assert_eq!(
+        after
+            .server_state
+            .0
+            .global_shop_purchases
+            .get(&product)
+            .copied()
+            .unwrap_or(0),
+        before
+            .server_state
+            .0
+            .global_shop_purchases
+            .get(&product)
+            .copied()
+            .unwrap_or(0)
+            + opened,
+        "the store's counter is put back"
+    );
+    assert_eq!(
+        gift_capacity::backpack_used(&after.inventory.0),
+        gift_capacity::backpack_used(&before.inventory.0)
+    );
+}
+
+/// A full backpack does not stop the agent (HauDrauf, board 45): the chests
+/// open and their gear goes into the backpack exactly as the collect route
+/// puts it there, with the same roll — up to the safety ceiling.
+#[actix_web::test]
+async fn own_chests_open_with_a_full_backpack_like_collect() {
+    let Some((g, mut conn)) = fixture_with(sd(), game_data()).await else {
+        return;
+    };
+    give_chests(&mut conn, &[(5, 30), (5, 30)], 0).await;
+    let capacity = fill_backpack(&mut conn, |capacity| capacity).await;
     let before = row(&mut conn, USER, CHAR).await;
     let first = before.inventory.0.treasury.chests()[0].clone();
     let expected = crate::chests::roll_treasury_chest(
@@ -505,8 +661,17 @@ async fn the_dismantle_ticks_persist() {
         return;
     };
     let me = row(&mut conn, USER, CHAR).await;
-    let view = chests_view(&g, &me, &Home::Live, None, DAY0);
+    let view = chests_view(&g, &me, &Home::Live, None, false, DAY0);
     assert!(view.settings.is_default());
+    assert!(!view.in_game_dismantle);
+    let wire = serde_json::to_value(&view).unwrap();
+    assert_eq!(wire["inGameDismantle"], false);
+    assert_eq!(
+        wire["backpack"]["ceiling"],
+        backpack_ceiling(view.backpack.capacity)
+    );
+    let on = chests_view(&g, &me, &Home::Live, None, true, DAY0);
+    assert_eq!(serde_json::to_value(&on).unwrap()["inGameDismantle"], true);
     assert_eq!(view.shop.len(), 3);
     let set = |own: Option<bool>, shop: Option<bool>| ChestSettingsRequest {
         user_id: USER,
@@ -526,7 +691,7 @@ async fn the_dismantle_ticks_persist() {
     assert!(s.dismantle_own_chests && s.dismantle_shop_chests);
     let me = row(&mut conn, USER, CHAR).await;
     assert_eq!(me.server_state.0.supporter_agents.chest_settings, s);
-    let view = chests_view(&g, &me, &Home::Live, None, DAY0);
+    let view = chests_view(&g, &me, &Home::Live, None, false, DAY0);
     assert_eq!(view.settings, s);
     let wire = serde_json::to_value(&view).unwrap();
     assert_eq!(wire["settings"]["dismantleOwnChests"], true);

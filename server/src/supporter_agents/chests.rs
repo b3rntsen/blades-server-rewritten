@@ -34,7 +34,10 @@
 //! **A full backpack does not stop it** (HauDrauf, board 45: players open
 //! chests with a full backpack to sell in town). Gear that does not fit goes
 //! into the backpack exactly as `POST /chests/{id}/collect` and the store put
-//! it there: neither checks space (see [`gift_capacity`]).
+//! it there: neither checks space (see [`gift_capacity`]). Only a safety
+//! ceiling does ([`backpack_ceiling`]): a run stops before a chest would take
+//! the backpack above it, because a backpack far over its limit stops the
+//! character loading at all.
 //!
 //! Opening a chest cannot be undone (the game has no way back either), so the
 //! action is only remembered ([`AgentActionKind::ChestOpen`]) and a retried
@@ -64,6 +67,30 @@ use crate::{ServerGlobal, admin::check_import_token, global_shop, models::Charac
 
 /// Most chests one request may open (the treasury holds 100).
 pub(crate) const MAX_CHESTS_PER_REQUEST: u64 = 100;
+
+/// How far past its capacity a run may fill the backpack: room to open a
+/// handful of chests with a full backpack and sell the gear in town.
+pub(crate) const OVERFILL_SLOTS: u64 = 50;
+
+/// The most backpack items a character is known to load with. A backpack far
+/// over its limit stops the character loading at all: 387 items loaded, 397
+/// did not (`blades_lib::features::gift_capacity`, module doc lines 8-10;
+/// measured 2026-09-24, client error `0-10001-1`). The agent never takes a
+/// backpack past the last count known to load.
+pub(crate) const LOAD_SAFE_BACKPACK_ITEMS: u64 = 387;
+
+/// The backpack fill a run stops at: capacity plus [`OVERFILL_SLOTS`], never
+/// above [`LOAD_SAFE_BACKPACK_ITEMS`].
+pub(crate) fn backpack_ceiling(capacity: u64) -> u64 {
+    (capacity + OVERFILL_SLOTS).min(LOAD_SAFE_BACKPACK_ITEMS)
+}
+
+/// Whether a chest that took the backpack from `before` to `after` items went
+/// over `ceiling`. A chest that adds no gear (all dismantled) never does, so a
+/// dismantling run still works on a backpack that is already over.
+fn over_ceiling(before: u64, after: u64, ceiling: u64) -> bool {
+    after > ceiling && after > before
+}
 
 // ---------------------------------------------------------------------------
 // Today's store chests
@@ -167,6 +194,8 @@ pub struct ShopChestWire {
 pub struct BackpackWire {
     pub used: u64,
     pub capacity: u64,
+    /// The fill a run stops at ([`backpack_ceiling`]).
+    pub ceiling: u64,
 }
 
 #[derive(Serialize, Debug)]
@@ -180,14 +209,19 @@ pub struct ChestsView {
     pub game_open: Option<String>,
     pub backpack: BackpackWire,
     pub settings: ChestSettings,
+    /// The account's in-game "dismantle gear from chests" switch (#882): with
+    /// it on, own chests are dismantled whatever the tick says.
+    pub in_game_dismantle: bool,
     pub own: Vec<OwnChestGroup>,
     pub shop: Vec<ShopChestWire>,
 }
 
 fn backpack_of(entry: &CharacterDbEntryShop, now: i64) -> BackpackWire {
+    let capacity = gift_capacity::backpack_capacity(&entry.character.0, now);
     BackpackWire {
         used: gift_capacity::backpack_used(&entry.inventory.0),
-        capacity: gift_capacity::backpack_capacity(&entry.character.0, now),
+        capacity,
+        ceiling: backpack_ceiling(capacity),
     }
 }
 
@@ -213,6 +247,7 @@ pub(crate) fn chests_view(
     entry: &CharacterDbEntryShop,
     home: &Home,
     open: Option<String>,
+    in_game_dismantle: bool,
     now: i64,
 ) -> ChestsView {
     let level = u64::from(entry.character.0.level);
@@ -225,6 +260,7 @@ pub(crate) fn chests_view(
         game_open: open,
         backpack: backpack_of(entry, now),
         settings: state.supporter_agents.chest_settings,
+        in_game_dismantle,
         own: own_groups(&entry.inventory.0),
         shop: shop_chests(&globals.static_data, now, level)
             .into_iter()
@@ -254,6 +290,8 @@ pub async fn get_chests(
     }
     let globals = app_state.get_ref().clone();
     let open = game_open(&globals.session_store, query.user_id).await;
+    // Outside the load, as the open route reads it.
+    let in_game = crate::chest_autosell::enabled_for(&globals.db_pool, query.user_id).await;
     let r = async {
         let mut conn = globals
             .db_pool
@@ -261,7 +299,14 @@ pub async fn get_chests(
             .await
             .map_err(|_| AgentError::NotFound("db"))?;
         let (entry, home) = load_for(&mut conn, query.user_id, None, query.alt_uuid, false).await?;
-        Ok::<_, AgentError>(chests_view(&globals, &entry, &home, open, now_ms() / 1000))
+        Ok::<_, AgentError>(chests_view(
+            &globals,
+            &entry,
+            &home,
+            open,
+            in_game,
+            now_ms() / 1000,
+        ))
     }
     .await;
     respond(r)
@@ -350,7 +395,8 @@ pub struct ChestLine {
     pub asked: u64,
     pub opened: u64,
     /// Why the line stopped short: `none` (no more chests of that tier),
-    /// `limit` (the store's cap) or `currency`.
+    /// `limit` (the store's cap), `currency`, or `backpack` (the next chest
+    /// would have taken the backpack over [`backpack_ceiling`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<&'static str>,
 }
@@ -467,6 +513,7 @@ impl Tally {
 fn replayed_run(
     entry: &CharacterDbEntryShop,
     request_id: Uuid,
+    dismantle: bool,
     now: i64,
 ) -> Option<ChestRunResponse> {
     let done = entry.server_state.0.supporter_agents.replay(request_id)?;
@@ -474,7 +521,9 @@ fn replayed_run(
         replayed: true,
         opened: done.items,
         lines: Vec::new(),
-        dismantle: false,
+        // The retried request carries the tick it was applied with. The Gems
+        // it spent are not in the action record, so none are echoed.
+        dismantle,
         dismantled: 0,
         items: Vec::new(),
         received: Vec::new(),
@@ -484,6 +533,47 @@ fn replayed_run(
         gems: entry.wallet.0.balance(GEMS),
         backpack: backpack_of(entry, now),
     })
+}
+
+/// The parts of the row one chest changes, to put back when that chest would
+/// have gone over the backpack's safety ceiling.
+struct Snapshot {
+    character: blades_lib::user_data::CompleteCharacter,
+    wallet: blades_lib::user_data::CompleteWallet,
+    inventory: blades_lib::user_data::CompleteInventory,
+    town: Option<Value>,
+    server_state: blades_lib::server_state::ServerState,
+}
+
+impl Snapshot {
+    fn take(entry: &CharacterDbEntryShop) -> Self {
+        Snapshot {
+            character: entry.character.0.clone(),
+            wallet: entry.wallet.0.clone(),
+            inventory: entry.inventory.0.clone(),
+            town: entry.town.as_ref().map(|t| t.0.clone()),
+            server_state: entry.server_state.0.clone(),
+        }
+    }
+
+    fn restore(self, entry: &mut CharacterDbEntryShop) {
+        entry.character.0 = self.character;
+        entry.wallet.0 = self.wallet;
+        entry.inventory.0 = self.inventory;
+        entry.town = self.town.map(crate::json_db::JsonDbWrapper);
+        entry.server_state.0 = self.server_state;
+    }
+}
+
+/// The refusal for a run that could not open a single chest because the first
+/// one would already have gone over the ceiling.
+fn backpack_refusal(entry: &CharacterDbEntryShop, now: i64) -> AgentError {
+    let b = backpack_of(entry, now);
+    AgentError::Refused(json!({
+        "reason": "backpackCeiling",
+        "used": b.used,
+        "ceiling": b.ceiling,
+    }))
 }
 
 /// Dismantle what one chest just put in the backpack, seeded exactly as the
@@ -576,7 +666,7 @@ pub(crate) async fn open_own_core(
         true,
     )
     .await?;
-    if let Some(r) = replayed_run(&entry, req.request_id, now) {
+    if let Some(r) = replayed_run(&entry, req.request_id, req.dismantle, now) {
         return Ok(r);
     }
     let roll_alt = match home.parked_alt() {
@@ -587,6 +677,7 @@ pub(crate) async fn open_own_core(
     // route does with the switch on.
     let seller = crate::chest_autosell::seller(globals, req.dismantle || autosell);
     let opener_level = i64::from(entry.character.0.level);
+    let ceiling = backpack_ceiling(gift_capacity::backpack_capacity(&entry.character.0, now));
     let mut tally = Tally::start(&entry);
     let mut lines = Vec::with_capacity(req.tiers.len());
     for want in &req.tiers {
@@ -611,6 +702,31 @@ pub(crate) async fn open_own_core(
                 line.stopped = Some("none");
                 break;
             };
+            // `settle_opened_chest` removes by id (treasury first, then the
+            // overflow treasury). Only open a chest whose id names exactly
+            // this chest, so the one removed is the one rolled.
+            let same_id: Vec<_> = entry
+                .inventory
+                .0
+                .treasury
+                .chests()
+                .iter()
+                .filter(|c| c.id == chest.id)
+                .collect();
+            if same_id.len() != 1
+                || same_id[0].tier != chest.tier
+                || same_id[0].level != chest.level
+            {
+                log::warn!(
+                    "[supporter-agents] character {}: chest id {} is not unique in the treasury; line stopped",
+                    entry.id,
+                    chest.id
+                );
+                line.stopped = Some("none");
+                break;
+            }
+            let before = Snapshot::take(&entry);
+            let used_before = gift_capacity::backpack_used(&entry.inventory.0);
             let mut reward = crate::chests::roll_treasury_chest(
                 globals,
                 crate::chests::TreasuryRoll {
@@ -635,12 +751,21 @@ pub(crate) async fn open_own_core(
                 &mut entry.character.0,
                 &chest.id,
             );
+            let used_after = gift_capacity::backpack_used(&entry.inventory.0);
+            if over_ceiling(used_before, used_after, ceiling) {
+                before.restore(&mut entry);
+                line.stopped = Some("backpack");
+                break;
+            }
             tally.dismantled += (rolled - reward.items.len()) as u64;
             line.opened += 1;
         }
         lines.push(line);
     }
     if lines.iter().all(|l| l.opened == 0) {
+        if lines.iter().any(|l| l.stopped == Some("backpack")) {
+            return Err(backpack_refusal(&entry, now));
+        }
         return Err(AgentError::Refused(json!({"reason": "noChests"})));
     }
     let r = tally.finish(globals, &entry, lines, req.dismantle, now);
@@ -732,7 +857,7 @@ pub(crate) async fn buy_chests_core(
         true,
     )
     .await?;
-    if let Some(r) = replayed_run(&entry, req.request_id, now) {
+    if let Some(r) = replayed_run(&entry, req.request_id, req.dismantle, now) {
         return Ok(r);
     }
     let level = u64::from(entry.character.0.level);
@@ -756,6 +881,7 @@ pub(crate) async fn buy_chests_core(
         Some(alt) => crate::alt_roll::for_parked(conn, entry.id, alt).await,
         None => crate::alt_roll::for_character(conn, entry.id).await,
     };
+    let ceiling = backpack_ceiling(gift_capacity::backpack_capacity(&entry.character.0, now));
     let mut tally = Tally::start(&entry);
     let mut tracker = InventoryChangeTracker::default();
     let mut lines = Vec::with_capacity(req.lines.len());
@@ -781,6 +907,9 @@ pub(crate) async fn buy_chests_core(
                 short_of.get_or_insert(offer.price.quantity);
                 break;
             }
+            let before = Snapshot::take(&entry);
+            let tracker_before = tracker.clone();
+            let used_before = gift_capacity::backpack_used(&entry.inventory.0);
             let (reward, _town) = global_shop::apply_purchase(
                 globals,
                 &offer.terms,
@@ -795,11 +924,21 @@ pub(crate) async fn buy_chests_core(
                 },
                 &mut tracker,
             )?;
+            let mut dismantled = 0;
             if req.dismantle {
                 let ids: Vec<Uuid> = reward.items.iter().map(|ri| ri.id).collect();
-                let d = dismantle(globals, &mut entry, &ids, &mut tracker);
-                tally.dismantled += d.items;
+                dismantled = dismantle(globals, &mut entry, &ids, &mut tracker).items;
             }
+            let used_after = gift_capacity::backpack_used(&entry.inventory.0);
+            if over_ceiling(used_before, used_after, ceiling) {
+                // Put the purchase back whole: the Gem, the store counters
+                // and the loot.
+                before.restore(&mut entry);
+                tracker = tracker_before;
+                line.stopped = Some("backpack");
+                break;
+            }
+            tally.dismantled += dismantled;
             line.opened += 1;
         }
         lines.push(line);
@@ -807,6 +946,7 @@ pub(crate) async fn buy_chests_core(
     if lines.iter().all(|l| l.opened == 0) {
         let stopped = lines.iter().find_map(|l| l.stopped);
         return Err(AgentError::Refused(match (stopped, short_of) {
+            (Some("backpack"), _) => return Err(backpack_refusal(&entry, now)),
             (Some("currency"), Some(need)) => json!({
                 "reason": "notEnoughCurrency",
                 "currencyId": GEMS,
